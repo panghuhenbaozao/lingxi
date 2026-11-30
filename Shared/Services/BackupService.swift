@@ -51,6 +51,8 @@ enum LingxiBackup {
         "lingxi_ai_usage_ledger.json",
         "lingxi_clipboard.json",
         "lingxi_custom_words.json",
+        "personal_fill_cards.json",
+        "lingxi_custom_keymap.json",
         "lingxi_phrases.json",
         "lingxi_recent_emojis.json",
         "typing_stats.json",
@@ -59,10 +61,11 @@ enum LingxiBackup {
         "lingxi_consent_ledger.json",
         "lingxi_community_subscriptions.json",
         "lingxi_community_custom_packs.json",
-        "lingxi_relay_config.json"
+        "lingxi_relay_config.json",
+        WritingLibrary.fileName
     ]
 
-    /// 个人词库（SQLite，WAL 模式，备份前需 checkpoint 合并日志）
+    /// 个人词库：通过 SQLite 快照 API 连同 WAL 中的数据备份。
     static let sqliteFileName = "user_dict.sqlite"
 
     /// 备份文件扩展名
@@ -137,6 +140,9 @@ enum LingxiBackup {
     static func decrypt(data: Data, password: String) throws -> Payload {
         guard let file = peekMetadata(from: data) else { throw BackupError.invalidFormat }
         guard file.schemaVersion <= currentSchemaVersion else { throw BackupError.unsupportedVersion }
+        guard file.schemaVersion > 0, file.kdf == "PBKDF2-HMAC-SHA256",
+              (10_000...2_000_000).contains(file.kdfRounds), file.salt.count == 32,
+              file.payload.count >= 28 else { throw BackupError.invalidFormat }
 
         let key = deriveKey(password: password, salt: file.salt, rounds: file.kdfRounds)
         guard let box = try? AES.GCM.SealedBox(combined: file.payload),
@@ -187,10 +193,8 @@ enum LingxiBackup {
     // MARK: - 文件编排（App 侧使用）
 
     /// 收集当前全部用户数据并生成加密备份。
-    /// SQLite 先 checkpoint 保证 WAL 日志合并，读出完整最新状态。
+    /// SQLite 使用一致性快照，不依赖单独 checkpoint 后读取主库文件。
     static func createBackupData(password: String, lexicon: UserLexicon, appVersion: String) throws -> Data {
-        lexicon.checkpointForBackup()
-
         var files: [String: Data] = [:]
         for name in jsonFileNames {
             let url = AppGroup.fileURL(name)
@@ -198,9 +202,10 @@ enum LingxiBackup {
                 files[name] = data
             }
         }
-        let sqliteURL = AppGroup.fileURL(sqliteFileName)
-        if let data = try? Data(contentsOf: sqliteURL), !data.isEmpty {
-            files[sqliteFileName] = data
+        files[sqliteFileName] = try lexicon.backupData()
+        let backgroundName = ThemeCustomization.customBackgroundImageName
+        if let background = try? Data(contentsOf: AppGroup.fileURL(backgroundName)), !background.isEmpty {
+            files[backgroundName] = background
         }
         guard !files.isEmpty else { throw BackupError.emptyBackup }
 
@@ -208,20 +213,39 @@ enum LingxiBackup {
         return try encrypt(password: password, payload: payload, appVersion: appVersion)
     }
 
-    /// 将备份内容写回 App Group 并重载词库连接；返回恢复的文件数。
-    /// 注意：必须传入 AppState 共享的同一个 UserLexicon 实例，
-    /// 否则内存中的旧 SQLite 连接仍指向旧文件。
+    /// 校验后通过可恢复事务写回，SQLite 原位恢复以保留现有连接。
+    /// 返回恢复的文件数；失败时保留可重试的回滚日志。
     @discardableResult
     static func restoreFiles(_ payload: Payload, lexicon: UserLexicon) throws -> Int {
-        var restored = 0
+        guard payload.schemaVersion == currentSchemaVersion else { throw BackupError.unsupportedVersion }
+        let allowedNames = Set(jsonFileNames + [sqliteFileName, ThemeCustomization.customBackgroundImageName])
+        guard !payload.files.isEmpty,
+              payload.files.keys.allSatisfy({ allowedNames.contains($0) }) else { throw BackupError.invalidFormat }
+        if let library = payload.files[WritingLibrary.fileName] {
+            _ = try WritingLibrary.decode(library)
+        }
         for (name, data) in payload.files {
             if name == sqliteFileName {
-                try lexicon.restore(data: data)
-            } else {
-                try data.write(to: AppGroup.fileURL(name), options: [.atomic])
+                try SQLiteSnapshot.validate(data, requiredTables: ["user_words", "bigrams"], requiredColumns: UserLexicon.backupRequiredColumns)
+            } else if jsonFileNames.contains(name) {
+                _ = try JSONSerialization.jsonObject(with: data)
             }
-            restored += 1
         }
-        return restored
+        return try LocalRestoreTransaction.perform(files: payload.files, directory: AppGroup.dataDirectory, snapshot: { name in
+            if name == sqliteFileName { return try lexicon.backupData() }
+            let url = AppGroup.fileURL(name)
+            return FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+        }, write: { name, data in
+            if name == sqliteFileName { try lexicon.restore(data: data) }
+            else { try LocalRestoreTransaction.writeFile(name, data: data, directory: AppGroup.dataDirectory) }
+        })
+    }
+
+    @discardableResult
+    static func recoverInterruptedRestore(lexicon: UserLexicon) throws -> Bool {
+        try LocalRestoreTransaction.recover(directory: AppGroup.dataDirectory) { name, data in
+            if name == sqliteFileName { try lexicon.restore(data: data) }
+            else { try LocalRestoreTransaction.writeFile(name, data: data, directory: AppGroup.dataDirectory) }
+        }
     }
 }

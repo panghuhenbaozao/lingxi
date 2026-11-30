@@ -70,7 +70,7 @@ struct LXCleanRow: View {
             Text(title)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(Color(Design.Palette.ink))
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if let value, !value.isEmpty {
                 Text(value)
@@ -301,20 +301,23 @@ struct LXCapsuleButtonLabel: View {
     let wide: Bool
     let tint: Color
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         configuration.label
-            .font(wide ? .system(size: 15, weight: .semibold) : .caption.bold())
-            .lineLimit(1)
+            .font(wide ? .body.weight(.semibold) : .footnote.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, wide ? 16 : 12)
-            .frame(maxWidth: wide ? CGFloat.infinity : nil, minHeight: wide ? 46 : 32)
-            .foregroundStyle(prominent ? Color.white : tint)
+            .padding(.vertical, 8)
+            .frame(maxWidth: wide ? CGFloat.infinity : nil, minHeight: wide ? 48 : 32)
+            .foregroundStyle(prominent ? Color(Design.Palette.actionText(on: UIColor(tint))) : tint)
             .background(prominent ? tint : tint.opacity(0.12), in: Capsule())
             // 视觉高度 32pt，点按热区补足到 44pt（DESIGN.md §9）
             .padding(.vertical, wide ? 0 : 6)
             .contentShape(Rectangle())
             .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
-            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 

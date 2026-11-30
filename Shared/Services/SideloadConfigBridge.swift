@@ -1,15 +1,25 @@
+import Compression
 import Foundation
+import ImageIO
 
-/// 免费个人 Apple ID 侧载跨进程配置桥接器：
-/// - 当本机 App Group 共享容器正常可用（`AppGroup.isAvailable == true`）时，本模块完全静默休眠（零联网）；
-/// - 仅当检测到免费侧载签名剥离了 App Group（`!AppGroup.isAvailable`）且用户已在主 App 登录国内直连云端、
-///   并显式开启键盘「允许完全访问」配对后，才通过已加密的 LXE1 云端同步通道在主 App 与键盘之间同步：
-///   外观主题 (`theme`)、全局设置 (`settings`)、脱敏打字字数统计 (`typing_stats`) 与快捷短语，绝不上传任何打字原文。
+/// 个人签名下的配置交接：优先共享容器；容器不可用时支持不登录、不联网的本机粘贴传递。
+/// 口令含配置及可能的密钥，使用 ConcealedPasteboard 仅本机、限时保存，不能进入正文或 AI 提示词。
+/// 已配对云端的用户仍可主动使用加密云同步；复制本机配置不会等待网络。
 public enum SideloadConfigBridge {
     public static let tokenPrefix = "LXBRIDGE1:"
+    static let pasteboardType = "com.lingxi.configuration-transfer"
+    static let maxDecodedBytes = 4 * 1024 * 1024
+    static let maxTokenBytes = 6 * 1024 * 1024
     private static let stateFileName = "lingxi_sideload_bridge.json"
+    private(set) static var lastImportErrorMessage: String?
 
     public struct PairingPayload: Codable, Equatable {
+        public let schemaVersion: Int?
+        public let transferID: UUID?
+        public let createdAt: Date?
+        public let expiresAt: Date?
+        public let quickPhrasesJSON: Data?
+        public let backgroundImageData: Data?
         public let serverBaseURL: String
         public let userID: String
         public let username: String
@@ -24,6 +34,7 @@ public enum SideloadConfigBridge {
         public let personalCardsJSON: Data?
         public let customWordsJSON: Data?
         public let vaultNotesJSON: Data?
+        public let confirmedPronunciationsJSON: Data?
 
         public init(
             serverBaseURL: String,
@@ -37,8 +48,21 @@ public enum SideloadConfigBridge {
             settingsJSON: Data? = nil,
             personalCardsJSON: Data? = nil,
             customWordsJSON: Data? = nil,
-            vaultNotesJSON: Data? = nil
+            vaultNotesJSON: Data? = nil,
+            confirmedPronunciationsJSON: Data? = nil,
+            quickPhrasesJSON: Data? = nil,
+            backgroundImageData: Data? = nil,
+            schemaVersion: Int? = nil,
+            transferID: UUID? = nil,
+            createdAt: Date? = nil,
+            expiresAt: Date? = nil
         ) {
+            self.schemaVersion = schemaVersion
+            self.transferID = transferID
+            self.createdAt = createdAt
+            self.expiresAt = expiresAt
+            self.quickPhrasesJSON = quickPhrasesJSON
+            self.backgroundImageData = backgroundImageData
             self.serverBaseURL = serverBaseURL
             self.userID = userID
             self.username = username
@@ -51,6 +75,7 @@ public enum SideloadConfigBridge {
             self.personalCardsJSON = personalCardsJSON
             self.customWordsJSON = customWordsJSON
             self.vaultNotesJSON = vaultNotesJSON
+            self.confirmedPronunciationsJSON = confirmedPronunciationsJSON
         }
     }
 
@@ -58,6 +83,7 @@ public enum SideloadConfigBridge {
         public var isPaired: Bool = false
         public var lastSyncedAt: Date?
         public var lastSummary: String = ""
+        var receipt: KeyboardConfigTransfer.Receipt?
     }
 
     public static func loadState() -> BridgeState {
@@ -123,6 +149,9 @@ public enum SideloadConfigBridge {
         var cardsData: Data?
         var customWordsData: Data?
         var vaultNotesData: Data?
+        var pronunciationData: Data?
+        var quickPhrasesData: Data?
+        var backgroundData: Data?
         if includeLocalSnapshots {
             let encoder = JSONEncoder()
             var aiSnap = AIConfig.load()
@@ -139,19 +168,28 @@ public enum SideloadConfigBridge {
             themeData = try? encoder.encode(ThemeCustomization.load(force: true))
             settingsData = try? encoder.encode(LingxiSettings.load(force: true))
 
-            let cards = Array(PersonalFillCardStore.load().prefix(24))
-            if !cards.isEmpty {
-                cardsData = try? encoder.encode(cards)
-            }
-            let cWords = Array(CustomWordStore.load(force: true).prefix(120))
-            if !cWords.isEmpty {
-                customWordsData = try? encoder.encode(cWords)
+            let cards = PersonalFillCardStore.load()
+            cardsData = try? encoder.encode(cards)
+            let cWords = CustomWordStore.load(force: true)
+            customWordsData = try? encoder.encode(cWords)
+            let pronunciations = UserLexicon().allEntries(limit: 512).filter {
+                $0.isPinned && LexiconTSVParser.normalizedPersonalPinyin(word: $0.word, pinyin: $0.py) == $0.py
+            }.map { ConfirmedPronunciation(word: $0.word, pinyin: $0.py) }
+            pronunciationData = try? encoder.encode(pronunciations)
+            quickPhrasesData = try? encoder.encode(QuickPhraseStore.load())
+            if let imageURL = ThemeCustomization.load(force: true).customBackgroundURL {
+                guard let imageData = try? Data(contentsOf: imageURL), imageData.count <= 2 * 1024 * 1024 else { return nil }
+                backgroundData = imageData
             }
             let vaultNotes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 40)
             if !vaultNotes.isEmpty {
-                vaultNotesData = try? encoder.encode(vaultNotes)
+                guard let encodedNotes = try? encoder.encode(vaultNotes) else { return nil }
+                vaultNotesData = encodedNotes
             }
+            guard aiData != nil, themeData != nil, settingsData != nil,
+                  cardsData != nil, customWordsData != nil, pronunciationData != nil, quickPhrasesData != nil else { return nil }
         }
+        let createdAt = Date()
         let payload = PairingPayload(
             serverBaseURL: serverBaseURL,
             userID: userID,
@@ -164,9 +202,16 @@ public enum SideloadConfigBridge {
             settingsJSON: settingsData,
             personalCardsJSON: cardsData,
             customWordsJSON: customWordsData,
-            vaultNotesJSON: vaultNotesData
+            vaultNotesJSON: vaultNotesData,
+            confirmedPronunciationsJSON: pronunciationData,
+            quickPhrasesJSON: quickPhrasesData,
+            backgroundImageData: backgroundData,
+            schemaVersion: 2,
+            transferID: UUID(),
+            createdAt: createdAt,
+            expiresAt: createdAt.addingTimeInterval(KeyboardConfigTransfer.lifetime)
         )
-        guard let rawJSON = try? JSONEncoder().encode(payload) else { return nil }
+        guard let rawJSON = try? JSONEncoder().encode(payload), rawJSON.count <= maxDecodedBytes else { return nil }
         // 超 2KB 时启用苹果原生零依赖 LZFSE 压缩（带 4 字节 LZFS 魔数），使携带 40 篇 Obsidian 笔记与名片的口令依旧短小轻快
         let wireData: Data
         if rawJSON.count > 2048,
@@ -185,34 +230,105 @@ public enum SideloadConfigBridge {
         return tokenPrefix + b64u
     }
 
-    /// 键盘端解析并落地主 App 复制过来的 `LXBRIDGE1:...` 配对串（纯字符串，兼容明文 JSON 与 LZFSE 压缩帧）。
-    @discardableResult
-    public static func importPairingToken(_ rawText: String) -> Bool {
+    /// 主 App 生成一次性本机传递口令，同时记录批次，只有键盘回执后才显示已生效。
+    public static func exportLocalTransferToken() -> (token: String, transferID: UUID)? {
+        guard let token = exportLocalConfigHandoffTokenFromMainApp(),
+              token.utf8.count <= maxTokenBytes,
+              let payload = decodePayload(token), let transferID = payload.transferID,
+              let createdAt = payload.createdAt, let expiresAt = payload.expiresAt,
+              KeyboardConfigTransfer.begin(id: transferID, createdAt: createdAt, expiresAt: expiresAt) else { return nil }
+        return (token, transferID)
+    }
+
+    private static func decodePayload(_ rawText: String) -> PairingPayload? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix(tokenPrefix) else { return false }
+        guard trimmed.hasPrefix(tokenPrefix), trimmed.utf8.count <= maxTokenBytes else { return nil }
         var b64 = String(trimmed.dropFirst(tokenPrefix.count))
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         let rem = b64.count % 4
         if rem > 0 { b64 += String(repeating: "=", count: 4 - rem) }
-        guard let rawWire = Data(base64Encoded: b64) else { return false }
-
+        guard let rawWire = Data(base64Encoded: b64), rawWire.count <= maxDecodedBytes else { return nil }
         let jsonData: Data
-        let lzfsMagic = Data("LZFS".utf8)
-        if rawWire.count > 4 && rawWire.prefix(4) == lzfsMagic {
-            guard let decompressed = try? (Data(rawWire.dropFirst(4)) as NSData).decompressed(using: .lzfse) as Data else {
-                return false
+        if rawWire.count > 4 && rawWire.prefix(4) == Data("LZFS".utf8) {
+            let source = Data(rawWire.dropFirst(4))
+            var output = Data(count: maxDecodedBytes + 1)
+            let decodedCount = output.withUnsafeMutableBytes { destination in
+                source.withUnsafeBytes { input in
+                    compression_decode_buffer(
+                        destination.bindMemory(to: UInt8.self).baseAddress!, maxDecodedBytes + 1,
+                        input.bindMemory(to: UInt8.self).baseAddress!, source.count,
+                        nil, COMPRESSION_LZFSE
+                    )
+                }
             }
-            jsonData = decompressed
+            guard decodedCount > 0, decodedCount <= maxDecodedBytes else { return nil }
+            jsonData = Data(output.prefix(decodedCount))
         } else {
             jsonData = rawWire
         }
-        guard let payload = try? JSONDecoder().decode(PairingPayload.self, from: jsonData) else {
+        return try? JSONDecoder().decode(PairingPayload.self, from: jsonData)
+    }
+
+    static func isValidBackground(_ data: Data) -> Bool {
+        guard data.count <= 2 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = properties[kCGImagePropertyPixelHeight] as? NSNumber else { return false }
+        let w = width.intValue
+        let h = height.intValue
+        return w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 4_194_304
+    }
+
+    /// 键盘端解析并落地主 App 复制过来的配对串；拒绝过期、未来版本和超大输入。
+    @discardableResult
+    public static func importPairingToken(_ rawText: String) -> Bool {
+        lastImportErrorMessage = nil
+        guard let payload = decodePayload(rawText) else {
+            lastImportErrorMessage = "配置口令损坏或体积过大，请回到 App 重新复制。"
+            return false
+        }
+        let now = Date()
+        if let version = payload.schemaVersion {
+            guard version == 2, let id = payload.transferID,
+                  let createdAt = payload.createdAt, let expiresAt = payload.expiresAt,
+                  createdAt <= now.addingTimeInterval(5), expiresAt >= now,
+                  expiresAt > createdAt, expiresAt.timeIntervalSince(createdAt) <= 95 else {
+                lastImportErrorMessage = "配置已过期或版本不兼容，请回到 App 重新复制。"
+                return false
+            }
+            if loadState().receipt?.transferID == id { return true }
+        }
+        let decoder = JSONDecoder()
+        let incomingAI = payload.aiConfigJSON.flatMap { try? decoder.decode(AIConfig.self, from: $0) }
+        let incomingSettings = payload.settingsJSON.flatMap { try? decoder.decode(LingxiSettings.self, from: $0) }
+        let incomingTheme = payload.themeJSON.flatMap { try? decoder.decode(ThemeCustomization.self, from: $0) }
+        let incomingCards = payload.personalCardsJSON.flatMap { try? decoder.decode([PersonalFillCard].self, from: $0) }
+        let incomingWords = payload.customWordsJSON.flatMap { try? decoder.decode([CustomWordEntry].self, from: $0) }
+        let incomingPhrases = payload.quickPhrasesJSON.flatMap { try? decoder.decode([QuickPhrase].self, from: $0) }
+        let incomingNotes = payload.vaultNotesJSON.flatMap { try? decoder.decode([ObsidianVaultNote].self, from: $0) }
+        let incomingPronunciations = payload.confirmedPronunciationsJSON.flatMap {
+            try? decoder.decode([ConfirmedPronunciation].self, from: $0)
+        }
+        guard (payload.aiConfigJSON == nil || incomingAI != nil),
+              (payload.settingsJSON == nil || incomingSettings != nil),
+              (payload.themeJSON == nil || incomingTheme != nil),
+              (payload.personalCardsJSON == nil || incomingCards != nil),
+              (payload.customWordsJSON == nil || incomingWords != nil),
+              (payload.quickPhrasesJSON == nil || incomingPhrases != nil),
+              (payload.vaultNotesJSON == nil || incomingNotes != nil),
+              (payload.confirmedPronunciationsJSON == nil || (incomingPronunciations.map {
+                  $0.count <= 512 && $0.allSatisfy { LexiconTSVParser.normalizedPersonalPinyin(word: $0.word, pinyin: $0.pinyin) == $0.pinyin }
+              } ?? false)),
+              (payload.backgroundImageData.map { isValidBackground($0) } ?? true) else {
+            lastImportErrorMessage = "配置中有无法读取的资料，未导入；请更新 App 后重新复制。"
             return false
         }
 
         let hasCloudCreds = !payload.apiKey.isEmpty && !payload.userID.isEmpty
         var importedParts: [String] = []
+        var failedParts: [String] = []
 
         if hasCloudCreds {
             CloudCredentialStore.saveAPIKey(payload.apiKey)
@@ -224,17 +340,19 @@ public enum SideloadConfigBridge {
             cfg.e2eeSalt = payload.e2eeSalt
             cfg.apiKeyPrefix = String(payload.apiKey.prefix(14)) + "..."
             cfg.isLocalOnlyAccount = false
-            cfg.save()
+            let configSaved = cfg.save()
 
             var relay = ClipboardRelayConfig.load()
             relay.syncTransportMode = .e2eeCloud
-            relay.save()
-            importedParts.append("云端桥接")
+            let relaySaved = relay.save()
+            if configSaved && relaySaved && CloudCredentialStore.loadAPIKey() == payload.apiKey {
+                importedParts.append("云端桥接")
+            } else {
+                failedParts.append("云端桥接")
+            }
         }
 
-        let decoder = JSONDecoder()
-        if let aiData = payload.aiConfigJSON,
-           var incomingAI = try? decoder.decode(AIConfig.self, from: aiData) {
+        if var incomingAI {
             let existing = AIConfig.load()
             if incomingAI.fetchedModels.isEmpty {
                 incomingAI.fetchedModels = existing.fetchedModels
@@ -249,22 +367,28 @@ public enum SideloadConfigBridge {
                 }
                 incomingAI.profiles = merged
             }
-            _ = incomingAI.save()
-            importedParts.append("AI配置")
+            if incomingAI.save() { importedParts.append("AI配置") } else { failedParts.append("AI配置") }
         }
-        if let themeData = payload.themeJSON,
-           let incomingTheme = try? decoder.decode(ThemeCustomization.self, from: themeData) {
-            _ = incomingTheme.save()
-            importedParts.append("外观")
+        if var incomingTheme {
+            var imageReady = true
+            if let data = payload.backgroundImageData {
+                do {
+                    try data.write(to: AppGroup.fileURL(ThemeCustomization.customBackgroundImageName), options: [.atomic])
+                    incomingTheme.customBackgroundFileName = ThemeCustomization.customBackgroundImageName
+                } catch {
+                    imageReady = false
+                    failedParts.append("背景图片")
+                }
+            } else {
+                incomingTheme.customBackgroundFileName = nil
+            }
+            if imageReady && incomingTheme.save() { importedParts.append("外观") }
+            else if imageReady { failedParts.append("外观") }
         }
-        if let settingsData = payload.settingsJSON,
-           let incomingSettings = try? decoder.decode(LingxiSettings.self, from: settingsData) {
-            _ = incomingSettings.save()
-            importedParts.append("设置")
+        if let incomingSettings {
+            if incomingSettings.save() { importedParts.append("设置") } else { failedParts.append("设置") }
         }
-        if let cardsData = payload.personalCardsJSON,
-           let incomingCards = try? decoder.decode([PersonalFillCard].self, from: cardsData),
-           !incomingCards.isEmpty {
+        if let incomingCards {
             var merged = PersonalFillCardStore.load()
             for card in incomingCards {
                 if let idx = merged.firstIndex(where: { $0.id == card.id }) {
@@ -273,26 +397,40 @@ public enum SideloadConfigBridge {
                     merged.insert(card, at: 0)
                 }
             }
-            PersonalFillCardStore.save(merged)
-            importedParts.append("名片(\(incomingCards.count))")
+            if PersonalFillCardStore.save(merged) { importedParts.append("名片(\(incomingCards.count))") }
+            else { failedParts.append("名片") }
         }
-        if let cwData = payload.customWordsJSON,
-           let incomingWords = try? decoder.decode([CustomWordEntry].self, from: cwData),
-           !incomingWords.isEmpty {
+        if let incomingWords {
             var merged = CustomWordStore.load(force: true)
             var seen = Set(merged.map { "\($0.code)|\($0.word)" })
             for item in incomingWords where seen.insert("\(item.code)|\(item.word)").inserted {
                 merged.append(item)
             }
-            _ = CustomWordStore.save(merged)
-            importedParts.append("短语(\(incomingWords.count))")
+            if CustomWordStore.save(merged) { importedParts.append("短语(\(incomingWords.count))") }
+            else { failedParts.append("短语") }
         }
-        if let vnData = payload.vaultNotesJSON,
-           let incomingNotes = try? decoder.decode([ObsidianVaultNote].self, from: vnData),
-           !incomingNotes.isEmpty {
+        if let incomingPhrases {
+            var merged = QuickPhraseStore.load()
+            for phrase in incomingPhrases {
+                if let index = merged.firstIndex(where: { $0.id == phrase.id }) { merged[index] = phrase }
+                else { merged.append(phrase) }
+            }
+            if QuickPhraseStore.save(merged) { importedParts.append("常用语(\(incomingPhrases.count))") }
+            else { failedParts.append("常用语") }
+        }
+        if let incomingPronunciations, !incomingPronunciations.isEmpty {
+            let lexicon = UserLexicon()
+            let saved = incomingPronunciations.map { lexicon.savePersonalPronunciation(word: $0.word, py: $0.pinyin) }
+            if saved.allSatisfy({ $0 }) { importedParts.append("专用读音(\(saved.count))") }
+            else { failedParts.append("专用读音") }
+        }
+        if let incomingNotes, !incomingNotes.isEmpty {
             let db = AICognitiveMemoryDB.shared
+            var notesSaved = true
             for note in incomingNotes {
                 db.upsertVaultNote(note)
+                let stored = db.fetchVaultNote(slug: note.slug)
+                if stored?.bodyMarkdown != note.bodyMarkdown { notesSaved = false }
             }
             db.appendEvolutionLog(
                 action: "strengthen",
@@ -300,16 +438,33 @@ public enum SideloadConfigBridge {
                 detail: "从主 App 同步 \(incomingNotes.count) 篇 Obsidian 记忆笔记至键盘端",
                 source: "sideload_bridge"
             )
-            importedParts.append("记忆库(\(incomingNotes.count))")
+            if notesSaved { importedParts.append("记忆库(\(incomingNotes.count))") }
+            else { failedParts.append("记忆库") }
         }
 
-        guard !importedParts.isEmpty else { return false }
+        guard !importedParts.isEmpty else {
+            lastImportErrorMessage = "口令中没有可接收的配置。"
+            return false
+        }
+        guard failedParts.isEmpty else {
+            lastImportErrorMessage = "部分资料已导入，但\(failedParts.joined(separator: "、"))保存失败，请重试；本批次未确认。"
+            return false
+        }
 
         var st = loadState()
         if hasCloudCreds { st.isPaired = true }
-        st.lastSyncedAt = Date()
+        st.lastSyncedAt = now
         st.lastSummary = "已导入 \(importedParts.joined(separator: "、"))"
-        saveState(st)
+        if let transferID = payload.transferID {
+            st.receipt = KeyboardConfigTransfer.Receipt(
+                transferID: transferID, importedAt: now, hasFullAccess: true,
+                aiConfigured: incomingAI?.isConfigured ?? AIConfig.load().isConfigured
+            )
+        }
+        guard AppGroup.writeJSON(st, to: stateFileName) else {
+            lastImportErrorMessage = "配置已写入，但接收记录保存失败，请重试确认。"
+            return false
+        }
         return true
     }
 

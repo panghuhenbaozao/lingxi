@@ -17,11 +17,13 @@ struct AISettingsView: View {
         case writingStudio
         case offlineLinter
         case parameterizedRunner
+        case writingLibrary
     }
 
     private enum ActiveSheet: Identifiable {
         case modelPicker(AIModelAssignTarget)
         case workbench(tab: Int, draft: String?)
+        case quickAction(AIPresetAction)
         case benchmark
         case profileManager
         case customHeaders
@@ -30,6 +32,7 @@ struct AISettingsView: View {
             switch self {
             case .modelPicker(let t): return "modelPicker_\(t.title)"
             case .workbench(let tab, _): return "workbench_\(tab)"
+            case .quickAction(let action): return "quick_\(action.rawValue)"
             case .benchmark: return "benchmark"
             case .profileManager: return "profileManager"
             case .customHeaders: return "customHeaders"
@@ -46,6 +49,8 @@ struct AISettingsView: View {
     @State private var lastLatencyMs: Int?
     @State private var showAdvancedParams = false
     @State private var showMoreTools = false
+    @State private var showConnection = false
+    @State private var showMemoryTools = false
 
     @State private var activeSheet: ActiveSheet?
     @State private var pushedDestination: StudioDestination?
@@ -55,7 +60,6 @@ struct AISettingsView: View {
     @State private var brainExportDoc: PromptsJSONDocument?
     @State private var showBrainExporter = false
     @State private var showBrainImporter = false
-    @State private var isSyncingBridge = false
     @State private var modelFetchError: String?
     @State private var cachedHistoryCount = 0
 
@@ -65,10 +69,6 @@ struct AISettingsView: View {
         !appState.aiConfig.fetchedModels.isEmpty
             && (appState.aiConfig.fetchedModelsSourceKey.isEmpty
                 || appState.aiConfig.fetchedModelsSourceKey == appState.aiConfig.currentModelsSourceKey)
-    }
-
-    private var keyboardNeedsPermission: Bool {
-        !appState.isKeyboardEnabled || !appState.isKeyboardFullAccessConfirmed
     }
 
     private var activeProfileName: String? {
@@ -110,9 +110,29 @@ struct AISettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     heroStatusCard
-                    obsidianAutopilotBlock
-                    connectionBlock
+                    everydayTasks
+                    ConfigurationDeliveryCard()
+                    DisclosureGroup("模型连接与参数", isExpanded: $showConnection) {
+                        connectionBlock.padding(.top, 12)
+                        Button {
+                            runConnectivityTest()
+                        } label: {
+                            Label(isTesting ? "正在检查连接…" : "检查模型连接", systemImage: "network")
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
+                        .disabled(isTesting || !appState.aiConfig.isConfigured)
+                        if let lastLatencyMs {
+                            Text("最近一次连接耗时 \(lastLatencyMs) 毫秒；不代表后续请求始终可用。")
+                                .font(.footnote)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
                     coreCapabilitiesBlock
+                    DisclosureGroup("个人记忆与输入调优", isExpanded: $showMemoryTools) {
+                        obsidianAutopilotBlock.padding(.top, 12)
+                    }
+                    .font(.subheadline.weight(.semibold))
                     moreToolsBlock
                 }
                 .lxReadableWidth()
@@ -122,7 +142,7 @@ struct AISettingsView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("AI")
+            .navigationTitle("助手")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(
                 isPresented: Binding(
@@ -135,6 +155,7 @@ struct AISettingsView: View {
             .onAppear {
                 cachedHistoryCount = AIRecentHistoryStore.load().count
                 appState.refreshCognitiveStats()
+                showConnection = !appState.aiConfig.isConfigured
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -189,6 +210,9 @@ struct AISettingsView: View {
                 case .workbench(let tab, let draft):
                     AIWorkbenchSheet(initialTab: tab, initialDraft: draft)
                         .environmentObject(appState)
+                case .quickAction(let action):
+                    AIWorkbenchSheet(initialAction: action)
+                        .environmentObject(appState)
                 case .benchmark:
                     AIRouteBenchmarkSheet()
                         .environmentObject(appState)
@@ -206,6 +230,8 @@ struct AISettingsView: View {
     @ViewBuilder
     private func destinationView(for dest: StudioDestination?) -> some View {
         switch dest {
+        case .writingLibrary:
+            WritingLibraryView()
         case .autopilotHub:
             AIAutopilotHubView()
         case .obsidianVault:
@@ -236,73 +262,62 @@ struct AISettingsView: View {
     // MARK: - 1. 顶部状态卡（极简、清晰、双按钮）
 
     private var heroStatusCard: some View {
-        let cfg = appState.aiConfig
-        let ready = cfg.isConfigured
-        return LXCard {
+        LXCard {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .center, spacing: 12) {
-                    Circle()
-                        .fill(ready ? Color(Design.Palette.success) : Color(Design.Palette.warning))
-                        .frame(width: 9, height: 9)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(ready ? (cfg.activeModelName.isEmpty ? "未设模型" : cfg.activeModelName) : "待配置 API Key")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(Color(Design.Palette.ink))
-                            .lineLimit(1)
-                        Text(heroMetaLine)
-                            .font(.caption)
-                            .foregroundStyle(Color(Design.Palette.stone))
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    if let ms = lastLatencyMs {
-                        Text("\(ms) ms")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(Color(Design.Palette.success))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color(Design.Palette.success).opacity(0.11), in: Capsule())
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        runConnectivityTest()
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isTesting {
-                                ProgressView().controlSize(.small)
-                                Text("测速中")
-                            } else {
-                                Image(systemName: "bolt.horizontal")
-                                Text("测速")
-                            }
-                        }
-                    }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true, tint: Color(Design.Palette.ink)))
-                    .disabled(isTesting || !ready)
-
+                Text("把想说的，表达清楚。")
+                    .font(.title2.weight(.bold))
+                Text("润色、翻译或斟酌一句回复。输入由你选择，生成后再决定是否采用。")
+                    .font(.subheadline)
+                    .foregroundStyle(Color(Design.Palette.stone))
+                    .fixedSize(horizontal: false, vertical: true)
+                if appState.aiConfig.isConfigured {
+                    Text("\(appState.aiConfig.provider.shortName) · \(appState.aiConfig.activeModelName)")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.slate))
+                        .lineLimit(2)
                     Button {
                         activeSheet = .workbench(tab: 0, draft: nil)
                     } label: {
-                        Label("AI 对话", systemImage: "bubble.left.and.bubble.right")
+                        Label("开始对话", systemImage: "bubble.left.and.bubble.right")
                     }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true, tint: Color(Design.Palette.accent)))
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                } else {
+                    Button("连接自己的模型") { showConnection = true }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                    Text("暂不连接也可以使用下方的离线文字检查。")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
                 }
-
-                setupBanner
             }
         }
     }
 
-    private var heroMetaLine: String {
-        var parts = [appState.aiConfig.provider.shortName]
-        if let p = activeProfileName { parts.append(p) }
-        if appState.aiConfig.privacyShieldEnabled { parts.append("隐私脱敏开") }
-        return parts.joined(separator: " · ")
+    private var everydayTasks: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("这次想做什么")
+            LXGroupCard {
+                Button { pushedDestination = .writingLibrary } label: {
+                    LXCleanRow(icon: "doc.text.magnifyingglass", title: "文稿与项目资料", value: "编辑、审校、搜索")
+                }
+                Divider().padding(.leading, 58)
+                Button { activeSheet = .quickAction(.polish) } label: {
+                    LXCleanRow(icon: "pencil", title: "润色这段话", value: "保留原意")
+                }
+                Divider().padding(.leading, 58)
+                Button { activeSheet = .quickAction(.eqReply) } label: {
+                    LXCleanRow(icon: "bubble.left", title: "帮我想一句回复", value: "语气得体")
+                }
+                Divider().padding(.leading, 58)
+                Button { pushedDestination = .translationStudio } label: {
+                    LXCleanRow(icon: "character.bubble", title: "翻译与对照", value: "多种语言")
+                }
+                Divider().padding(.leading, 58)
+                Button { pushedDestination = .offlineLinter } label: {
+                    LXCleanRow(icon: "checkmark.shield", title: "离线文字检查", value: "无需模型")
+                }
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     // MARK: - 2. Obsidian 自学习与 AI 全权托管主卡
@@ -784,63 +799,6 @@ struct AISettingsView: View {
     }
 
     // MARK: - Compact Field & Row Helpers
-
-    @ViewBuilder
-    private var setupBanner: some View {
-        if keyboardNeedsPermission {
-            Button {
-                appState.showPermissionsCenter = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(Design.Palette.warning))
-                    Text(!appState.isKeyboardEnabled ? "未启用灵犀键盘" : "需开启「允许完全访问」")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color(Design.Palette.ink))
-                    Spacer()
-                    Text("去开启")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(Design.Palette.warning))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color(Design.Palette.warning).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(.plain)
-        } else if !AppGroup.isAvailable && appState.aiConfig.isConfigured {
-            Button {
-                Task {
-                    isSyncingBridge = true
-                    defer { isSyncingBridge = false }
-                    let res = await appState.copySideloadBridgeTokenAndSync()
-                    showToast(res.message, isError: !res.ok)
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    if isSyncingBridge {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(Design.Palette.accent))
-                    }
-                    Text("侧载模式：将配置同步至键盘")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color(Design.Palette.ink))
-                    Spacer()
-                    Text("同步")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(Design.Palette.accent))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color(Design.Palette.accentSoft), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(isSyncingBridge)
-        }
-    }
 
     private func isPresetActive(_ preset: ProviderPreset) -> Bool {
         guard appState.aiConfig.provider == preset.provider else { return false }

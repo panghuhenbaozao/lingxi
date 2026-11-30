@@ -918,30 +918,27 @@ final class TopToolbarView: UIView {
         let hasTypedComposing = !composingDisplay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || composingSyllables.count >= 2
         // 关键修复：即使候选词暂时为空（例如刚敲下 u 或输入 u 开头的英文/拆字），也必须展示组词条，绝不隐藏已输入的字母！
         self.hasComposingBar = hasCandidates || hasTypedComposing
-        self.currentBannerState = bannerState
         self.hasFullAccess = hasFullAccess
         self.isAIPromptMode = (aiPromptDraft != nil)
         self.isTranslateBarActive = (translateState != nil)
-        self.isSelectionMagicActive = (selectedHostText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) && !hasComposingBar && !isAIPromptMode && !isTranslateBarActive && bannerState == .hidden
-        self.activeInlineCommand = (!hasComposingBar && !isAIPromptMode && !isTranslateBarActive && bannerState == .hidden && !isSelectionMagicActive && hasFullAccess) ? inlineAICommand : nil
-        self.activeScreenshotNoticeLabel = (!hasComposingBar && !isAIPromptMode && !isTranslateBarActive && bannerState == .hidden && !isSelectionMagicActive && activeInlineCommand == nil) ? screenshotDetectedLabel : nil
-        if let shotText = self.activeScreenshotNoticeLabel {
-            screenshotNoticeLabel.text = shotText
-        }
-        if let rawDraft = impulseDraft, !rawDraft.isEmpty {
-            if dismissedImpulseDraft != rawDraft,
-               !hasComposingBar, !isAIPromptMode, !isTranslateBarActive,
-               bannerState == .hidden, !isSelectionMagicActive,
-               activeInlineCommand == nil, activeScreenshotNoticeLabel == nil {
-                self.activeImpulseDraft = rawDraft
-                impulseNoticeLabel.text = "🔥 语气偏冲，发前先冷静 3 秒？"
-            } else {
-                self.activeImpulseDraft = nil
-            }
-        } else {
-            self.activeImpulseDraft = nil
-            self.dismissedImpulseDraft = nil
-        }
+        let impulseAvailable = impulseDraft.map { !$0.isEmpty && $0 != dismissedImpulseDraft } ?? false
+        let presentation = KeyboardToolbarPresentation.resolve(.init(
+            hasComposing: hasComposingBar,
+            hasActiveAssistant: isAIPromptMode || isTranslateBarActive || aiPanelActive,
+            hasSelection: selectedHostText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            hasInlineCommand: inlineAICommand != nil && hasFullAccess,
+            hasClipboard: bannerState != .hidden,
+            hasScreenshot: screenshotDetectedLabel != nil,
+            hasImpulseSuggestion: impulseAvailable
+        ))
+        self.currentBannerState = presentation == .clipboard ? bannerState : .hidden
+        self.isSelectionMagicActive = presentation == .selection
+        self.activeInlineCommand = presentation == .inlineCommand ? inlineAICommand : nil
+        self.activeScreenshotNoticeLabel = presentation == .screenshot ? screenshotDetectedLabel : nil
+        if let shotText = activeScreenshotNoticeLabel { screenshotNoticeLabel.text = shotText }
+        self.activeImpulseDraft = presentation == .impulse ? impulseDraft : nil
+        if activeImpulseDraft != nil { impulseNoticeLabel.text = "语气可能偏冲，发前再看一眼？" }
+        if impulseDraft?.isEmpty != false { dismissedImpulseDraft = nil }
 
         let desiredLayoutTitle = layoutMode == .qwerty26 ? "九键" : "26键"
         if layoutButton.title(for: .normal) != desiredLayoutTitle {
@@ -1094,7 +1091,7 @@ final class TopToolbarView: UIView {
 
         case .detectedNewContent(_, let isURL, let isNumber):
             bannerContainer.isHidden = false
-            if wasHidden {
+            if wasHidden && !UIAccessibility.isReduceMotionEnabled {
                 bannerContainer.alpha = 0.0
                 bannerContainer.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
                 UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
@@ -1146,7 +1143,7 @@ final class TopToolbarView: UIView {
 
         case .readyPreview(let item):
             bannerContainer.isHidden = false
-            if wasHidden {
+            if wasHidden && !UIAccessibility.isReduceMotionEnabled {
                 bannerContainer.alpha = 0.0
                 bannerContainer.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
                 UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {

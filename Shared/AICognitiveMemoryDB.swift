@@ -268,6 +268,12 @@ struct VaultEvolutionLogEntry: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+struct TypingObservationWindow: Sendable {
+    let lastID: Int64
+    let chars: Int
+    let backspaces: Int
+}
+
 /// 本地 SQLite 认知数据库汇总指标（供 UI 展示与 AI 托管决策使用）
 struct CognitiveDBStats: Equatable, Sendable {
     let dbFileSizeBytes: Int64
@@ -356,6 +362,22 @@ final class AICognitiveMemoryDB {
         dbURL.lastPathComponent
     }
 
+    func backupData() throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
+        return try SQLiteSnapshot.capture(db)
+    }
+
+    func restore(data: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
+        try SQLiteSnapshot.restore(data, to: db, requiredTables: ["typing_events", "learned_memories", "autopilot_decisions", "vocab_learning_log", "vault_notes", "vault_links"])
+        cachedPromptBlock = ""
+        cachedPromptBlockAt = 0
+    }
+
     private func openAndMigrateIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
@@ -380,6 +402,8 @@ final class AICognitiveMemoryDB {
         )
         #endif
 
+        execUnsafe("PRAGMA mmap_size=0;")
+        execUnsafe("PRAGMA cache_size=-512;")
         execUnsafe("PRAGMA journal_mode=WAL;")
         execUnsafe("PRAGMA synchronous=NORMAL;")
 
@@ -577,11 +601,33 @@ final class AICognitiveMemoryDB {
         execUnsafe("DELETE FROM typing_events WHERE id NOT IN (SELECT id FROM typing_events ORDER BY id DESC LIMIT 2000);")
     }
 
+    func typingObservationWindow(afterID: Int64 = 0) -> TypingObservationWindow? {
+        lock.lock()
+        defer { lock.unlock() }
+        openAndMigrateIfNeeded()
+        guard let db else { return nil }
+        let sql = """
+        SELECT COALESCE(MIN(id),0), COALESCE(MAX(id),0),
+               COALESCE(SUM(chars_committed),0), COALESCE(SUM(backspace_count),0)
+        FROM typing_events WHERE id > ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, afterID)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let firstID = sqlite3_column_int64(stmt, 0)
+        // A pruned observation window cannot establish the full post-adjustment interval.
+        guard afterID == 0 || firstID == 0 || firstID == afterID + 1 else { return nil }
+        return TypingObservationWindow(lastID: max(afterID, sqlite3_column_int64(stmt, 1)),
+            chars: Int(sqlite3_column_int64(stmt, 2)), backspaces: Int(sqlite3_column_int64(stmt, 3)))
+    }
+
     // MARK: - 2. 写入自学习词汇共鸣与 AI 交互反馈
 
     func recordVocabLearning(word: String, pinyin: String = "", now: Date = Date()) {
         let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= 2,
+        guard (clean.count >= 2 || (clean.count == 1 && LexiconTSVParser.isHanWord(clean))),
               clean.count <= 16,
               !ClipboardClassifier.isSensitiveContent(clean),
               !AIPrivacyShield.sanitize(clean).hasRedactions,
@@ -610,6 +656,43 @@ final class AICognitiveMemoryDB {
             sqlite3_bind_int64(stmt, 4, Int64(ts))
             sqlite3_step(stmt)
         }
+        invalidatePromptCacheUnsafe()
+    }
+
+    func undoVocabLearning(word: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        openAndMigrateIfNeeded()
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "UPDATE vocab_learning_log SET learn_count = MAX(0, learn_count - 1) WHERE word = ?", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_text(stmt, 1, word, -1, Self.sqliteTransient)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
+        execUnsafe("DELETE FROM vocab_learning_log WHERE learn_count <= 0;")
+        invalidatePromptCacheUnsafe()
+    }
+
+    func forgetVocab(word: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        openAndMigrateIfNeeded()
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM vocab_learning_log WHERE word = ?", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_text(stmt, 1, word, -1, Self.sqliteTransient)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
+        invalidatePromptCacheUnsafe()
+    }
+
+    func clearVocab() {
+        lock.lock()
+        defer { lock.unlock() }
+        openAndMigrateIfNeeded()
+        execUnsafe("DELETE FROM vocab_learning_log;")
         invalidatePromptCacheUnsafe()
     }
 
@@ -650,9 +733,9 @@ final class AICognitiveMemoryDB {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(memory_key) DO UPDATE SET
             category = excluded.category,
-            content = excluded.content,
+            content = CASE WHEN learned_memories.source = 'user_manual' OR learned_memories.is_pinned = 1 THEN learned_memories.content ELSE excluded.content END,
             confidence = MAX(learned_memories.confidence, excluded.confidence),
-            evidence_count = learned_memories.evidence_count + excluded.evidence_count,
+            evidence_count = CASE WHEN excluded.source = 'local_auto' THEN MAX(learned_memories.evidence_count, excluded.evidence_count) ELSE learned_memories.evidence_count + excluded.evidence_count END,
             source = CASE WHEN learned_memories.source = 'user_manual' THEN 'user_manual' ELSE excluded.source END,
             is_pinned = MAX(learned_memories.is_pinned, excluded.is_pinned),
             updated_at = excluded.updated_at;

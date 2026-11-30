@@ -39,6 +39,14 @@ enum QuickPhraseStore {
         AppGroup.writeJSON(phrases, to: fileName)
     }
 
+    @discardableResult
+    static func upsert(_ phrase: QuickPhrase) -> Bool {
+        var list = load()
+        if let index = list.firstIndex(where: { $0.id == phrase.id }) { list[index] = phrase }
+        else { list.insert(phrase, at: 0) }
+        return save(list)
+    }
+
     static func add(title: String, content: String, category: String) {
         var list = load()
         list.insert(QuickPhrase(title: title, content: content, category: category), at: 0)

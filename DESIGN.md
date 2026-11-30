@@ -1,221 +1,116 @@
-# Lingxi v2 Design System — 极简白
+# 灵犀设计系统与产品交互规范
 
-本文件是灵犀输入法 iOS 工程的设计系统说明（minimax 风格「极简白」，白底 + 墨色文字 + hairline 细线 + 中性灰系）。
-App（SwiftUI）与键盘扩展（UIKit）共用 `Shared/DesignTokens.swift` 中的 `Design` 令牌；`DESIGN.md` 是事实来源。
+本规范对应 7.1 改造。App 使用 `Shared/DesignTokens.swift` 与 `App/Views/LingxiComponents.swift`；键盘使用 `KeyboardTheme` 与 UIKit 组件。既有实现与规范出现差异时，需要通过实机验收收敛，不能用文档代替验证。
+
+## 1. 产品层级
+
+- 第一层：顺手、稳定的离线输入。
+- 第二层：短语、剪贴板、速填和个人词库。
+- 第三层：用户主动调用的 AI、翻译与知识辅助。
+- 账号、完全访问和模型配置不是完成首次离线输入的必选条件。
+- 个人签名按实际能力处理：共享目录可用则直接共享；不可用则使用明确的本机配置交接。
+
+## 2. App 信息架构
+
+保留既有 Tab 索引，防止 URL、快捷指令和导航回调失效。
+
+| 索引 | 名称 | 主要任务 |
+|---|---|---|
+| 0 | 键盘 | 首次启用、真实试打、调整方案/手感、配置交接 |
+| 1 | 外观 | 布局相关外观示意、主题、日夜模式、高级定制 |
+| 2 | 助手 | 润色、回复、翻译、离线检查；模型和记忆分层展开 |
+| 3 | 常用 | 剪贴板、短语搜索编辑、速填及离线工具 |
+| 4 | 设置 | 可搜索的任务目录、数据、隐私与本机诊断 |
+
+首页避免堆叠统计指标、登录要求与常驻权限警告。高级能力继续保留，通过相应入口访问。
+
+## 3. 视觉语言
+
+使用系统字体和明确的内容层级：大标题/标题、正文/副标题、辅助说明。正文随系统字号缩放，不为多塞功能缩小文字。卡片用于预览和独立任务，普通设置用分组列表。
+
+当前 App 主要令牌：
+
+| Token | 浅色 | 深色 |
+|---|---|---|
+| canvas | #FFFFFF | #161618 |
+| surface | #F4F5F7 | #222226 |
+| surfaceSoft | #ECEEF2 | #1D1D21 |
+| ink | #111214 | #F5F5F7 |
+| stone | #6B7280 | #9A9AA3 |
+| hairline | #E8EAEE | #2C2C31 |
+| accent | #2F5BFF | #5B82FF |
+| accentSoft | #EEF2FF | #1A2444 |
+
+卡片圆角 18pt、次级容器 12pt、输入框 10pt。基本间距 4/8/12/16/20/24/32pt，组内紧凑，组间 20–24pt。阴影保持轻量，避免每层都套一张卡片。
+
+颜色用于语义，不能单独表示成功、失败或选中；需同时有文字/图标。正文对比度目标 4.5:1，图形与大字目标 3:1；涉及主题自定义与按钮混合色的组合仍需单独实测，旧版对比度表不作为现版本验证证据。
+
+## 4. 组件规则
+
+- `LXCard` / `LXGroupCard`：独立内容与相关入口分组。
+- `LXCleanRow` / `LXNavRow`：完整标题、短状态或说明；大字体时允许换行。
+- `LXCapsuleButtonStyle`：主要操作足够大，按钮文字不强制单行截断。
+- `LXEmptyState`：说明当前为空的原因，页面另提供明确的下一步。
+- `ConfigurationDeliveryCard`：所有页面使用同一个配置交接入口和状态来源。
+- `KeyboardSettingsTryoutSection`：用真实系统输入框验证扩展；静态外观示意不能标为已应用。
+- `.lxToast`：短反馈；重要错误在对应操作页面中留有解释，不能只在被弹层遮挡的父页提示。
+
+不在页面 `body` 中读文件、开数据库或做重计算。缓存状态在进入页面、配置修改或跨进程通知时更新。
+
+## 5. 配置交接是状态流程
+
+```text
+尚未传递 → 已复制/等待接收 → 键盘写入成功 → 返回匹配回执 → 本批确认
+                   ↓                     ↓
+                90秒过期              保存失败不确认
+本批确认 → App配置发生变化 → 有新配置待传递
+```
+
+- 复制只代表准备成功，不能显示“键盘已同步”。
+- 口令仅本机、90 秒过期，附受保护标记；系统粘贴按钮接收，不插入宿主正文。
+- 口令不是对外分享文件；可能包含模型密钥与个人资料。
+- 回执不包含正文与密钥，必须匹配批次及接收时间；App 不直接探测隔离键盘权限。
+- 已有本机资料合并，不把合并宣称为整库镜像。笔记快照最多最近 40 篇。
+- 不能跳转 App 时保留手动复制回执路径。
+
+## 6. 键盘顶栏优先级
+
+`KeyboardToolbarPresentation` 是状态选择的唯一规则：
+
+1. 正在输入：候选与编码优先。
+2. 主动助手/翻译任务：维持其工作状态，不插入被动建议。
+3. 用户选中文字：选区操作优先。
+4. 主动内联命令。
+5. 剪贴板建议。
+6. 截图建议。
+7. 情绪建议。
+8. 常规工具栏。
+
+新默认只显示 AI、翻译、剪贴板、快捷设置和按需撤销；已保存的用户选择保留，不静默重排。候选/编辑的布局变化需要真机验收。
+
+## 7. 保存、恢复与编辑
+
+- 写入失败不能更新持久化缓存、显示成功或发确认回执。
+- 部分导入失败应说明已导入和未保存的区别，不能暗示事务回滚。
+- 手感预设仅修改声音、震动、气泡和高度；撤销仅恢复这些字段。
+- 短语可搜索、编辑、删除并撤销最近一次删除；保存失败留在编辑页面。
+- AI 替换前校验输入框 ID、光标前后和选区；发生变化不删除原文，结果仍可插入。
+- 备份恢复仅接受已定义文件名。隔离沙盒下 App 备份不包括键盘私有资料。
+
+## 8. 无障碍和平台验收
+
+- 主要点击目标至少 44pt；辅助字号允许内容自然增长。
+- VoiceOver 图标有语义标签；装饰元素不重复朗读。
+- 动画不应延迟上屏，后续统一检查减弱动态效果。
+- 不把主 App 已允许麦克风等同于键盘扩展录音一定可用。
+- 普通输入框、密码框、横屏、大字体、后台返回、断网与个人签名各自验证。
+- iOS 16 兼容性以 Xcode 编译与实机结果为准；静态检查只是一道补充门禁。
+
+## 9. 当前验收边界
+
+7.1 的完整产品路线和设备验收见 `docs/PRODUCT_REBUILD.md`。没有运行过的 UI、签名和设备场景必须标明待验证。以下保留历史日志，仅供追溯，不代表当前默认行为。
 
 ---
-
-## 1. 风格基调（签名移动）
-
-- **签名移动（signature move）：** 所有主要区块以「纯白底 + 1px hairline 边框」分界，导航不靠色块而靠线条与留白；布局以组件排列的呼吸感（组内 16px 紧凑，组间 24–32px 视距）驱动。
-- **密度：** 冷静密度（calm density）——信息保持 80%，视觉安静。
-- **颜色纪律：** `ink (#0A0A0A)` 是唯一主色/品牌色；一切背景、线条、次级文字只用基础色板，禁止任何彩色渐变（除必要状态色：success 绿/error 红）。
-
-## 2. 颜色系统
-
-所有 `Design.Palette` 令牌是 `UIColor` 动态色，随系统亮/暗自动切换。亮色是主体验；暗色是同构的第二套（「墨玉」），不是把白卡堆在黑底上。
-
-| 角色 | Token (Design.Palette) | 亮色 | 暗色 |
-|---|---|---|---|
-| Canvas 基底 | `canvas` | `#FFFFFF` | `#1C1C1E` |
-| Canvas 顶部/底部 | `canvasTop` / `canvasBottom` | `#FFFFFF` | `#1C1C1E` |
-| 次级色块 | `surface` / `surfaceSoft` | `#F7F8FA` / `#F2F3F5` | `#2C2C2E` / `#242426` |
-| 分界线 | `hairline` / `hairlineSoft` | `#E5E7EB` / `#EAECF0` | `#3A3A3C` / `#333335` |
-| 主色 | `ink` | `#0A0A0A` | `#F2F2F7` |
-| 主色强/纯黑 | `inkStrong` | `#000000` | `#FFFFFF` |
-| Charcoal 正文深色 | `charcoal` | `#222222` | `#E5E5EA` |
-| Slate 次级 | `slate` | `#45515E` | `#C7C7CC` |
-| Steel 第三级 | `steel` | `#5F5F5F` | `#AEAEB2` |
-| Stone 弱化 | `stone` | `#6E6E73` | `#98989D` |
-| Muted 弱化色 | `muted` | `#A8AAB2` | `#6C6C70` |
-| 状态绿 | `success` | `#17976A` | `#34C77B` |
-| 状态红 | `error` | `#C94A4A` | `#FF6B6B` |
-| 键盘按压态 | `keyPressed` | `#E5E7EB` | `#3A3A3C` |
-| 键盘卡面（固定） | `keyboardCanvas` | `#FFFFFF` | `#FFFFFF` |
-
-**实测对比度（WCAG 2.1 相对亮度计算，非估计）：**
-
-| 前景 / 背景 | 亮色 | 暗色 |
-|---|---|---|
-| `ink` / `canvas` | 19.8:1 | 15.2:1 |
-| `slate` / `canvas` | 8.11:1 | 10.1:1 |
-| `steel` / `canvas` | 6.38:1 | 7.69:1 |
-| `stone` / `canvas` | 4.62:1 | 5.93:1 |
-| `success` / `canvas`（图标） | 3.71:1 | 7.78:1 |
-| `error` / `canvas`（图标） | 4.60:1 | — |
-
-正文与辅助文字全部 ≥ 4.5:1；状态色用于图标时 ≥ 3:1（WCAG 图形要求），文字标签一律用 `ink`，不靠颜色传信息。
-
-**60/30/10：** 主色 60%（文字、按键）；基底 20%（候选文字在主色料底、边框在 hairline 料底）；次级 10%（轻灰背景、阴影）。
-
-
-## 3. 字体系统
-
-iOS 原生应用规范使用系统字体（SF / 苹方等），不引入第二字体。
-
-| 级别 | 语义 | UIKit | SwiftUI |
-|---|---|---|---|
-| h1 | 页面标题 | 16.5 bold | `.system(size: 16.5, weight: .bold)` |
-| h2 | 表单分区 | 14 bold | `.system(size: 14, weight: .bold)` |
-| h3 | 卡片主标题 | 15 semibold | `.system(size: 15, weight: .semibold)` |
-| label | 按钮/表单标签 | 12.5 medium | `.system(size: 12.5, weight: .medium)` |
-| body | 正文/简介 | 13 regular | `.system(size: 13, weight: .regular)` |
-| caption | 说明/小字 | 11 regular | `.system(size: 11, weight: .regular)` |
-
-**正文行距：** SwiftUI 正文默认；keyboard canvas 用适应键盘高度。
-
-## 4. 圆角系统
-
-| 用途 | Token | 值 |
-|---|---|---|
-| 页面/卡片 | `Radius.card` | 16px |
-| 小型卡片 | `Radius.cardSmall` | 12px |
-| 输入框/表单 | `Radius.input` | 8px |
-| 按钮/胶囊 | `Radius.full` | 9999px |
-
-**规则：** 独立卡片 16px；胶囊按钮 9999px（切边与正方向对齐）；表单字段 8px。
-
-## 5. 间距系统
-
-| Token | 值 | 用途 |
-|---|---|---|
-| `Spacing.xxs` | 4px | 极紧组间 |
-| `Spacing.xs` | 8px | 组内紧凑 |
-| `Spacing.sm` | 12px | 卡片内部边距基准 |
-| `Spacing.md` | 16px | 组间、按钮间距 |
-| `Spacing.lg` | 20px | 卡片内边距 |
-| `Spacing.xl` | 24px | 页面内容顶部边距、模块间距 |
-| `Spacing.xxl` | 32px | 组件与组件之间 |
-
-**节奏：** 组内紧凑（8/12px），组间放松（16/20/24/32px）。禁止用不相关的大留白拆一个板块。
-
-## 6. 组件与状态
-
-- **Card（卡片）** — 白底 + 1px hairline 边框，圆角 16；悬浮状态用 0.5pt 实色 hairline 边 + 微阴影。
-- **Button（按钮）**
-  - 主按钮：`background = ink`，白字，胶囊形；按下变 `#222222`。
-  - 次按钮：白底 + ink 边框，等距前景。
-  - 第三按钮：白底，细灰边。
-- **Form Fields** — 白底，hairline 边，radius 8；焦点变 2px hairline 深灰边；空字段用到的 + success 绿。
-- **Search Bar** — 白底 + hairline + 圆角 8，文字 #5F5F5F。
-- **Badge** — 球形 + 极小字 + hairline 边（成功用浅绿底）。
-- **Keyboard（键盘界面）** — 键盘卡面全白（#FFFFFF），键目 ink，键体 pressed #E5E7EB，键帽 secondary/hint 用 stone；工具栏白底，candidate 文字 #0A0A0A；键盘相对 host 区完全透明（极简白 = 无色叠）。
-- **Avatar（可选）** — 方形占位，圆角 8，填 surface。
-
-## 7. 运动与时长
-
-- 默认 ease-out，150–200ms（hover/focus 反馈）；关键动作（上屏/切换）无过渡。
-- 禁止 layout 动画（top/left/size 变化）。
-- 尊重 prefers-reduced-motion（UIKit 部分用 UIView.animate 时加 animationEnabled 守卫）。
-
-## 8. 暗模式策略
-
-**亮色是主体验，暗色是同构的第二套，不是把白卡堆在黑底上。**
-
-- 所有语义色是 `UIColor` 动态色（`UIColor { traits in ... }`），系统切换时无需重启、无需重绘。
-- 层级靠背景差 + hairline 双层承担：页面 `.systemGroupedBackground`（亮 `#F2F3F5` / 暗 `#000000`），卡片 `canvas`（亮白 / 暗 `#1C1C1E`），形成 iOS 分组语义的两级浮起。
-- 阴影只做 0.08 的辅助，不承担分界；分界永远是 1px hairline。这样亮色下不会发灰，暗色下不会出现"白卡发光"。
-- 键盘扩展不引用 `Design.Palette`（只用 `KeyboardTheme`），暗色系统上仍渲染白色卡面（`keyboardCanvas`），与 Apple 键盘惯例一致，避免"变暗了变难用"。
-- 禁止在暗色下用纯黑 `#000` 作卡片底：会和页面背景粘连，失去层级。
-
-
-## 9. 输入与无障碍
-
-- 按钮/可点击目标 ≥ 44×44pt。
-- 焦点环（iOS）可见；键盘 pressed 态颜色区分度 ≥ 4.5:1。
-- 非决定性信息只用 color-independent 符号 + 文字（OK 状态）。
-
-## 10. 签名参考
-
-参考资料：minimax 官方设计系统（design-catalog，4421 个 token 级别的体系以亮色为主）；全部 token 在 `Shared/DesignTokens.swift`。
-
----
-
-## 11. App 里面的规划设计（v2.2）
-
-### 11.1 App 页面规划（TabView 清单，职责细则）
-
-| Tab | 页面 | 职责 |
-|---|---|---|
-| 0 体验 | `HomeTestView` | 品牌条（键盘入口）+ 运行状态（两组分隔，可跳转）+ 试打区 v4 + 高频玩法卡 |
-| 1 皮肤 | `ThemeStudioView` | 主题预览与自定义（含切换暗色映射 `darkThemeID`） |
-| 2 AI 助手 | `AISettingsView` | AI 引擎/密钥、文风偏好、连通性诊断、AI 技能清单 |
-| 3 剪贴板 | `ClipboardPhrasesView` | 系统剪贴板预览 + 快捷短语管理 |
-| 4 设置 | `DictionarySettingsView` | 分类化设置中心：方案与布局 / 键盘手感 / 智能输入 / 模糊音 / 趣味字体 / 词库管理 六个分类入口，各自独立二级页；词库管理（自定义短语 + 个人词库 + TSV 导入导出）归入「词库管理」分类页 |
-| 入口 | `OnboardingGuideView` | 3 步启用灵犀输入法 |
-
-**状态卡约定：** 4×2 以上所有可点击元素 ≥ 44×44pt（`statusCard` minHeight 48 + padding 16）；文字与图标互不依赖。
-
-### 11.2 试打区 v4（`HomeTestView.sandboxCard`）规划
-
-- 标题行：`试打区` + `N 字`（monospacedDigit）+ 打字脉冲点（`TypingPulse`：灰色球 6pt，0.85 基准 → 0.8 + phase·0.4，opacity 0.15 → 0.7 + phase·0.3，0.5s 脉冲）+ 复制所有文字（有文本时可见）+ 禁用输入（锁定开关，锁定后编辑器 `allowsHitTesting(false)`，标签切换「解锁输入」）+ 收软键盘。
-- 输入区：`TextEditor` minHeight 160，留白 12，可滚动；输入中脉冲持续 0.5s 后淡出。
-- 底部动作行：模拟验证码短信 + 清空（≥ 44pt）。
-- **打字可见性：** 输入中脉冲点保证每次改动有可见反馈；占位文案仅在空状态；键盘组合口端（英文联想）已在 `refreshToolbar` 中可见（`composingDisplay = englishComposing`）。
-
-### 11.3 键盘优化方案（v2.2）
-
-**Hit testing（`KeyboardCanvasView.nearestKey`）：**
-- 核心区内圈 inset 1.5（原 3.5）；边缘/键缝扩边：`insetBy(dx: -3, dy: -5)`（原 -8）；空格键 `insetBy(dx: -2, dy: -4)`（原 dx -4, dy -10）。目的：按键中心热区保持，缝隙变小时不再抢占邻键。
-- 动态热区偏置保持（dist × 0.74）。
-
-**长按延迟（`scheduleLongPress`）：** backspace 0.30 / 带备选的 character 0.32 / punctuation 0.30 / space 0.22（原 0.34/0.38/0.35/0.25）。
-
-**空格跟踪器（`touchesMoved`）：** 激活阈值 dx ≥ 10（原 14）；每步（10pt）发 `cursorMove` + `KeyboardVibrator.shared.spaceTick()`（动态敲击）。
-
-**音效（`FeedbackManager`/`KeyboardVibrator`）：**
-- 静态音（gated `keySoundEnabled`，走 controller 事件）：字母 press/commit、删除、功能键（letter/delete/modifier，依字段类型分层）。
-- 动态音（新增）：`triggerCursorSound()` — 触发点：`cursorMove`（Space 跟踪器每步 + TextEditingPanel 方向键）、`glideCompleted`、`selectCandidate`、`handleLongPressCandidate`、候选栏点击（`KeyboardVibrator.shared.candidateTick()`）。
-
-**震动映射（`KeyboardVibrator`）：**
-- `lightTap`（touchBegan 所有键）+ `prepare()`；`softTap`（空格跟踪器开始/每步）；`spaceTick`（空格跟踪器动态敲击，选择级 + 预热）；`mediumTap`（上屏/语言切换）；`heavyTap`（退格重选删）；`candidateTick`（候选高亮移动/选中）。
-
-**AI 顶工具栏（`TopToolbarView`）：**
-- 功能按钮 44pt（`buttonsStack` height 44，垂直居中），触摸目标符合 44×44 最低要求。
-- composing 预览升级：semibold 13.5 + `candidateHighlight`（原 11.5 mono）——输入中可见性提升。
-- AI 按钮聚焦态（`aiPanelActive`）保留，为默认高亮。
-
-**候选栏（`CandidateBarView`）：**
-- 首选：ink 实底 + 白字；其余：文字 + hairline 0.5 边（层次与对比提升）。
-- 动态交互：点选触发 `candidateTick`；长按 pin/forget（置顶/遗忘）已有，controller 侧补动态音。
-
-### 11.4 目标
-键盘按键命中更准（误触减少），输入有节奏感（音+震），输入中文字可见（英文联想 + 小试打区脉冲），老用户零配置即可感知提升。
-
----
-
-## 12. App 共享组件库（`App/Views/LingxiComponents.swift`）
-
-新页面一律用这些组件，不再手写颜色、圆角和按钮样式。
-
-| 组件 | 用途 | 关键约定 |
-|---|---|---|
-| `LXCard` | 非 List 页面的白底卡片 | 圆角 16 + 0.5pt hairline，内边距 14 |
-| `LXIconTile` | 行首图标块 | 主题色 12% 浅底，`size` 默认 32 |
-| `LXTag` | 小标签 / 徽标 | 默认中性描边；`filled: true` 用主题色浅底 |
-| `LXCapsuleButtonStyle` | 全部按钮 | `prominent` 实底白字；`wide` 撑满、高 46；视觉 32pt、热区补足 44pt（§9） |
-| `LXToggleRow` | 设置开关 | 标题 + 一行白话说明，主题色 |
-| `LXNavRow` | 二级页入口 | 图标块 + 标题 + 说明 + 可选徽标 |
-| `LXEmptyState` | 空状态 | 图标 + 标题 + 说明，居中 |
-| `LXFlowLayout` | 自动换行的标签墙 | iOS 16 `Layout`；超过 2 个标签的一行必须用它，防止 iPhone SE 宽度溢出 |
-| `LXRemovableChip` / `LXAddFieldRow` | 可删词条 / 新增输入 | 回车提交 |
-| `.lxToast($msg)` | 底部浮动提示 | 成功 / 提示 2.5s、失败 5s 自动消失；按文案判断语气（`Shared/ToastText.swift`，有单元测试）；成功 / 失败带触觉反馈；VoiceOver 播报；尊重「减弱动态效果」 |
-| `.lxReadableWidth()` | 滚动页内容宽度 | 上限 680pt 居中，iPad 不被拉满 |
-
-**硬性规则**
-1. `@State` 的初始值表达式在每次创建视图结构体时都会执行，iOS 16 的 `NavigationLink` 又会在上级页面每次重绘时创建目标视图——所以 `@State` 初始值只放轻量默认值，真实数据在 `.task` / `.onAppear` 里读取。
-2. `body` 里禁止读盘、开数据库或做遍历计算（如 `diagnose()`、`*Store.load()`、`syncNamespaceDashboardSummary()`）：放进 `@State`，在 `.task` / `.onAppear` / 数据变化后刷新。`AppState` 是 `@EnvironmentObject`，任意字段变化都会让所有页面重绘。
-3. 删除、清空、退出、重新签发等不可逆操作必须二次确认（`confirmationDialog`）。
-4. 机密内容（API Key、保险箱）复制走 `ConcealedPasteboard`；个人数据导出走文件，不进系统剪贴板。
-5. 信息类文字用 `stone`（4.62:1），`muted` 只用于占位文字和装饰图标。
-6. 白字只能放在 `accent / success / error / warning` 底上；`ink` 底的文字用 `canvas`，深色模式下才会自动反转。
-7. 文案里不写 emoji 和 ✓ 前缀；判断 emoji 前缀时注意 Swift 按字形簇比较，`"⚠️"` ≠ `"⚠"`。
-8. 涉及生物验证的功能要考虑「设备未设锁屏密码」的情况（`BiometricAuthHelper.isDeviceSecured`），不能让用户误以为数据已上锁。
-9. 非「通过 Apple 登录」的按钮不能使用 Apple 标志。
-
----
-
-> 补充规则 10：正文文字用文本样式（`.subheadline`、`.footnote.weight(.semibold)` 等）跟随系统字号；固定字号只用于图标、固定高度的胶囊和模拟键盘的预览。
 
 ## Changelog
 

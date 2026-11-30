@@ -679,7 +679,8 @@ final class AIClient {
         preferDeep: Bool = false,
         modelOverride: String? = nil,
         thinkingOverride: AIThinkingMode? = nil,
-        allowMarkdown: Bool = false
+        allowMarkdown: Bool = false,
+        includePersonalContext: Bool = true
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         streamConversationEvents(
             turns: [AIChatTurn(role: "user", content: prompt)],
@@ -690,7 +691,8 @@ final class AIClient {
             preferDeep: preferDeep,
             modelOverride: modelOverride,
             thinkingOverride: thinkingOverride,
-            allowMarkdown: allowMarkdown
+            allowMarkdown: allowMarkdown,
+            includePersonalContext: includePersonalContext
         )
     }
 
@@ -704,7 +706,8 @@ final class AIClient {
         preferDeep: Bool = false,
         modelOverride: String? = nil,
         thinkingOverride: AIThinkingMode? = nil,
-        allowMarkdown: Bool = false
+        allowMarkdown: Bool = false,
+        includePersonalContext: Bool = true
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -810,7 +813,8 @@ final class AIClient {
                         base: systemInstruction,
                         userPrompt: fallbackPrompt,
                         config: config,
-                        allowMarkdown: allowMarkdown
+                        allowMarkdown: allowMarkdown,
+                        includePersonalContext: includePersonalContext
                     )
                     if !shieldMapping.isEmpty {
                         finalSystem += "\n【隐私占位符约束】输入文本中的 [PHONE_n]、[ID_n]、[EMAIL_n]、[CARD_n]、[SECRET_n]、[IP_n]、[PRIV_n] 为受保护占位符，请在输出中按原样保留这些占位符，不要篡改或省略方括号。"
@@ -901,7 +905,8 @@ final class AIClient {
         featureTag: String = "ai_assistant",
         preferFast: Bool = false,
         preferDeep: Bool = false,
-        allowMarkdown: Bool = false
+        allowMarkdown: Bool = false,
+        includePersonalContext: Bool = true
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -913,7 +918,8 @@ final class AIClient {
                         featureTag: featureTag,
                         preferFast: preferFast,
                         preferDeep: preferDeep,
-                        allowMarkdown: allowMarkdown
+                        allowMarkdown: allowMarkdown,
+                        includePersonalContext: includePersonalContext
                     ) {
                         if case .answer(let text) = event, !text.isEmpty {
                             continuation.yield(text)
@@ -1028,8 +1034,12 @@ final class AIClient {
         base: String,
         userPrompt: String,
         config: AIConfig,
-        allowMarkdown: Bool = false
+        allowMarkdown: Bool = false,
+        includePersonalContext: Bool = true
     ) -> String {
+        if !includePersonalContext {
+            return base + "\n" + (allowMarkdown ? AITextSanitizer.richMarkdownOutputRule : AITextSanitizer.plainTextOutputRule)
+        }
         var result = DynamicTemplateEngine.containsVariables(base) ? DynamicTemplateEngine.render(base) : base
         let sceneRule = config.activeScenePersona.systemRule
         if !sceneRule.isEmpty {

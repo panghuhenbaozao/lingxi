@@ -17,6 +17,14 @@ struct LingxiApp: App {
                 .onOpenURL { url in
                     guard url.scheme == "lingxi" else { return }
                     switch url.host {
+                    case "keyboard-receipt":
+                        appState.requestedTab = 0
+                        if let receipt = KeyboardConfigTransfer.receipt(from: url),
+                           appState.acceptKeyboardReceipt(receipt) {
+                            appState.globalToastMessage = "键盘已确认接收本批配置，可以开始试打。"
+                        } else {
+                            appState.globalErrorMessage = "回执已过期或不属于当前配置，请重新传递。"
+                        }
                     case "auth-callback":
                         Task {
                             // 从浏览器回到 App 完成登录：成功或失败都要告诉用户，不能悄无声息
@@ -75,7 +83,6 @@ struct LingxiApp: App {
                                    !newest.contentText.hasPrefix(ClipboardRelayCrypto.prefix),
                                    !ClipboardClassifier.isSensitiveContent(newest.contentText) {
                                     await MainActor.run {
-                                        UIPasteboard.general.string = newest.contentText
                                         appState.reloadClipboard()
                                     }
                                 }

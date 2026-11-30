@@ -1,101 +1,86 @@
 import SwiftUI
 import UIKit
 
-/// 启用灵犀输入法引导（v6）：3 步，每步实时显示完成状态，主按钮随进度切换；从系统设置返回自动刷新。
+/// 基础启用与可选能力分开：个人签名、离线使用不需要先登录或配置 AI。
 struct OnboardingGuideView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
-    private var step1Done: Bool { appState.isKeyboardEnabled }
-    private var step2Done: Bool { appState.isKeyboardFullAccessConfirmed }
-    private var allDone: Bool { step1Done && step2Done }
+    private var hasKeyboardEvidence: Bool {
+        appState.keyboardHeartbeat != nil || appState.configTransferState.receipt != nil
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    VStack(spacing: 12) {
-                        LXIconTile(
-                            icon: allDone ? "checkmark.seal.fill" : "keyboard",
-                            tint: allDone ? Color(Design.Palette.success) : Color(Design.Palette.accent),
-                            size: 60
-                        )
-                        Text(allDone ? "灵犀输入法已可以使用" : "3 步启用灵犀输入法")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(Color(Design.Palette.ink))
-                        Text(allDone
-                             ? "在任意 App 的输入框里切换到灵犀键盘就能开始打字。"
-                             : "大约 30 秒。完成后回到这里，状态会自动更新。")
-                            .font(.footnote)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundStyle(Color(Design.Palette.accent))
+                        Text("先打出第一句话")
+                            .font(.largeTitle.weight(.bold))
+                        Text("只需添加并切换键盘。其他权限留到需要时再开。")
+                            .font(.subheadline)
                             .foregroundStyle(Color(Design.Palette.stone))
-                            .multilineTextAlignment(.center)
+                    }
+                    LXCard {
+                        VStack(alignment: .leading, spacing: 24) {
+                            step("1", title: "添加灵犀键盘", done: appState.isKeyboardEnabled,
+                                 detail: "打开系统设置 → 通用 → 键盘 → 键盘 → 添加新键盘，选择「灵犀输入法」。")
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Label("打开系统设置", systemImage: "arrow.up.forward.app")
+                            }
+                            .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                            step("2", title: "切换并试打", done: hasKeyboardEvidence,
+                                 detail: "返回这里的试打框，长按地球图标选择「灵犀输入法」，输入一句话。系统密码框可能不允许第三方键盘。")
+                            Button("返回试打") {
+                                appState.requestedTab = 0
+                                dismiss()
+                            }
+                            .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("可选：完全访问")
+                            .font(.headline)
+                        Text("需要联网 AI、剪贴板或个人签名下的配置传递时，在灵犀键盘设置里允许完全访问。不开启也可以离线打字。照片、位置和麦克风另按功能授权。")
+                            .font(.subheadline)
+                            .foregroundStyle(Color(Design.Palette.stone))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                }
-
-                Section {
-                    stepRow(
-                        number: 1,
-                        title: "添加键盘",
-                        detail: "点下方按钮进入系统设置，依次点「键盘」→ 打开「灵犀输入法」。",
-                        hint: "找不到？也可以在 设置 → 通用 → 键盘 → 键盘 → 添加新键盘 里选择「灵犀输入法」。",
-                        done: step1Done,
-                        isCurrent: !step1Done
-                    )
-                    stepRow(
-                        number: 2,
-                        title: "允许完全访问",
-                        detail: "在同一页面打开「允许完全访问」，然后切到灵犀键盘一次，这一步就会自动打勾。",
-                        hint: "平时打字完全在本机离线运行，不会上传你输入的内容；只有主动用 AI、翻译、跨屏接力时才联网。",
-                        done: step2Done,
-                        isCurrent: step1Done && !step2Done
-                    )
-                    stepRow(
-                        number: 3,
-                        title: "切换到灵犀键盘",
-                        detail: "在任意输入框长按键盘左下角的地球图标，选择「灵犀输入法」。",
-                        hint: nil,
-                        done: allDone,
-                        isCurrent: allDone
-                    )
-                }
-            }
-            .listStyle(.insetGrouped)
-            .safeAreaInset(edge: .bottom) {
-                Group {
-                    if allDone {
-                        Button {
-                            appState.requestedTab = 0
-                            dismiss()
-                        } label: {
-                            Label("去首页试打", systemImage: "keyboard")
-                        }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                    } else {
-                        Button {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
+                    if !AppGroup.isAvailable {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("你正在使用独立沙盒")
+                                .font(.headline)
+                            Text("这与当前签名和权限有关，不影响键盘使用内置词库。App 修改设置后，使用本机配置交接；也可以在键盘快捷设置中直接调整。未收到键盘确认时，App 不会把未知权限显示成已开启。")
+                                .font(.subheadline)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("查看个人签名配置交接") {
+                                dismiss()
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 350_000_000)
+                                    appState.showConfigurationTransfer = true
+                                }
                             }
-                        } label: {
-                            Label("打开系统设置", systemImage: "gearshape.fill")
+                            .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
                         }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.regularMaterial)
+                .lxReadableWidth()
+                .padding(20)
             }
-            .navigationTitle("启用灵犀输入法")
+            .background(Color(Design.Palette.surface))
+            .navigationTitle("启用键盘")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                        .fontWeight(.semibold)
-                }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             .onAppear { appState.refreshAll() }
             .onChange(of: scenePhase) { phase in
@@ -104,41 +89,24 @@ struct OnboardingGuideView: View {
         }
     }
 
-    private func stepRow(number: Int, title: String, detail: String, hint: String?, done: Bool, isCurrent: Bool) -> some View {
+    private func step(_ number: String, title: String, done: Bool, detail: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(done ? Color(Design.Palette.success) : (isCurrent ? Color(Design.Palette.accent) : Color(Design.Palette.surface)))
-                    .frame(width: 28, height: 28)
-                if done {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(Color.white)
-                } else {
-                    Text("\(number)")
-                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(isCurrent ? Color.white : Color(Design.Palette.stone))
-                }
+            Group {
+                if done { Image(systemName: "checkmark") }
+                else { Text(number) }
             }
-            VStack(alignment: .leading, spacing: 5) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color(Design.Palette.ink))
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(done ? Color(Design.Palette.success) : Color(Design.Palette.accent))
+            .frame(width: 30, height: 30)
+            .background(Color(Design.Palette.surface), in: Circle())
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.headline)
                 Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(Color(Design.Palette.charcoal))
+                    .font(.subheadline)
+                    .foregroundStyle(Color(Design.Palette.stone))
                     .fixedSize(horizontal: false, vertical: true)
-                if let hint, !done {
-                    Text(hint)
-                        .font(.caption)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
         }
-        .padding(.vertical, 6)
-        .opacity(done && !isCurrent ? 0.7 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("第 \(number) 步，\(title)，\(done ? "已完成" : "未完成")。\(detail)")
     }
 }

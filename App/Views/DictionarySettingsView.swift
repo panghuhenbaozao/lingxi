@@ -2,204 +2,88 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// 设置中心：分类入口首页 + 各分类二级页。
-/// 原「词库与设置」单页 40+ 项设置扁平堆叠、词库管理被淹没，
-/// 重构为 6 个分类入口，每类一屏，词库管理独立成页。
+/// 设置按任务分组，搜索与目录共用路由；账号为可选服务。
 struct DictionarySettingsView: View {
     @EnvironmentObject private var appState: AppState
-    @AppStorage("lastBackupExportAt") private var lastBackupExportAt: Double = 0
-    @State private var showAppleSignInSheet = false
-    /// 引擎健康分与地域上下文：诊断与位置读取需要访问词库/磁盘，只在进入页面时刷新，避免每次刷新界面都重复读盘
-    @State private var cachedHealthScore: Int?
-    @State private var cachedGeo = GeoLocationContext()
+    @State private var query = ""
+    private let groups = ["输入与手感", "词库与个人习惯", "数据与隐私", "帮助"]
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    if appState.isCloudAuthenticated {
-                        NavigationLink {
-                            CloudAccountView()
-                        } label: {
-                            appleAccountHeaderRow(
-                                title: appState.cloudConfig.username.isEmpty ? "灵犀账号" : appState.cloudConfig.username,
-                                subtitle: appState.cloudConfig.email.isEmpty ? "云端同步已连接" : appState.cloudConfig.email,
-                                isSignedIn: true
-                            )
-                        }
-                    } else {
+                if query.isEmpty {
+                    Section {
+                        ConfigurationDeliveryCard()
                         Button {
-                            showAppleSignInSheet = true
+                            appState.showPermissionsCenter = true
                         } label: {
-                            HStack {
-                                appleAccountHeaderRow(
-                                    title: "登录灵犀账号",
-                                    subtitle: "同步个人词库、外观与设置",
-                                    isSignedIn: false
-                                )
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Color(Design.Palette.muted))
+                            LXNavRow(icon: "checkmark.shield", title: "权限与可用功能", subtitle: "基础打字不必全部授权")
+                        }
+                    }
+                }
+                ForEach(groups, id: \.self) { group in
+                    let pages = KeyboardSettingsPage.allCases.filter { $0.group == group && $0.matches(query) }
+                    if !pages.isEmpty {
+                        Section(group) {
+                            ForEach(pages) { page in
+                                NavigationLink { destination(page) } label: {
+                                    HStack(spacing: 12) {
+                                        LXIconTile(icon: page.icon, size: 30)
+                                        Text(page.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(Color(Design.Palette.ink))
+                                    }
+                                    .padding(.vertical, 5)
+                                }
+                                .accessibilityIdentifier("settings.\(page.rawValue)")
                             }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-
-                Section("输入") {
-                    settingsLink(icon: "sparkles", tint: Design.Palette.accent, title: "AI 自动托管",
-                                 value: appState.settings.aiAutopilotMode.shortBadge) {
-                        AIAutopilotHubView()
-                    }
-                    settingsLink(icon: "keyboard", tint: Design.Palette.ink, title: "输入方案与布局",
-                                 value: "\(appState.settings.inputScheme.shortBadge) · \(appState.settings.layoutMode.displayName)") {
-                        SchemeLayoutSettingsView()
-                    }
-                    settingsLink(icon: "hand.tap", tint: Design.Palette.ink, title: "手感与划动",
-                                 value: appState.settings.hapticStrength.displayName) {
-                        KeyboardFeelSettingsView()
-                    }
-                    settingsLink(icon: "rectangle.3.offgrid", tint: Design.Palette.ink, title: "工具栏与候选栏",
-                                 value: "\(Int(appState.settings.candidateFontSize))pt") {
-                        ToolbarSettingsView()
-                    }
+                if !KeyboardSettingsPage.allCases.contains(where: { $0.matches(query) }) {
+                    LXEmptyState(icon: "magnifyingglass", title: "没有找到设置", message: "试试「声音」「九键」「备份」或「配置」。")
                 }
-
-                Section("纠错与词库") {
-                    settingsLink(icon: "wand.and.stars", tint: Design.Palette.ink, title: "智能纠错与联想",
-                                 value: appState.settings.typoCorrectionEnabled ? "已开启" : "已关闭") {
-                        SmartInputSettingsView()
+                if query.isEmpty {
+                    Section {
+                        NavigationLink { CloudAccountView() } label: {
+                            LXNavRow(icon: "person.crop.circle", title: appState.isCloudAuthenticated ? "灵犀账号" : "账号与云端（可选）", subtitle: "未登录也能使用离线输入与本机配置交接")
+                        }
+                        NavigationLink { LocalDiagnosticsView() } label: {
+                            LXNavRow(icon: "stethoscope", title: "本机诊断与使用支持", subtitle: "签名、配置交接与无正文诊断")
+                        }
+                    } footer: {
+                        Text("灵犀 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") · 本地优先")
                     }
-                    settingsLink(icon: "waveform", tint: Design.Palette.ink, title: "模糊音",
-                                 value: appState.settings.fuzzy.enabledCount > 0 ? "\(appState.settings.fuzzy.enabledCount) 组" : "关闭") {
-                        FuzzyPinyinSettingsView()
-                    }
-                    settingsLink(icon: "book.closed", tint: Design.Palette.ink, title: "词库与地标",
-                                 value: "\(appState.userWords.count) 词") {
-                        LexiconAndLocationHubView()
-                    }
-                }
-
-                Section {
-                    settingsLink(icon: "chart.bar", tint: Design.Palette.ink, title: "打字统计",
-                                 value: "今日 \(appState.typingStatsSummary.todayChars) 字") {
-                        TypingStatsView()
-                    }
-                    settingsLink(icon: "icloud.and.arrow.up", tint: Design.Palette.ink, title: "同步与备份",
-                                 value: appState.isCloudAuthenticated ? "云端" : "本地") {
-                        DataSyncAndBackupHubView()
-                    }
-                    settingsLink(icon: "lock.shield", tint: Design.Palette.ink, title: "本地加密保险箱",
-                                 value: appState.secureVaultItems.isEmpty ? "空" : "\(appState.secureVaultItems.count) 条") {
-                        SecureVaultSubView()
-                    }
-                    settingsLink(icon: "stethoscope", tint: Design.Palette.ink, title: "指南与诊断",
-                                 value: AppGroup.isAvailable ? "正常" : "侧载") {
-                        UsageGuideAndDiagnosticsView()
-                    }
-                } header: {
-                    Text("数据与隐私")
-                } footer: {
-                    Text("灵犀输入法 \(appVersionText) · 本地优先 · 隐私隔离")
-                        .font(.caption2)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 16)
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("设置")
-            .task {
-                cachedHealthScore = EngineHealthAndSustainabilityService.shared.diagnose().healthScore
-                cachedGeo = GeoLocationContext.load()
-            }
-            .onAppear {
-                cachedGeo = GeoLocationContext.load()
-            }
-            .sheet(isPresented: $showAppleSignInSheet) {
-                AppleStyleSignInSheet()
-            }
+            .searchable(text: $query, prompt: "搜索声音、九键、词库、备份…")
+            .onAppear { appState.reloadSharedThemeAndSettingsIfNeeded() }
         }
     }
 
-    private func appleAccountHeaderRow(title: String, subtitle: String, isSignedIn: Bool) -> some View {
-        HStack(spacing: 14) {
-            UserAvatarView(size: 60, showEditBadge: false)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(isSignedIn ? Color(Design.Palette.ink) : Color(Design.Palette.accent))
-                Text(subtitle)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 6)
-    }
-
-    private var appVersionText: String {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "--"
-        let build = info?["CFBundleVersion"] as? String ?? ""
-        return build.isEmpty ? "v\(version)" : "v\(version) (\(build))"
-    }
-
-    private var stylishFontName: String {
-        StylishFontStyle(rawValue: appState.settings.stylishFontID)?.displayName ?? "常规"
-    }
-
-    private var cloudAccountSubtitle: String {
-        let tags = appState.habitProfile.habitTags
-        let tagSummary = tags.first ?? "实时画像就绪"
-        if appState.isCloudAuthenticated {
-            let user = appState.cloudConfig.username.isEmpty ? "API Key 已连接" : appState.cloudConfig.username
-            return "\(user) · \(tagSummary)"
-        }
-        return "登录 / 接入 API Key · 6位码跨屏剪贴板 · \(tagSummary)"
-    }
-
-    private var lexiconAndLocationSubtitle: String {
-        let geoPart = cachedGeo.isPopulated ? "\(cachedGeo.shortCityName)(\(cachedGeo.pois.count)地标)" : "6,403地名内置"
-        return "词库 \(appState.userWords.count) · 短语 \(appState.customWords.count) · \(geoPart)"
-    }
-
-    private var syncAndBackupSubtitle: String {
-        let mode = appState.isCloudAuthenticated ? "云端在线" : "本地备份"
-        let healthPart = cachedHealthScore.map { " · 健康 \($0) 分" } ?? ""
-        return "\(mode)\(healthPart) · \(backupSubtitle)"
-    }
-
-    private var backupSubtitle: String {
-        guard lastBackupExportAt > 0 else { return "从未备份" }
-        return "上次备份 " + Date(timeIntervalSince1970: lastBackupExportAt).formatted(.relative(presentation: .named))
-    }
-
-    private func settingsLink<Destination: View>(icon: String, tint: UIColor, title: String, value: String, @ViewBuilder destination: () -> Destination) -> some View {
-        NavigationLink {
-            destination()
-        } label: {
-            HStack(spacing: 12) {
-                LXIconTile(icon: icon, tint: Color(tint), size: 30)
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Color(Design.Palette.ink))
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Text(value)
-                    .font(.footnote)
-                    .foregroundStyle(Color(Design.Palette.stone))
-                    .lineLimit(1)
-            }
-            .padding(.vertical, 3)
+    @ViewBuilder
+    private func destination(_ page: KeyboardSettingsPage) -> some View {
+        switch page {
+        case .scheme: SchemeLayoutSettingsView()
+        case .feel: KeyboardFeelSettingsView()
+        case .toolbar: ToolbarSettingsView()
+        case .smart: SmartInputSettingsView()
+        case .fuzzy: FuzzyPinyinSettingsView()
+        case .lexicon: LexiconAndLocationHubView()
+        case .autopilot: AIAutopilotHubView()
+        case .stats: TypingStatsView()
+        case .sync: DataSyncAndBackupHubView()
+        case .vault: SecureVaultSubView()
+        case .guide: UsageGuideAndDiagnosticsView()
         }
     }
 }
 
 // MARK: - 输入方案与布局
 
-private struct SchemeLayoutSettingsView: View {
+struct SchemeLayoutSettingsView: View {
     @EnvironmentObject private var appState: AppState
 
     private var isWubi: Bool {
@@ -209,12 +93,26 @@ private struct SchemeLayoutSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Picker("键盘布局", selection: $appState.settings.layoutMode) {
+                Picker("键盘布局", selection: Binding(
+                    get: { appState.settings.layoutMode },
+                    set: { layout in
+                        appState.settings.layoutMode = layout
+                        if layout == .t9Nine && appState.settings.inputScheme.isWubi {
+                            appState.settings.inputScheme = .quanpin
+                        }
+                    }
+                )) {
                     ForEach(KeyboardLayoutMode.allCases) { m in
                         Text(m.displayName).tag(m)
                     }
                 }
-                Picker("输入方案", selection: $appState.settings.inputScheme) {
+                Picker("输入方案", selection: Binding(
+                    get: { appState.settings.inputScheme },
+                    set: { scheme in
+                        appState.settings.inputScheme = scheme
+                        if scheme.isWubi { appState.settings.layoutMode = .qwerty26 }
+                    }
+                )) {
                     ForEach(InputScheme.allCases) { s in
                         Text(s.displayName).tag(s)
                     }
@@ -225,7 +123,7 @@ private struct SchemeLayoutSettingsView: View {
                 Text("支持全拼、7 种双拼、五笔 86；双拼会在键帽上显示对应助记。")
             }
 
-            Section("布局") {
+            Section {
                 Picker("中文标点样式", selection: $appState.settings.punctuationStyle) {
                     ForEach(PunctuationStyle.allCases) { p in
                         Text(p.displayName).tag(p)
@@ -241,7 +139,13 @@ private struct SchemeLayoutSettingsView: View {
                         Text(p.displayName).tag(p)
                     }
                 }
+            } header: {
+                Text("布局")
+            } footer: {
+                Text("自动标点会结合中英文模式与附近文字。中文句末用「。」，英文、网址、邮箱和小数用「.」。长按标点选定的符号会原样输入；无法判断时可直接长按选「。」或「.」。")
             }
+
+            AdaptiveKeyboardSizeSection()
 
             Section {
                 LXToggleRow("四码唯一自动上屏", subtitle: "打满 4 码且只有一个候选时直接上屏", isOn: $appState.settings.wubiAutoCommitUnique4)
@@ -254,6 +158,7 @@ private struct SchemeLayoutSettingsView: View {
                      : "把输入方案切换为「五笔86」后可调整。")
             }
             .disabled(!isWubi)
+            KeyboardSettingsTryoutSection()
         }
         .navigationTitle("输入方案与布局")
         .navigationBarTitleDisplayMode(.inline)
@@ -262,11 +167,37 @@ private struct SchemeLayoutSettingsView: View {
 
 // MARK: - 键盘手感
 
-private struct KeyboardFeelSettingsView: View {
+struct KeyboardFeelSettingsView: View {
     @EnvironmentObject private var appState: AppState
+    @State private var previousComfort: KeyboardComfortSnapshot?
 
     var body: some View {
         Form {
+            Section {
+                ForEach(KeyboardComfortPreset.allCases) { preset in
+                    Button {
+                        previousComfort = KeyboardComfortSnapshot(settings: appState.settings)
+                        preset.apply(to: &appState.settings)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(preset.title).font(.subheadline.weight(.semibold))
+                            Text(preset.detail).font(.footnote).foregroundStyle(Color(Design.Palette.stone))
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .disabled(appState.settings.elderCareModeEnabled)
+                }
+                if let previousComfort {
+                    Button("撤销本次手感预设") {
+                        previousComfort.restore(to: &appState.settings)
+                        self.previousComfort = nil
+                    }
+                }
+            } header: {
+                Text("从一个舒服的起点开始")
+            } footer: {
+                Text(appState.settings.elderCareModeEnabled ? "大字关怀模式开启时保留其尺寸与反馈，请先在智能输入中关闭后再使用手感预设。" : "只修改震动、声音、按键气泡和高度，不改方案、词库和隐私选择。")
+            }
             Section("反馈") {
                 Picker("震动反馈", selection: $appState.settings.hapticStrength) {
                     ForEach(HapticStrength.allCases) { h in
@@ -317,6 +248,7 @@ private struct KeyboardFeelSettingsView: View {
             } footer: {
                 Text("开启后，打字中的拼音直接显示在当前 App 的输入框里；关闭则只在键盘候选栏显示。")
             }
+            KeyboardSettingsTryoutSection()
         }
         .navigationTitle("键盘手感与手势")
         .navigationBarTitleDisplayMode(.inline)
@@ -448,8 +380,6 @@ private struct DataSyncAndBackupHubView: View {
 
 private struct UsageGuideAndDiagnosticsView: View {
     @EnvironmentObject private var appState: AppState
-    @State private var bridgeStatus: String?
-    @State private var isSyncingBridge = false
     @State private var showOnboarding = false
     @State private var showDetails = false
 
@@ -486,7 +416,7 @@ private struct UsageGuideAndDiagnosticsView: View {
                             .foregroundStyle(Color(Design.Palette.ink))
                         Text(AppGroup.isAvailable
                              ? "设置、外观和词库会自动同步给键盘"
-                             : "免费侧载时系统会禁用共享目录，需要手动同步")
+                             : "当前没有可用共享目录，可使用本机配置交接。")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                             .fixedSize(horizontal: false, vertical: true)
@@ -502,30 +432,7 @@ private struct UsageGuideAndDiagnosticsView: View {
                     )
                 }
 
-                if !AppGroup.isAvailable {
-                    Button {
-                        Task {
-                            isSyncingBridge = true
-                            defer { isSyncingBridge = false }
-                            let res = await appState.copySideloadBridgeTokenAndSync()
-                            bridgeStatus = res.message.hasPrefix("✓")
-                                ? String(res.message.dropFirst()).trimmingCharacters(in: .whitespaces)
-                                : res.message
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isSyncingBridge {
-                                ProgressView().controlSize(.small).tint(Color.white)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text(isSyncingBridge ? "正在同步…" : "复制云桥接凭证给键盘")
-                        }
-                    }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                    .disabled(isSyncingBridge)
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                }
+                ConfigurationDeliveryCard()
 
                 DisclosureGroup("技术详情", isExpanded: $showDetails) {
                     LabeledContent("App Group", value: AppGroup.isAvailable ? "已打通" : "沙盒隔离")
@@ -551,7 +458,7 @@ private struct UsageGuideAndDiagnosticsView: View {
                 Text("共享状态诊断")
             } footer: {
                 if !AppGroup.isAvailable {
-                    Text("复制凭证后切到灵犀键盘（需开启「允许完全访问」）即可自动认领，之后外观和打字统计会通过你的国内云端双向同步。")
+                    Text("配置交接只在本机进行。复制后需在键盘快捷设置中接收，并返回回执；云端同步需要另行登录和启用。")
                 }
             }
 
@@ -578,7 +485,6 @@ private struct UsageGuideAndDiagnosticsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("指南与共享诊断")
         .navigationBarTitleDisplayMode(.inline)
-        .lxToast($bridgeStatus)
         .sheet(isPresented: $showOnboarding) {
             OnboardingGuideView()
         }
@@ -866,7 +772,7 @@ private struct LexiconTextFile: FileDocument {
     }
 }
 
-private struct LexiconSettingsView: View {
+struct LexiconSettingsView: View {
     @EnvironmentObject private var appState: AppState
 
     private enum ImportTarget: String, Identifiable {
@@ -894,6 +800,9 @@ private struct LexiconSettingsView: View {
     // 个人词库（本页自行读取更多条目：AppState 只缓存最近 250 条，搜索需要覆盖更多）
     @State private var words: [UserWordEntry] = []
     @State private var wordsLoaded = false
+    @State private var personalWord = ""
+    @State private var personalPinyin = ""
+    @State private var singleCharactersOnly = false
     @State private var searchText = ""
     @State private var showClearConfirm = false
     private static let wordLoadLimit = 2000
@@ -916,9 +825,10 @@ private struct LexiconSettingsView: View {
 
     private var filteredWords: [UserWordEntry] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return words }
+        let source = singleCharactersOnly ? words.filter { $0.word.count == 1 } : words
+        guard !q.isEmpty else { return source }
         let qCompact = q.replacingOccurrences(of: " ", with: "")
-        return words.filter {
+        return source.filter {
             $0.word.lowercased().contains(q)
                 || $0.py.replacingOccurrences(of: "'", with: "").contains(qCompact)
                 || $0.abbr.lowercased().contains(qCompact)
@@ -943,6 +853,7 @@ private struct LexiconSettingsView: View {
 
     var body: some View {
         Form {
+            pronunciationSection
             customPhraseSection
             personalLexiconSection
             communitySection
@@ -1002,6 +913,34 @@ private struct LexiconSettingsView: View {
     }
 
     // MARK: 自定义短语
+
+    private var pronunciationSection: some View {
+        Section {
+            TextField("生僻字、人名或词语，如 昱", text: $personalWord)
+                .autocorrectionDisabled()
+            TextField("逐字拼音，如 yu 或 zhong qing", text: $personalPinyin)
+                .keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("保存读音并置顶") {
+                let word = personalWord.trimmingCharacters(in: .whitespacesAndNewlines)
+                if appState.savePersonalPronunciation(word: word, pinyin: personalPinyin) {
+                    reloadWords()
+                    personalWord = ""
+                    personalPinyin = ""
+                    toast = "已保存「\(word)」的读音；不会计为一次打字使用"
+                } else {
+                    errorToast = "请逐字填写有效拼音，每字一个音节，用空格分隔，不带声调"
+                }
+            }
+            .disabled(LexiconTSVParser.normalizedPersonalPinyin(
+                word: personalWord.trimmingCharacters(in: .whitespacesAndNewlines), pinyin: personalPinyin) == nil)
+        } header: {
+            Text("生僻字与专用读音")
+        } footer: {
+            Text("支持单字、人名和多音字。每字一个音节，ü 可写 v。同一词可保留多个读音，保存不会覆盖其他读音；旧读音可在下方左滑遗忘。AI 不会用笔记标题猜读音。")
+        }
+    }
 
     private var customPhraseSection: some View {
         Section {
@@ -1163,6 +1102,7 @@ private struct LexiconSettingsView: View {
 
     private var personalLexiconSection: some View {
         Section {
+            Toggle("只看单个汉字", isOn: $singleCharactersOnly)
             if !wordsLoaded {
                 HStack {
                     Spacer()
@@ -1194,6 +1134,7 @@ private struct LexiconSettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("清除搜索")
+                        .help("清除搜索")
                     }
                 }
                 .frame(minHeight: 36)
@@ -1262,7 +1203,7 @@ private struct LexiconSettingsView: View {
                     .foregroundStyle(Color(Design.Palette.stone))
             }
             Spacer(minLength: 6)
-            Text("\(entry.freq) 次")
+            Text("权重 \(entry.freq)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(Color(Design.Palette.stone))
         }

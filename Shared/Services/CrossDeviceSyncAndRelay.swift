@@ -118,6 +118,15 @@ public enum ClipboardRelayCrypto {
         }
         return text
     }
+
+    public static func openForImport(_ payload: String, pairCode: String) -> String? {
+        guard payload.utf8.count <= 128 * 1024 else { return nil }
+        let text = open(payload.trimmingCharacters(in: .whitespacesAndNewlines), pairCode: pairCode)
+        guard !text.hasPrefix(prefix), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !text.contains(SideloadConfigBridge.tokenPrefix), !text.contains(KeyboardConfigTransfer.receiptPrefix),
+              !ClipboardClassifier.isSensitiveContent(text) else { return nil }
+        return text
+    }
 }
 
 public struct ClipboardRelayConfig: Codable, Equatable {
@@ -172,7 +181,7 @@ public struct ClipboardRelayConfig: Codable, Equatable {
     /// 空码或旧版共用码都需要换成本机私有码
     public static func needsPrivatePairCode(_ code: String) -> Bool {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed == legacySharedPairCode
+        return !ClipboardRelayService.isValidPairCode(trimmed) || trimmed == legacySharedPairCode
     }
 
     @discardableResult
@@ -204,6 +213,19 @@ public final class ClipboardRelayService {
         String(format: "%06d", Int.random(in: 100_000...999_999))
     }
 
+    public static func isValidPairCode(_ code: String) -> Bool {
+        code.utf8.count == 6 && code.utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    private static func importable(_ item: RelayedClipboardItem, pairCode: String) -> RelayedClipboardItem? {
+        guard item.pairCode == pairCode, item.id > 0,
+              let text = ClipboardRelayCrypto.openForImport(item.contentText, pairCode: pairCode) else { return nil }
+        return RelayedClipboardItem(id: item.id, pairCode: pairCode, contentText: text,
+            category: ClipboardClassifier.classify(text).rawValue,
+            extractedCode: ClipboardClassifier.extractVerificationCode(from: text),
+            senderDevice: item.senderDevice, createdAt: item.createdAt)
+    }
+
     /// 秒传文本或验证码到 6 位匹配码通道（端侧先过 L1 敏感形态拦截）
     @discardableResult
     public func push(text: String, pairCode: String, senderDevice: String = "iPhone") async throws -> RelayedClipboardItem {
@@ -215,7 +237,7 @@ public final class ClipboardRelayService {
             throw CloudBackendError.badRequest("L1 安全防线：检测到身份证号/银行卡/私钥/密码，已自动拦截跨屏传输")
         }
         let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard code.count >= 4 else {
+        guard Self.isValidPairCode(code) else {
             throw CloudBackendError.badRequest("请输入 6 位跨屏匹配码")
         }
 
@@ -228,7 +250,7 @@ public final class ClipboardRelayService {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let relayCfg = ClipboardRelayConfig.load()
         let wireText = relayCfg.relayEncryptEnabled
-            ? ((try? ClipboardRelayCrypto.seal(trimmed, pairCode: code)) ?? trimmed)
+            ? (try ClipboardRelayCrypto.seal(trimmed, pairCode: code))
             : trimmed
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "pairCode": code,
@@ -241,16 +263,9 @@ public final class ClipboardRelayService {
             throw CloudBackendError.serverError("跨屏秒传失败，请检查后端连接")
         }
         let rawItem = try JSONDecoder().decode(RelayedClipboardItem.self, from: data)
-        let decodedText = ClipboardRelayCrypto.open(rawItem.contentText, pairCode: code)
-        let item = RelayedClipboardItem(
-            id: rawItem.id,
-            pairCode: rawItem.pairCode,
-            contentText: decodedText,
-            category: rawItem.category,
-            extractedCode: rawItem.extractedCode,
-            senderDevice: rawItem.senderDevice,
-            createdAt: rawItem.createdAt
-        )
+        guard let item = Self.importable(rawItem, pairCode: code) else {
+            throw CloudBackendError.badRequest("接力内容校验或解密失败，未保存")
+        }
         _ = ClipboardStore.record(item.contentText, changeCount: nil)
         return item
     }
@@ -258,7 +273,7 @@ public final class ClipboardRelayService {
     /// 从 6 位匹配码通道拉取跨端剪贴板/验证码，并自动写入本地 ClipboardStore 供键盘顶栏全栏接管展示
     public func pullLatest(pairCode: String) async throws -> [RelayedClipboardItem] {
         let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return [] }
+        guard Self.isValidPairCode(code) else { throw CloudBackendError.badRequest("请输入 6 位数字匹配码") }
         let baseURL = CloudBackendConfig.load().normalizedBaseURL
         guard let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: baseURL + "/api/v1/relay/clipboard?code=\(encoded)") else {
@@ -272,28 +287,28 @@ public final class ClipboardRelayService {
             let items: [RelayedClipboardItem]
         }
         let wrapper = try JSONDecoder().decode(Wrapper.self, from: data)
-        let decryptedItems = wrapper.items.map { item in
-            RelayedClipboardItem(
-                id: item.id,
-                pairCode: item.pairCode,
-                contentText: ClipboardRelayCrypto.open(item.contentText, pairCode: code),
-                category: item.category,
-                extractedCode: item.extractedCode,
-                senderDevice: item.senderDevice,
-                createdAt: item.createdAt
-            )
+        let decryptedItems = wrapper.items.compactMap { Self.importable($0, pairCode: code) }.sorted { $0.id > $1.id }
+        if !wrapper.items.isEmpty && decryptedItems.isEmpty {
+            throw CloudBackendError.badRequest("接力内容校验或解密失败，未保存")
         }
         var relayCfg = ClipboardRelayConfig.load()
-        if let newest = decryptedItems.first, newest.id > relayCfg.lastPulledID {
-            relayCfg.lastPulledID = newest.id
-            relayCfg.save()
-            // 入库且不标记 lastHandledChangeCount，使键盘顶部栏立即接管展示该跨屏内容或验证码
-            _ = ClipboardStore.record(newest.contentText, changeCount: nil)
+        guard relayCfg.pairCode == code else {
+            throw CloudBackendError.badRequest("匹配码已变化，未保存旧通道内容，请重新接收")
+        }
+        if let newest = decryptedItems.first {
+            // 手动接收可恢复已删除的旧记录，但不能倒退实时接收游标。
+            guard ClipboardStore.record(newest.contentText, changeCount: nil) != nil else {
+                throw CloudBackendError.serverError("已收到内容，但本机保存失败，请检查存储空间后重试")
+            }
+            if newest.id > relayCfg.lastPulledID {
+                relayCfg.lastPulledID = newest.id
+                relayCfg.save()
+            }
         }
         return decryptedItems
     }
 
-    /// 建立原生 Server-Sent Events (SSE) 实时推流长连接，电脑端点击「秒传」时手机毫秒级收到并自动写入剪贴板与顶栏接管队列
+    /// 实时接收并保存到本地记录与顶栏待展示队列，不修改系统剪贴板。
     public func subscribeRealtimeStream(
         pairCode: String,
         onUpdate: @escaping @MainActor ([RelayedClipboardItem]) -> Void
@@ -301,7 +316,7 @@ public final class ClipboardRelayService {
         let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let streamSession = self.sseSession
         return Task {
-            while !Task.isCancelled && !code.isEmpty {
+            while !Task.isCancelled && Self.isValidPairCode(code) {
                 let baseURL = CloudBackendConfig.load().normalizedBaseURL
                 guard let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
                       let url = URL(string: baseURL + "/api/v1/relay/stream?code=\(encoded)") else {
@@ -325,24 +340,16 @@ public final class ClipboardRelayService {
                               let parsed = try? JSONDecoder().decode(SSEWrapper.self, from: data),
                               !parsed.items.isEmpty else { continue }
 
-                        let opened = parsed.items.map { item in
-                            RelayedClipboardItem(
-                                id: item.id,
-                                pairCode: item.pairCode,
-                                contentText: ClipboardRelayCrypto.open(item.contentText, pairCode: code),
-                                category: item.category,
-                                extractedCode: item.extractedCode,
-                                senderDevice: item.senderDevice,
-                                createdAt: item.createdAt
-                            )
-                        }
+                        let opened = parsed.items.compactMap { Self.importable($0, pairCode: code) }.sorted { $0.id > $1.id }
                         var relayCfg = ClipboardRelayConfig.load()
-                        if let newest = opened.first, newest.id > relayCfg.lastPulledID {
+                        guard relayCfg.autoRelayEnabled, relayCfg.pairCode == code else { return }
+                        if let newest = opened.first, newest.id > relayCfg.lastPulledID,
+                           ClipboardStore.record(newest.contentText, changeCount: nil) != nil {
                             relayCfg.lastPulledID = newest.id
                             relayCfg.save()
-                            _ = ClipboardStore.record(newest.contentText, changeCount: nil)
+                            guard !Task.isCancelled else { return }
+                            await onUpdate(opened)
                         }
-                        await onUpdate(opened)
                     }
                 } catch {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)

@@ -325,6 +325,7 @@ struct KeyTouchOffsetStat: Codable, Equatable {
 
 struct TouchCalibrationProfile: Codable, Equatable {
     var perKey: [String: KeyTouchOffsetStat] = [:]
+    var geometryContext: String?
     var calibrationApplied: Bool = true
     var updatedAt: Int = Int(Date().timeIntervalSince1970)
 }
@@ -335,20 +336,55 @@ final class TouchOffsetCalibrator {
     private let queue = DispatchQueue(label: "com.lingxi.touchcalib", qos: .utility)
     private var profile: TouchCalibrationProfile
     private var pendingWrites = 0
+    private var loadedStamp: String?
 
     init() {
         self.profile = AppGroup.readJSON(TouchCalibrationProfile.self, from: Self.fileName) ?? TouchCalibrationProfile()
+        self.loadedStamp = AppGroup.fileStamp(of: Self.fileName)
     }
 
     func currentProfile() -> TouchCalibrationProfile {
-        queue.sync { profile }
+        queue.sync {
+            refreshFromDiskIfNeeded()
+            return profile
+        }
+    }
+
+    private func refreshFromDiskIfNeeded() {
+        guard pendingWrites == 0 else { return }
+        let stamp = AppGroup.fileStamp(of: Self.fileName)
+        guard stamp != loadedStamp else { return }
+        profile = AppGroup.readJSON(TouchCalibrationProfile.self, from: Self.fileName) ?? TouchCalibrationProfile()
+        loadedStamp = stamp
+    }
+
+    private func saveProfile() {
+        if AppGroup.writeJSON(profile, to: Self.fileName) {
+            pendingWrites = 0
+            loadedStamp = AppGroup.fileStamp(of: Self.fileName)
+        }
+    }
+
+    func setGeometryContext(_ context: String) {
+        queue.sync {
+            refreshFromDiskIfNeeded()
+            guard profile.geometryContext != context else { return }
+            let applied = profile.calibrationApplied
+            profile = TouchCalibrationProfile()
+            profile.geometryContext = context
+            profile.calibrationApplied = applied
+            pendingWrites = 0
+            saveProfile()
+        }
     }
 
     /// 记录用户点击某字母键中心点的 (dx, dy) 偏差（单位：pt），指数滑动平均收敛手型偏移。
     func recordTouch(key: String, dx: Double, dy: Double) {
         let k = key.lowercased()
-        guard k.count == 1, abs(dx) <= 22, abs(dy) <= 22 else { return }
+        guard k.count == 1, let letter = k.first, letter >= "a", letter <= "z",
+              dx.isFinite, dy.isFinite, abs(dx) <= 22, abs(dy) <= 22 else { return }
         queue.async {
+            self.refreshFromDiskIfNeeded()
             var stat = self.profile.perKey[k] ?? KeyTouchOffsetStat()
             let alpha = stat.count < 12 ? (1.0 / Double(stat.count + 1)) : 0.08
             stat.count += 1
@@ -358,16 +394,15 @@ final class TouchOffsetCalibrator {
             self.profile.updatedAt = Int(Date().timeIntervalSince1970)
             self.pendingWrites += 1
             if self.pendingWrites >= 16 {
-                self.pendingWrites = 0
-                _ = AppGroup.writeJSON(self.profile, to: Self.fileName)
+                self.saveProfile()
             }
         }
     }
 
     func flush() {
         queue.sync {
-            pendingWrites = 0
-            _ = AppGroup.writeJSON(profile, to: Self.fileName)
+            refreshFromDiskIfNeeded()
+            saveProfile()
         }
     }
 
@@ -375,20 +410,22 @@ final class TouchOffsetCalibrator {
         queue.sync {
             profile = TouchCalibrationProfile()
             pendingWrites = 0
-            _ = AppGroup.writeJSON(profile, to: Self.fileName)
+            saveProfile()
         }
     }
 
     func setApplied(_ enabled: Bool) {
         queue.sync {
+            refreshFromDiskIfNeeded()
             profile.calibrationApplied = enabled
-            _ = AppGroup.writeJSON(profile, to: Self.fileName)
+            saveProfile()
         }
     }
 
     /// 返回某键的微调偏移量（限制在 ±6pt 防止过度偏移）。
     func offset(for key: String) -> (dx: Double, dy: Double) {
         queue.sync {
+            refreshFromDiskIfNeeded()
             guard profile.calibrationApplied, let s = profile.perKey[key.lowercased()], s.count >= 5 else {
                 return (0, 0)
             }
@@ -399,6 +436,7 @@ final class TouchOffsetCalibrator {
     /// 导出当前所有已收敛字母键的轻量偏移快照（限制在 ±4.5pt），供 26 键触摸热路径零锁查表使用。
     func offsetSnapshot(minSamples: Int = 5, maxClamp: Double = 4.5) -> [Character: (dx: Double, dy: Double)] {
         queue.sync {
+            refreshFromDiskIfNeeded()
             guard profile.calibrationApplied else { return [:] }
             var out: [Character: (dx: Double, dy: Double)] = [:]
             for (k, stat) in profile.perKey where k.count == 1 && stat.count >= minSamples {

@@ -60,6 +60,23 @@ enum Design {
         /// 键盘卡面固定纯白：暗色系统下也保持白键盘（DESIGN.md §8）。
         static let keyboardCanvas = UIColor(hex: "#FFFFFF")
 
+        /// 实底按钮不能固定白字：深色模式的 ink 为浅色，强调色也需要按对比度选择文字。
+        static func actionText(on background: UIColor) -> UIColor {
+            UIColor { traits in
+                let resolved = background.resolvedColor(with: traits)
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                guard resolved.getRed(&r, green: &g, blue: &b, alpha: &a) else { return .label }
+                func linear(_ channel: CGFloat) -> Double {
+                    let value = Double(channel)
+                    return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+                }
+                let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+                let whiteContrast = 1.05 / (luminance + 0.05)
+                let blackContrast = (luminance + 0.05) / 0.05
+                return whiteContrast >= blackContrast ? .white : .black
+            }
+        }
+
         private static func dynamic(light: String, dark: String) -> UIColor {
             UIColor { traits in
                 traits.userInterfaceStyle == .dark ? UIColor(hex: dark) : UIColor(hex: light)

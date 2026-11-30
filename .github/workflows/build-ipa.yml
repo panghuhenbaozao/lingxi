@@ -19,6 +19,7 @@ jobs:
       - name: Verify Pinyin Dictionary, Prototype & Cloud Backend Server
         run: |
           python3 Tools/verify_swift_integrity.py
+          python3 -m unittest discover -s Tests -p 'test_*.py'
           python3 Tools/engine_prototype.py
           python3 Server/lingxi_server.py --self-test
           python3 Server/lingxi_server.py --backup-drill
@@ -45,6 +46,7 @@ jobs:
             -configuration Debug \
             -destination "$DEST" \
             -derivedDataPath build-test \
+            -resultBundlePath build-test/LingxiTests.xcresult \
             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log; then
             ERR_SUMMARY=$(grep -iE "(error:|failed|TEST FAILED)" test.log | head -n 12 | tr '\r\n' ' | ' | cut -c1-1200 || true)
@@ -81,7 +83,20 @@ jobs:
           test -f build/Payload/Lingxi.app/PlugIns/LingxiKeyboard.appex/supplement_lexicon.tsv
           cd build
           zip -r -q Lingxi-unsigned.ipa Payload
+          python3 ../Tools/verify_ipa.py Lingxi-unsigned.ipa
           ls -lh Lingxi-unsigned.ipa
+
+      - name: Upload Test Results and Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lingxi-build-diagnostics
+          path: |
+            build-test/LingxiTests.xcresult
+            test.log
+            release.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4

@@ -117,10 +117,11 @@ public enum PersonalFillCardStore {
         return AppGroup.readJSON([PersonalFillCard].self, from: fileName) ?? []
     }
 
-    public static func save(_ cards: [PersonalFillCard]) {
+    @discardableResult
+    public static func save(_ cards: [PersonalFillCard]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        _ = AppGroup.writeJSON(cards, to: fileName, protected: true)
+        return AppGroup.writeJSON(cards, to: fileName, protected: true)
     }
 
     public static func upsert(_ card: PersonalFillCard) {

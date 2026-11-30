@@ -56,9 +56,11 @@ final class CustomWordStore {
     @discardableResult
     static func save(_ entries: [CustomWordEntry]) -> Bool {
         let ok = AppGroup.writeJSON(entries, to: fileName)
-        cached = entries
-        cachedMTime = AppGroup.modificationDate(of: fileName)
-        lastStatCheckTime = CFAbsoluteTimeGetCurrent()
+        if ok {
+            cached = entries
+            cachedMTime = AppGroup.modificationDate(of: fileName)
+            lastStatCheckTime = CFAbsoluteTimeGetCurrent()
+        }
         return ok
     }
 

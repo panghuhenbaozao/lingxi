@@ -4,7 +4,11 @@ import UniformTypeIdentifiers
 
 struct ClipboardPhrasesView: View {
     @EnvironmentObject private var appState: AppState
-    @State private var segment = 0 // 0=剪贴板, 1=快捷短语
+    @State private var segment = 0 // 0=剪贴板, 1=快捷短语, 2=工具
+    @State private var phraseSearch = ""
+    @State private var editingPhraseID: UUID?
+    @State private var phraseSaveError: String?
+    @State private var deletedPhrase: QuickPhrase?
     @State private var showAddPhrase = false
     @State private var newPhraseTitle = ""
     @State private var newPhraseContent = ""
@@ -29,6 +33,7 @@ struct ClipboardPhrasesView: View {
                 Picker("内容类型", selection: $segment) {
                     Text("剪贴板").tag(0)
                     Text("常用短语").tag(1)
+                    Text("工具").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, Design.Spacing.md)
@@ -37,12 +42,14 @@ struct ClipboardPhrasesView: View {
 
                 if segment == 0 {
                     clipboardList
-                } else {
+                } else if segment == 1 {
                     phrasesList
+                } else {
+                    toolsList
                 }
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("剪贴板")
+            .navigationTitle("常用")
             .lxToast($toolboxToast)
             .onAppear {
                 let relayConfig = ClipboardRelayConfig.load()
@@ -51,8 +58,7 @@ struct ClipboardPhrasesView: View {
                     relaySSETask = ClipboardRelayService.shared.subscribeRealtimeStream(pairCode: relayConfig.pairCode) { items in
                         appState.reloadClipboard()
                         if let first = items.first {
-                            UIPasteboard.general.string = first.contentText
-                            toolboxToast = "跨屏收到：「\(first.contentText.prefix(24))」"
+                            toolboxToast = "跨屏内容已加入记录：「\(first.contentText.prefix(24))」"
                         }
                     }
                 }
@@ -63,6 +69,13 @@ struct ClipboardPhrasesView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    NavigationLink {
+                        WritingLibraryView()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .accessibilityLabel("统一搜索与文稿资料")
+                    .help("统一搜索与文稿资料")
                     if segment == 0 {
                         Menu {
                             Button {
@@ -80,8 +93,9 @@ struct ClipboardPhrasesView: View {
                             Image(systemName: "ellipsis.circle")
                         }
                         .accessibilityLabel("剪贴板操作")
-                    } else {
+                    } else if segment == 1 {
                         Button {
+                            editingPhraseID = nil
                             newPhraseTitle = ""
                             newPhraseContent = ""
                             newPhraseCategory = "常用"
@@ -121,8 +135,9 @@ struct ClipboardPhrasesView: View {
 
     private func importSystemClipboard() {
         if let text = ConcealedPasteboard.readNonConcealedStringForUserPaste() {
-            appState.addClipboardEntry(text)
-            toolboxToast = "已导入当前剪贴板内容"
+            toolboxToast = appState.addClipboardEntry(text)
+                ? "已导入当前剪贴板内容"
+                : "未导入：无痕模式、敏感内容或存储状态不允许保存。"
         } else {
             toolboxToast = ConcealedPasteboard.isConcealed() ? "当前剪贴板为保险箱受保护内容，已拒绝记入明文历史" : "系统剪贴板是空的"
         }
@@ -232,7 +247,36 @@ struct ClipboardPhrasesView: View {
                 }
             }
 
+            if !AppGroup.isAvailable {
+                Section {
+                    Text("这里是 App 的剪贴板历史。个人签名下键盘可能使用独立沙盒，两边历史不会自动合并。短语和名片可通过配置交接传递。")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                    ConfigurationDeliveryCard()
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+    }
+
+    private var toolsList: some View {
+        List {
             toolsSection
+            Section("更多离线工具") {
+                NavigationLink { SocialScriptBankSubView() } label: {
+                    compactToolRow(icon: "bubble.left.and.bubble.right", title: "场景话术", value: "离线模板")
+                }
+                NavigationLink { EmojiKaomojiCatalogSubView() } label: {
+                    compactToolRow(icon: "face.smiling", title: "表情与符号", value: "搜索与复制")
+                }
+            }
+            if !AppGroup.isAvailable {
+                Section {
+                    Text("个人签名下 App 与键盘的草稿可能分别保存。找键盘草稿时，请先到键盘的草稿页面查看。")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                }
+            }
         }
         .listStyle(.insetGrouped)
     }
@@ -461,10 +505,31 @@ struct ClipboardPhrasesView: View {
 
     // MARK: - 2. 动态变量快捷短语（支持 {{日期}} / {{时间}} / {{剪贴板}} / {{随机问候}} 实时渲染）
 
+    private var filteredPhrases: [QuickPhrase] {
+        let query = phraseSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return appState.quickPhrases }
+        return appState.quickPhrases.filter {
+            "\($0.title) \($0.content) \($0.category)".localizedCaseInsensitiveContains(query)
+        }
+    }
+
     private var phrasesList: some View {
         List {
             Section {
+                TextField("搜索标题、内容或分类", text: $phraseSearch)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("phrases.search")
+                ConfigurationDeliveryCard()
+                if let deletedPhrase {
+                    Button("撤销删除「\(deletedPhrase.title)」") {
+                        if appState.saveQuickPhrase(deletedPhrase) { self.deletedPhrase = nil }
+                    }
+                }
+            }
+            Section {
                 Button {
+                    editingPhraseID = nil
                     newPhraseTitle = "今日汇报头"
                     newPhraseCategory = "动态模板"
                     newPhraseContent = "{{随机问候}}！今日（{{日期}} {{星期}} {{时间}}）进展同步如下："
@@ -500,8 +565,10 @@ struct ClipboardPhrasesView: View {
                         title: "还没有快捷短语",
                         message: "点右上角 + 新建，常用的话在键盘里一点就能发。"
                     )
+                } else if filteredPhrases.isEmpty {
+                    LXEmptyState(icon: "magnifyingglass", title: "没有找到短语", message: "换个关键词，也可以搜索分类名称。")
                 } else {
-                    ForEach(appState.quickPhrases) { phrase in
+                    ForEach(filteredPhrases) { phrase in
                         phraseRow(phrase)
                     }
                 }
@@ -562,13 +629,21 @@ struct ClipboardPhrasesView: View {
         }
         .swipeActions {
             Button(role: .destructive) {
-                appState.deleteQuickPhrase(id: phrase.id)
-                toolboxToast = "已删除「\(phrase.title)」"
+                deletePhrase(phrase)
             } label: {
                 Label("删除", systemImage: "trash")
             }
         }
         .contextMenu {
+            Button {
+                editingPhraseID = phrase.id
+                newPhraseTitle = phrase.title
+                newPhraseContent = phrase.content
+                newPhraseCategory = phrase.category
+                showAddPhrase = true
+            } label: {
+                Label("编辑短语", systemImage: "pencil")
+            }
             Button {
                 UIPasteboard.general.string = rendered
                 appState.addClipboardEntry(rendered)
@@ -585,11 +660,17 @@ struct ClipboardPhrasesView: View {
                 }
             }
             Button(role: .destructive) {
-                appState.deleteQuickPhrase(id: phrase.id)
-                toolboxToast = "已删除「\(phrase.title)」"
+                deletePhrase(phrase)
             } label: {
                 Label("删除", systemImage: "trash")
             }
+        }
+    }
+
+    private func deletePhrase(_ phrase: QuickPhrase) {
+        if appState.deleteQuickPhrase(id: phrase.id) {
+            deletedPhrase = phrase
+            toolboxToast = "已删除「\(phrase.title)」，可在短语列表顶部撤销。"
         }
     }
 
@@ -758,20 +839,26 @@ struct ClipboardPhrasesView: View {
                     }
                 }
             }
-            .navigationTitle("新增动态快捷短语")
+            .navigationTitle(editingPhraseID == nil ? "新建短语" : "编辑短语")
+            .lxToast($phraseSaveError, isError: true)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button("取消") { showAddPhrase = false } }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarLeading) { Button("取消") { showAddPhrase = false } }
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("保存") {
                         let t = newPhraseTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                         let c = newPhraseContent.trimmingCharacters(in: .whitespacesAndNewlines)
                         let cat = newPhraseCategory.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !t.isEmpty && !c.isEmpty {
-                            appState.addQuickPhrase(title: t, content: c, category: cat.isEmpty ? "常用" : cat)
-                            newPhraseTitle = ""
-                            newPhraseContent = ""
-                            showAddPhrase = false
+                            let phrase = QuickPhrase(id: editingPhraseID ?? UUID(), title: t, content: c, category: cat.isEmpty ? "常用" : cat)
+                            if appState.saveQuickPhrase(phrase) {
+                                newPhraseTitle = ""
+                                newPhraseContent = ""
+                                editingPhraseID = nil
+                                showAddPhrase = false
+                            } else {
+                                phraseSaveError = "短语未保存。请检查内容和可用空间，配置口令不能存为短语。"
+                            }
                         }
                     }
                     .disabled(newPhraseTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
@@ -901,7 +988,7 @@ struct CrossDeviceRelaySubView: View {
 
                 LXToggleRow(
                     "打开「工具」页时自动接收",
-                    subtitle: "电脑推送的内容会直接写入手机剪贴板",
+                    subtitle: "内容保存到剪贴板记录，点按后复制，不覆盖系统剪贴板",
                     isOn: $relayConfig.autoRelayEnabled
                 )
                 .onChange(of: relayConfig.autoRelayEnabled) { _ in
@@ -1012,9 +1099,10 @@ struct CrossDeviceRelaySubView: View {
                     if let first = items.first {
                         if first.contentText.hasPrefix(ClipboardRelayCrypto.prefix) {
                             relayToast = "收到加密剪贴板但 6 位匹配码不匹配，未能解密"
+                        } else if appState.clipboardItems.contains(where: { $0.text == first.contentText }) {
+                            relayToast = "已加入剪贴板记录，点记录可复制：「\(first.contentText.prefix(24))」"
                         } else {
-                            UIPasteboard.general.string = first.contentText
-                            relayToast = "已收到并复制：「\(first.contentText.prefix(24))」"
+                            relayToast = "已收到内容，但未保存在本机。请检查存储空间后重试接收。"
                         }
                     } else {
                         relayToast = "匹配码 \(relayConfig.pairCode) 上还没有内容"
@@ -1610,7 +1698,7 @@ struct CustomSwipeKeymapEditorView: View {
                     }
                 }
             } footer: {
-                Text("切换到其他按键时会自动保存当前修改。保存后键盘立即生效。")
+                Text(AppGroup.isAvailable ? "切换按键时保存当前修改；重新切到键盘验证效果。" : "切换按键时保存 App 中的修改；请完成配置交接后在键盘验证。")
             }
 
             Section {

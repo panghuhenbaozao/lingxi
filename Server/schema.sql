@@ -209,3 +209,18 @@ CREATE TABLE IF NOT EXISTS clipboard_relays (
 
 CREATE INDEX IF NOT EXISTS idx_relay_code_time
     ON clipboard_relays(pair_code, id DESC);
+
+-- 12. Apple 通行密钥 (WebAuthn/Passkey) 凭证表与一次性挑战表（对齐 Cloudflare Worker 端同名表）
+CREATE TABLE IF NOT EXISTS passkey_credentials (
+    cred_id             TEXT PRIMARY KEY,
+    user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    public_key_spki_b64 TEXT NOT NULL,      -- SPKI DER 的 Base64URL 编码，仅公钥，不含任何私钥材料
+    label               TEXT NOT NULL DEFAULT '',
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS passkey_challenges (
+    id          TEXT PRIMARY KEY,
+    challenge   TEXT NOT NULL,
+    expires_at  INTEGER NOT NULL           -- 5 分钟内有效，一次性消费后立即删除
+);

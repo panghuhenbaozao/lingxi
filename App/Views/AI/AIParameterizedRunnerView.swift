@@ -7,6 +7,7 @@ import UIKit
 /// - 支持一键生成、复制、存短语、送入工作台，以及将当前参数组合一键固化装入键盘 AI 栏。
 struct AIParameterizedRunnerView: View {
     @EnvironmentObject private var appState: AppState
+    var initialTemplateID: String? = nil
     var onOpenInWorkbench: ((String) -> Void)? = nil
 
     @State private var selectedCategory = "全部"
@@ -16,9 +17,12 @@ struct AIParameterizedRunnerView: View {
     @State private var outputText = ""
     @State private var isRunning = false
     @State private var runTask: Task<Void, Never>?
+    @State private var generationGate = AIGenerationGate()
+    @State private var explicitClipboardText = ""
     @State private var cachedCityName = ""
     @State private var toastMessage: String?
     @State private var toastIsError = false
+    @State private var savedDraft: WritingDraft?
 
     private let client = AIClient(timeout: 55)
 
@@ -74,14 +78,17 @@ struct AIParameterizedRunnerView: View {
         .navigationTitle("参数化变量模板")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($toastMessage, isError: toastIsError)
+        .sheet(item: $savedDraft) { draft in
+            NavigationStack { WritingEditorView(draft: draft).environmentObject(appState) }
+        }
         .onAppear {
             cachedCityName = GeoLocationContext.load().shortCityName
-            if activeTemplate == nil, let first = allTemplates.first {
+            if activeTemplate == nil, let first = allTemplates.first(where: { $0.id == initialTemplateID }) ?? allTemplates.first {
                 selectTemplate(first)
             }
         }
         .onDisappear {
-            runTask?.cancel()
+            cancelRun()
         }
     }
 
@@ -239,6 +246,20 @@ struct AIParameterizedRunnerView: View {
                                 )
                         }
                     }
+                    .disabled(isRunning)
+                }
+
+                if tpl.userPromptTemplate.contains("{{剪贴板}}") {
+                    Button("读取剪贴板并用于本次模板") {
+                        explicitClipboardText = ConcealedPasteboard.readNonConcealedStringForUserPaste() ?? ""
+                    }.disabled(isRunning)
+                    Text(explicitClipboardText.isEmpty ? "尚未读取剪贴板" : "已读取 \(explicitClipboardText.count) 字，将包含在下方预览中")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                let missing = PromptVariableEngine.missingRequiredFields(template: tpl.userPromptTemplate, values: fieldValues)
+                if !missing.isEmpty {
+                    Text("待填写：" + missing.joined(separator: "、")).font(.caption).foregroundStyle(.secondary)
                 }
 
                 DisclosureGroup("查看实时渲染后的完整 Prompt", isExpanded: $showRenderedPreview) {
@@ -254,7 +275,7 @@ struct AIParameterizedRunnerView: View {
 
                 if isRunning {
                     Button {
-                        runTask?.cancel()
+                        cancelRun()
                     } label: {
                         Label("停止生成", systemImage: "stop.fill")
                     }
@@ -266,7 +287,7 @@ struct AIParameterizedRunnerView: View {
                         Label("一键生成成品", systemImage: "sparkles")
                     }
                     .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                    .disabled(!appState.aiConfig.isConfigured)
+                    .disabled(!appState.aiConfig.isConfigured || !missing.isEmpty)
                 }
 
                 if !outputText.isEmpty {
@@ -276,7 +297,7 @@ struct AIParameterizedRunnerView: View {
                             .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         if !isRunning {
-                            HStack(spacing: 8) {
+                            LXFlowLayout(spacing: 8, lineSpacing: 8) {
                                 Button {
                                     UIPasteboard.general.string = outputText
                                     showToast("已复制成品")
@@ -286,11 +307,20 @@ struct AIParameterizedRunnerView: View {
                                 .buttonStyle(LXCapsuleButtonStyle(prominent: true))
 
                                 Button {
-                                    appState.addQuickPhrase(title: tpl.title, content: outputText, category: "模板AI")
-                                    showToast("已存为快捷短语")
+                                    let saved = appState.addQuickPhrase(title: tpl.title, content: outputText, category: "模板AI")
+                                    showToast(saved ? "已存为快捷短语" : "保存失败，请重试", isError: !saved)
                                 } label: {
                                     Label("存短语", systemImage: "text.badge.plus")
                                 }
+                                .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+
+                                Button {
+                                    let draft = WritingDraft(title: tpl.title, text: outputText)
+                                    do {
+                                        try WritingLibraryStore.shared.update { $0.drafts.insert(draft, at: 0) }
+                                        savedDraft = draft
+                                    } catch { showToast(error.localizedDescription, isError: true) }
+                                } label: { Label("继续编辑", systemImage: "square.and.pencil") }
                                 .buttonStyle(LXCapsuleButtonStyle(prominent: false))
 
                                 if let onOpenInWorkbench {
@@ -310,7 +340,9 @@ struct AIParameterizedRunnerView: View {
     }
 
     private func selectTemplate(_ tpl: ParameterizedProTemplate) {
+        cancelRun()
         activeTemplate = tpl
+        explicitClipboardText = ""
         outputText = ""
         var initVals: [String: String] = [:]
         for spec in PromptVariableEngine.extractVariables(from: tpl.userPromptTemplate) {
@@ -320,21 +352,25 @@ struct AIParameterizedRunnerView: View {
     }
 
     private func renderedPrompt(for tpl: ParameterizedProTemplate) -> String {
-        let clip = ConcealedPasteboard.readNonConcealedStringForUserPaste() ?? ""
         return PromptVariableEngine.render(
             template: tpl.userPromptTemplate,
             values: fieldValues,
-            clipboardText: clip,
+            clipboardText: explicitClipboardText,
             sceneTitle: appState.aiConfig.activeScenePersona.shortTitle,
             cityName: cachedCityName
         )
     }
 
     private func runTemplate(_ tpl: ParameterizedProTemplate) {
+        guard PromptVariableEngine.missingRequiredFields(template: tpl.userPromptTemplate, values: fieldValues).isEmpty else {
+            showToast("请先填写必填参数", isError: true)
+            return
+        }
         let prompt = renderedPrompt(for: tpl).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
 
-        runTask?.cancel()
+        cancelRun()
+        let requestID = generationGate.begin()
         outputText = ""
         isRunning = true
         let cfg = appState.aiConfig
@@ -343,6 +379,7 @@ struct AIParameterizedRunnerView: View {
             var acc = ""
             defer {
                 Task { @MainActor in
+                    guard generationGate.accepts(requestID) else { return }
                     isRunning = false
                     appState.refreshAll()
                 }
@@ -357,20 +394,22 @@ struct AIParameterizedRunnerView: View {
                     preferDeep: tpl.preferDeep,
                     allowMarkdown: true
                 ) {
-                    if Task.isCancelled { break }
+                    guard !Task.isCancelled, generationGate.accepts(requestID) else { return }
                     acc += delta
                     let snap = AITextSanitizer.cleanPreservingMarkdown(acc, streaming: true)
-                    await MainActor.run { outputText = snap }
+                    await MainActor.run { if generationGate.accepts(requestID) { outputText = snap } }
                 }
+                guard !Task.isCancelled, generationGate.accepts(requestID) else { return }
                 let finalOut = AITextSanitizer.cleanPreservingMarkdown(acc, streaming: false)
                 await MainActor.run {
+                    guard generationGate.accepts(requestID) else { return }
                     outputText = finalOut
                     if !finalOut.isEmpty {
                         AIRecentHistoryStore.record(title: "模板 · \(tpl.title)", output: finalOut, prompt: prompt)
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, generationGate.accepts(requestID) {
                     await MainActor.run {
                         showToast("生成失败：\(error.localizedDescription)", isError: true)
                     }
@@ -380,6 +419,10 @@ struct AIParameterizedRunnerView: View {
     }
 
     private func installAsKeyboardSkill(_ tpl: ParameterizedProTemplate) {
+        guard PromptVariableEngine.missingRequiredFields(template: tpl.userPromptTemplate, values: fieldValues).isEmpty else {
+            showToast("请先填写必填参数，再保存技能", isError: true)
+            return
+        }
         let sys = PromptVariableEngine.staticSystemPrompt(for: tpl, values: fieldValues)
         let newPrompt = CustomAIPromptTemplate(
             title: tpl.title,
@@ -389,11 +432,22 @@ struct AIParameterizedRunnerView: View {
             useDeepModel: tpl.preferDeep
         )
         if let idx = appState.aiConfig.customPrompts.firstIndex(where: { $0.title == tpl.title }) {
-            appState.aiConfig.customPrompts[idx] = newPrompt
+            appState.aiConfig.customPrompts[idx].instruction = newPrompt.instruction
+            appState.aiConfig.customPrompts[idx].isPinned = true
+            appState.aiConfig.customPrompts[idx].useDeepModel = tpl.preferDeep
         } else {
             appState.aiConfig.customPrompts.insert(newPrompt, at: 0)
         }
-        showToast("已将「\(tpl.title)」固化装入键盘 AI 技能栏")
+        let saved = appState.aiConfig.save()
+        showToast(saved ? "已保存技能；无共享容器时请传递配置给键盘" : "技能保存失败，请重试", isError: !saved)
+    }
+
+    private func cancelRun() {
+        generationGate.invalidate()
+        runTask?.cancel()
+        runTask = nil
+        isRunning = false
+        outputText = ""
     }
 
     private func showToast(_ msg: String, isError: Bool = false) {

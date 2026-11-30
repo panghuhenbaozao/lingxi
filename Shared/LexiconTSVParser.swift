@@ -2,6 +2,26 @@ import Foundation
 
 /// 导入 TSV 的纯逻辑（预览计数与导入用同一套规则，保证「预览 N 条」与实际导入一致）
 enum LexiconTSVParser {
+    static func isHanWord(_ word: String) -> Bool {
+        !word.isEmpty && word.allSatisfy { character in
+            guard let first = character.unicodeScalars.first,
+                  (0x3400...0x9FFF).contains(first.value) || (0xF900...0xFAFF).contains(first.value)
+                    || (0x20000...0x323AF).contains(first.value) else { return false }
+            return character.unicodeScalars.dropFirst().allSatisfy {
+                (0xFE00...0xFE0F).contains($0.value) || (0xE0100...0xE01EF).contains($0.value)
+            }
+        }
+    }
+
+    static func normalizedPersonalPinyin(word: String, pinyin: String) -> String? {
+        guard (1...8).contains(word.count), isHanWord(word) else { return nil }
+        let normalized = pinyin.lowercased().replacingOccurrences(of: "u:", with: "v")
+            .replacingOccurrences(of: "ü", with: "v")
+        let syllables = normalized.split(whereSeparator: { $0.isWhitespace || $0 == "'" }).map(String.init)
+        guard syllables.count == word.count, syllables.allSatisfy({ PinyinSyllables.all.contains($0) }) else { return nil }
+        return syllables.joined(separator: "'")
+    }
+
     /// 手机上很难输入 Tab：把「编码,内容」「编码，内容」「编码=内容」也转换成 Tab 分隔
     static func normalize(_ text: String) -> String {
         text.components(separatedBy: .newlines).map { raw -> String in

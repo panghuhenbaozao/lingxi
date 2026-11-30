@@ -580,10 +580,10 @@ struct ThemeCustomization: Codable, Equatable {
     @discardableResult
     func save(notify: Bool = true) -> Bool {
         let ok = AppGroup.writeJSON(self, to: Self.fileName)
-        Self.cached = self
-        Self.cachedStamp = AppGroup.fileStamp(of: Self.fileName)
-        if ok && notify {
-            AppGroupNotifications.post(AppGroupNotifications.themeChanged)
+        if ok {
+            Self.cached = self
+            Self.cachedStamp = AppGroup.fileStamp(of: Self.fileName)
+            if notify { AppGroupNotifications.post(AppGroupNotifications.themeChanged) }
         }
         return ok
     }

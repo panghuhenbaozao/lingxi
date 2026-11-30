@@ -18,15 +18,15 @@ struct ToolbarSettingsView: View {
         var id: String { rawValue }
         var displayName: String {
             switch self {
-            case .standard: return "默认"
-            case .minimal: return "极简"
+            case .standard: return "全部"
+            case .minimal: return "常用"
             case .custom: return "自定义"
             }
         }
     }
 
-    /// v5.8 极简默认方案：与 defaultToolbarLayout 一致——AI/译/截屏识图/语音/表情符号/剪贴板/设置/撤销上栏，低频按钮收纳
-    private static let minimalVisible: Set<ToolbarButtonID> = [.ai, .translate, .screenshot, .voice, .symbols, .clipboard, .settings, .undo]
+    /// 新安装与手动选择「常用」采用同一组少量入口，已有自定义布局不会被覆盖。
+    private static let minimalVisible: Set<ToolbarButtonID> = [.ai, .translate, .clipboard, .settings, .undo]
 
     private var sortedItems: [ToolbarItemConfig] {
         LingxiSettings.normalizedToolbarLayout(appState.settings.toolbarLayout)
@@ -125,8 +125,9 @@ struct ToolbarSettingsView: View {
             } header: {
                 Text("候选栏外观")
             } footer: {
-                Text("调整后键盘会自动重新加载，立即生效。开启拼音预览条且栏高较低时，候选字号会自动适当收敛以适配空间。")
+                Text("设置先保存在本机。共享目录可用时重新切到键盘读取；个人签名独立沙盒需要先交接配置。栏高较低时，实际候选字号可能适当收敛以适配空间。")
             }
+            KeyboardSettingsTryoutSection()
         }
         .navigationTitle("键盘工具栏")
         .navigationBarTitleDisplayMode(.inline)

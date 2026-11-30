@@ -36,6 +36,16 @@ enum ConcealedPasteboard {
         )
     }
 
+    /// 个人签名配置使用专属类型；键盘可先检查类型，避免为了寻找口令读取普通剪贴板。
+    static func copyConfiguration(_ token: String) {
+        var item = makeItem(token)
+        item[SideloadConfigBridge.pasteboardType] = Data(token.utf8)
+        UIPasteboard.general.setItems([item], options: [
+            .localOnly: true,
+            .expirationDate: Date().addingTimeInterval(KeyboardConfigTransfer.lifetime)
+        ])
+    }
+
     /// 只检查类型、不读取内容，不会触发 iOS 的「允许粘贴」提示。
     static func isConcealed(_ pasteboard: UIPasteboard = .general) -> Bool {
         pasteboard.contains(pasteboardTypes: [concealedType])

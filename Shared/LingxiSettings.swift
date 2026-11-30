@@ -78,8 +78,8 @@ private struct LegacyToolbarItemReader: Decodable {
 /// 极简默认布局：左侧 [灵犀 AI][译] + 右侧 [剪贴板][快捷设置][撤销事件位]，
 /// 『九键/26键切换』默认隐藏，可在 App『键盘工具栏』设置页随时开启。
 let defaultToolbarLayout: [ToolbarItemConfig] = ToolbarButtonID.allCases.enumerated().map { idx, bid in
-    let collapsedByDefault: Set<ToolbarButtonID> = [.layout, .editPad]
-    return ToolbarItemConfig(buttonID: bid, isVisible: !collapsedByDefault.contains(bid), order: idx)
+    let visibleByDefault: Set<ToolbarButtonID> = [.ai, .translate, .clipboard, .settings, .undo]
+    return ToolbarItemConfig(buttonID: bid, isVisible: visibleByDefault.contains(bid), order: idx)
 }
 
 /// 键盘排布模式。
@@ -156,8 +156,9 @@ enum InputScheme: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// 标点样式：中文全角（含数字后自动半角与弯引号配对）或英文半角。
+/// 标点样式：按语境自动、中文全角或英文半角；明确选择的符号原样输入。
 enum PunctuationStyle: String, Codable, CaseIterable, Identifiable {
+    case automatic
     case fullwidth
     case halfwidth
 
@@ -165,6 +166,7 @@ enum PunctuationStyle: String, Codable, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .automatic: return "按语境自动"
         case .fullwidth: return "中文全角"
         case .halfwidth: return "英文半角"
         }
@@ -172,6 +174,7 @@ enum PunctuationStyle: String, Codable, CaseIterable, Identifiable {
 
     var shortBadge: String {
         switch self {
+        case .automatic: return "自动"
         case .fullwidth: return "全角"
         case .halfwidth: return "半角"
         }
@@ -279,6 +282,12 @@ struct LingxiSettings: Codable, Equatable {
     var inputScheme: InputScheme = .quanpin
     var fuzzy: FuzzyPinyinOptions = FuzzyPinyinOptions()
     var heightPreset: KeyboardHeightPreset = .standard
+    var keyboardHeightOffset: Double = 0
+    var keySpacingScale: Double = 1
+    var aiAutopilotPausedKeys: [String] = []
+    var keyboardBodyHeight: Double {
+        heightPreset.bodyHeight + (elderCareModeEnabled ? 0 : min(24, max(-12, keyboardHeightOffset)))
+    }
     var handedness: HandednessMode = .full
     var hapticStrength: HapticStrength = .light
     var keySoundEnabled: Bool = true
@@ -290,7 +299,7 @@ struct LingxiSettings: Codable, Equatable {
     var inlineComposingEnabled: Bool = false
     var spacebarTrackpadEnabled: Bool = true
     var autoPairPunctuation: Bool = true
-    var punctuationStyle: PunctuationStyle = .fullwidth
+    var punctuationStyle: PunctuationStyle = .automatic
     var smartQuotePairing: Bool = true
     var panguSpaceLetters: Bool = false
     var panguSpaceDigits: Bool = false
@@ -344,8 +353,8 @@ struct LingxiSettings: Codable, Equatable {
     var speakSelectedCandidateEnabled: Bool = false
     /// 开启长辈关怀模式前的外观快照，关闭时一键无损还原
     var elderCareSnapshot: ElderCareSnapshot? = nil
-    /// 灵犀 AI 对打字功能与本地学习数据库的托管模式（默认全权自动托管，根据习惯自动开启并持续进化）
-    var aiAutopilotMode: AIAutopilotMode = .fullAutopilot
+    /// 新用户默认只给建议，不在后台悄悄改动手感；已保存的托管选择保持不变。
+    var aiAutopilotMode: AIAutopilotMode = .suggest
 
     struct ElderCareSnapshot: Codable, Equatable {
         let heightPreset: KeyboardHeightPreset
@@ -395,7 +404,8 @@ struct LingxiSettings: Codable, Equatable {
             result.append(item)
         }
         for bid in ToolbarButtonID.allCases where !seen.contains(bid) {
-            result.append(ToolbarItemConfig(buttonID: bid, isVisible: true, order: result.count))
+            let visible = defaultToolbarLayout.first(where: { $0.buttonID == bid })?.isVisible ?? false
+            result.append(ToolbarItemConfig(buttonID: bid, isVisible: visible, order: result.count))
         }
         return result.enumerated().map { idx, item in
             var copy = item
@@ -406,6 +416,7 @@ struct LingxiSettings: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case layoutMode, inputScheme, fuzzy, heightPreset, handedness, hapticStrength
+        case keyboardHeightOffset, keySpacingScale, aiAutopilotPausedKeys
         case keySoundEnabled, keyPopupEnabled, showSecondaryHints, showDownwardHints
         case swipeUpForHint, swipeDownForPunctuation, inlineComposingEnabled
         case spacebarTrackpadEnabled, autoPairPunctuation, punctuationStyle, smartQuotePairing
@@ -433,6 +444,9 @@ struct LingxiSettings: Codable, Equatable {
         inputScheme = try c.decodeIfPresent(InputScheme.self, forKey: .inputScheme) ?? d.inputScheme
         fuzzy = try c.decodeIfPresent(FuzzyPinyinOptions.self, forKey: .fuzzy) ?? d.fuzzy
         heightPreset = try c.decodeIfPresent(KeyboardHeightPreset.self, forKey: .heightPreset) ?? d.heightPreset
+        keyboardHeightOffset = min(24, max(-12, try c.decodeIfPresent(Double.self, forKey: .keyboardHeightOffset) ?? 0))
+        keySpacingScale = min(1.25, max(0.75, try c.decodeIfPresent(Double.self, forKey: .keySpacingScale) ?? 1))
+        aiAutopilotPausedKeys = try c.decodeIfPresent([String].self, forKey: .aiAutopilotPausedKeys) ?? []
         handedness = try c.decodeIfPresent(HandednessMode.self, forKey: .handedness) ?? d.handedness
         hapticStrength = try c.decodeIfPresent(HapticStrength.self, forKey: .hapticStrength) ?? d.hapticStrength
         keySoundEnabled = try c.decodeIfPresent(Bool.self, forKey: .keySoundEnabled) ?? d.keySoundEnabled
@@ -545,11 +559,11 @@ struct LingxiSettings: Codable, Equatable {
             _ = AppGroup.writeJSON(CustomKeymapSyncPayload(up: customSwipeUpMap, down: customSwipeDownMap), to: Self.customKeymapSyncFileName)
         }
         let ok = AppGroup.writeJSON(self, to: Self.fileName)
-        Self.cachedValue = self
-        Self.cachedStamp = AppGroup.fileStamp(of: Self.fileName)
-        Self.lastStampCheckTime = CFAbsoluteTimeGetCurrent()
-        if ok && notify {
-            AppGroupNotifications.post(AppGroupNotifications.settingsChanged)
+        if ok {
+            Self.cachedValue = self
+            Self.cachedStamp = AppGroup.fileStamp(of: Self.fileName)
+            Self.lastStampCheckTime = CFAbsoluteTimeGetCurrent()
+            if notify { AppGroupNotifications.post(AppGroupNotifications.settingsChanged) }
         }
         return ok
     }

@@ -8,6 +8,8 @@ import UIKit
 final class AIAssistantPanelView: UIView, UITextViewDelegate {
     var onInsertText: ((String) -> Void)?
     var onReplaceBeforeCursor: ((Int, String) -> Void)?
+    var onFetchReplacementContext: (() -> HostTextReplacementContext)?
+    private var replacementContext: HostTextReplacementContext?
     /// 点击输入框开始在键盘中打字（携带当前输入框草稿，键盘上方常驻 AI 输入条随时可见）
     var onBeginTypingPrompt: ((String) -> Void)?
     /// 翻看回答 / 打开历史记录 / 点击拉高按钮时通知宿主控制器平滑拉高或还原键盘高度
@@ -23,6 +25,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private let client = AIClient()
     private var streamTask: Task<Void, Never>?
+    private var generationGate = AIGenerationGate()
 
     private var theme: ResolvedTheme?
     private var hasFullAccess = false
@@ -118,7 +121,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         inputBoxButton.accessibilityLabel = "AI 输入框，点按开始打字"
         inputBoxButton.actionHandler = { [weak self] in
             guard let self else { return }
-            self.streamTask?.cancel()
+            self.cancelGeneration()
             self.onBeginTypingPrompt?(self.inputDraftText)
         }
         addSubview(inputBoxButton)
@@ -158,7 +161,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         closeButton.layer.cornerRadius = 10
         closeButton.layer.cornerCurve = .continuous
         closeButton.actionHandler = { [weak self] in
-            self?.streamTask?.cancel()
+            self?.cancelGeneration()
             self?.setExpandedReadingHeight(false)
             self?.onClose?()
         }
@@ -496,7 +499,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             self.hostReplaceCount = 0
         } else if !cleanBefore.isEmpty {
             self.inputDraftText = cleanBefore
-            self.hostReplaceCount = cleanBefore.count
+            self.hostReplaceCount = beforeCursor.count
         } else if inputDraftText.isEmpty {
             self.hostReplaceCount = 0
         }
@@ -531,7 +534,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         let cleanQ = question.trimmingCharacters(in: .whitespacesAndNewlines)
         self.inputDraftText = cleanQ
         let cleanBefore = beforeCursor.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.hostReplaceCount = cleanBefore.isEmpty ? 0 : cleanBefore.count
+        self.hostReplaceCount = cleanBefore.isEmpty ? 0 : beforeCursor.count
 
         reloadPinnedPrompts()
         applyTheme(theme)
@@ -925,6 +928,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func handlePasteIntoInputBox() {
+        cancelGeneration()
         let clipText: String? = {
             if let sys = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) {
                 return sys
@@ -955,6 +959,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func handleClearInputBox() {
+        cancelGeneration()
         inputDraftText = ""
         hostReplaceCount = 0
         followUpAnchorText = nil
@@ -1130,7 +1135,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func runNegotiationStrategist(source: String) {
-        streamTask?.cancel()
+        captureReplacementContext()
+        cancelGeneration()
         guard hasFullAccess else {
             showIdleGuidance()
             return
@@ -1157,6 +1163,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         lastRunPair = (source, AIPresetAction.strategist.systemPrompt, "博弈军师", false, true)
         updateActionButtonsEnabled()
 
+        let requestID = generationGate.begin()
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -1180,6 +1187,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     return (label: "\(opt.tag) · \(opt.toneLabel)", text: cleanReply)
                 }
                 await MainActor.run {
+                    guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                     if !result.subtext.isEmpty {
                         self.thinkingText = "【潜台词洞察】\(result.subtext)"
                         self.isThinkingExpanded = true
@@ -1204,6 +1212,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                     self.outputTextView.text = "⚠️ 博弈军师分析失败：\(error.localizedDescription)"
                     self.stopOrRetryButton.setTitle("重试", for: .normal)
                     self.updateActionButtonsEnabled()
@@ -1214,7 +1223,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     /// 100% 离线 0 延迟文本体检与排版修复（无需完全访问权限、无需 API Key、0 Token）
     private func runOfflineLintInKeyboard() {
-        streamTask?.cancel()
+        captureReplacementContext()
+        cancelGeneration()
         lastAction = nil
         lastCustomTemplateID = nil
         let source = resolveWorkingTextOrFallback()
@@ -1277,7 +1287,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     /// 0ms 纯离线隐私脱敏（无需 API Key）
     private func runOfflinePrivacyMaskInKeyboard() {
-        streamTask?.cancel()
+        captureReplacementContext()
+        cancelGeneration()
         lastAction = nil
         lastCustomTemplateID = nil
         let source = resolveWorkingTextOrFallback()
@@ -1316,7 +1327,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     /// 0ms 纯离线 OpenCC 两岸三地繁⇄简互转（无需 API Key）
     private func runOfflineTradToggleInKeyboard() {
-        streamTask?.cancel()
+        captureReplacementContext()
+        cancelGeneration()
         lastAction = nil
         lastCustomTemplateID = nil
         let source = resolveWorkingTextOrFallback()
@@ -1448,7 +1460,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func runThreeVariantsInKeyboard(source: String) {
-        streamTask?.cancel()
+        captureReplacementContext()
+        cancelGeneration()
         guard hasFullAccess else {
             showIdleGuidance()
             return
@@ -1482,6 +1495,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         ]
         let aiClient = self.client
 
+        let requestID = generationGate.begin()
         streamTask = Task { [weak self] in
             guard let self else { return }
             let variants: [(Int, String, String)] = await withTaskGroup(of: (Int, String, String?).self) { group in
@@ -1515,6 +1529,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
             if Task.isCancelled { return }
             await MainActor.run {
+                guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                 if variants.isEmpty {
                     self.outputTextView.text = "⚠️ 三版并发生成失败，请检查网络或模型配置后点击重试。"
                 } else {
@@ -1668,7 +1683,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         } else if !config.isConfigured {
             outputTextView.text = AppGroup.isAvailable
                 ? "✨ 尚未填写 AI API Key。点下方按钮直达「灵犀 App → AI 智脑」填好即可使用。"
-                : "✨ 免费侧载沙盒隔离：点下方打开「灵犀 App → AI 智脑」点击「同步给键盘」再切回即可。"
+                : "✨ 免费侧载沙盒隔离：先在灵犀 App 的「配置交接」复制配置，再到键盘快捷设置接收并确认。"
         } else if !inputDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let shieldTag = config.privacyShieldEnabled ? " · 🛡️ 隐私脱敏已开启" : ""
             outputTextView.text = "✓ 已就绪（\(config.activeModelName)\(shieldTag)）\n点「发送」直接问 AI，或点上方技能胶囊一键生成。"
@@ -1687,6 +1702,17 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         thoughtToggleButton.setTitle("💭 思考过程 (\(thinkingText.count)字) \(arrow)", for: .normal)
     }
 
+    private func cancelGeneration() {
+        generationGate.invalidate()
+        streamTask?.cancel()
+        streamTask = nil
+        stopOrRetryButton.setTitle("重试", for: .normal)
+    }
+
+    private func captureReplacementContext() {
+        replacementContext = hostReplaceCount > 0 ? onFetchReplacementContext?() : nil
+    }
+
     private func streamPrompt(
         prompt: String,
         systemInstruction: String,
@@ -1696,7 +1722,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         preferDeep: Bool = false,
         appendToSessionDrafts: Bool = false
     ) {
-        streamTask?.cancel()
+        captureReplacementContext()
+        cancelGeneration()
 
         guard hasFullAccess else {
             showIdleGuidance()
@@ -1739,6 +1766,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         stopOrRetryButton.setTitle("停止", for: .normal)
         updateActionButtonsEnabled()
 
+        let requestID = generationGate.begin()
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -1763,6 +1791,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                             lastThoughtFlush = now
                             let snapThought = AITextSanitizer.clean(accumulatedThought, streaming: true)
                             await MainActor.run {
+                                guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                                 self.thinkingText = snapThought
                                 self.thoughtToggleButton.isHidden = false
                                 self.updateThoughtHeader()
@@ -1779,6 +1808,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                             lastAnswerFlush = now
                             let cleanStream = AITextSanitizer.clean(accumulatedAnswer, streaming: true)
                             await MainActor.run {
+                                guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                                 self.generatedText = cleanStream
                                 self.outputTextView.text = cleanStream
                                 let end = NSRange(location: max(0, cleanStream.utf16.count - 1), length: 0)
@@ -1790,6 +1820,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                 let finalClean = AITextSanitizer.clean(accumulatedAnswer, streaming: false)
                 let finalThought = AITextSanitizer.clean(accumulatedThought, streaming: false)
                 await MainActor.run {
+                    guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                     self.generatedText = finalClean
                     if config.showThinkingProcess && !finalThought.isEmpty {
                         self.thinkingText = finalThought
@@ -1825,6 +1856,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                     self.outputTextView.text = "⚠️ 生成失败：\(error.localizedDescription)"
                     self.refreshDraftBar()
                     self.stopOrRetryButton.setTitle("重试", for: .normal)
@@ -1862,8 +1894,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private func handleStopOrRetry() {
         if let task = streamTask, !task.isCancelled, stopOrRetryButton.title(for: .normal) == "停止" {
-            task.cancel()
-            stopOrRetryButton.setTitle("重试", for: .normal)
+            cancelGeneration()
+            updateActionButtonsEnabled()
         } else if let pair = lastRunPair {
             if lastAction == .strategist {
                 runNegotiationStrategist(source: pair.prompt)
@@ -1902,8 +1934,17 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     private func handleReplace() {
         let trimmed = AITextSanitizer.clean(generatedText, streaming: false)
         guard !trimmed.isEmpty, hostReplaceCount > 0 else { return }
+        guard let replacementContext, let current = onFetchReplacementContext?(),
+              replacementContext.allowsReplacement(in: current, deleteCount: hostReplaceCount) else {
+            outputTextView.text = "输入位置或原文已经改变，未执行替换。生成内容仍然保留，可用「插入」或重新生成。\n\n" + trimmed
+            hostReplaceCount = 0
+            updateActionButtonsEnabled()
+            return
+        }
+        self.replacementContext = nil
         setExpandedReadingHeight(false)
         onReplaceBeforeCursor?(hostReplaceCount, trimmed)
+        hostReplaceCount = 0
     }
 
     private func handleInsert() {

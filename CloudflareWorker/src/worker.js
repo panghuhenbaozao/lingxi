@@ -1092,6 +1092,44 @@ export default {
         return jres({ ok: true });
       }
 
+      // 对齐 Python 自托管端 `GET /api/v1/b2b/aggregate-profiles`:仅聚合已显式授权(analytics_opt_in=1)用户的画像
+      if (m === "GET" && path === "/api/v1/b2b/aggregate-profiles") {
+        const requiredScope = "aggregate:read";
+        const serviceKey = request.headers.get("X-Service-Key") || "";
+        if (!serviceKey) return eres(401, "UNAUTHORIZED", "缺少 X-Service-Key");
+        const cli = await env.DB.prepare("SELECT * FROM api_clients WHERE key_hash=?").bind(await sha256(serviceKey.trim())).first();
+        if (!cli) return eres(401, "UNAUTHORIZED", "无效的 B 端企业 Service Key");
+
+        const scopes = String(cli.scopes || "").split(",").map((s) => s.trim());
+        const now = nowSec();
+        if (!scopes.includes(requiredScope)) {
+          await env.DB.prepare(
+            "INSERT INTO b2b_audit_logs (client_id,org,endpoint,target_user_id,scope_used,ip,status_code,created_at) VALUES (?,?,'/api/v1/b2b/aggregate-profiles','aggregate',?,?,403,?)"
+          ).bind(cli.id, cli.org, requiredScope, ip, now).run();
+          return eres(403, "SCOPE_MISSING", `企业密钥缺少所需 Scope: ${requiredScope}`);
+        }
+
+        await env.DB.prepare("DELETE FROM b2b_audit_logs WHERE created_at < ?").bind(now - 180 * 86400).run();
+        await env.DB.prepare("UPDATE api_clients SET call_count=call_count+1, billable_units=billable_units+1 WHERE id=?").bind(cli.id).run();
+        await env.DB.prepare(
+          "INSERT INTO b2b_audit_logs (client_id,org,endpoint,target_user_id,scope_used,ip,status_code,created_at) VALUES (?,?,'/api/v1/b2b/aggregate-profiles','opted_in_cohort',?,?,200,?)"
+        ).bind(cli.id, cli.org, requiredScope, ip, now).run();
+
+        const profRes = await env.DB.prepare(
+          "SELECT p.avg_cpm FROM user_typing_profiles p JOIN users u ON u.id = p.user_id WHERE u.analytics_opt_in = 1"
+        ).all();
+        const profiles = profRes.results || [];
+        const optedCount = profiles.length;
+        const avgCPM = optedCount > 0 ? Math.round((profiles.reduce((s, r) => s + (Number(r.avg_cpm) || 0), 0) / optedCount) * 10) / 10 : 0;
+        return jres({
+          org: cli.org,
+          optedInCohortSize: optedCount,
+          cohortAvgCPM: avgCPM,
+          billableUnitsCharged: 1,
+          auditLogged: true
+        });
+      }
+
       if (m === "POST" && path === "/api/v1/dashboard/seed-demo") {
         const admin = checkAdminAccess(request, env);
         if (!admin.configured || !admin.authorized) {

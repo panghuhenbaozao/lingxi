@@ -49,6 +49,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     )
     private var lastResolvedDarkAppearance: Bool?
     private var lastConfigLoadedAt: CFTimeInterval = 0
+    private var userLexiconStamps: [String?] = []
     private var lastBridgeCheckedChangeCount: Int = -1
     private var postAppearWorkItem: DispatchWorkItem?
     private var hasDisappearedOnce = false
@@ -75,6 +76,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
     private let bodyContainer = UIView()
     private let lettersCanvas = KeyboardCanvasView()
+    private let learningQueue = DispatchQueue(label: "com.lingxi.keyboard.learning", qos: .utility)
+    private var pendingAutopilot: (original: LingxiSettings, changes: [AutopilotProposedChange])?
 
     // 按需懒加载与懒挂载子面板：冷启动仅实例化当前主键盘画布，彻底砍掉微信唤起键盘时一次性初始化 10 个复杂面板的卡顿与内存开销！
     private var mountedSubpanels = Set<ObjectIdentifier>()
@@ -376,6 +379,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         if now - lastConfigLoadedAt >= 0.8 {
             reloadConfigurationIfNeeded()
         }
+        applyPendingAutopilotChanges()
 
         // 重新唤起键盘时清理残留浮层与临时面板，确保每次打开都落到干净稳定的主键盘
         let prevSig = lastHostFieldSignature
@@ -479,9 +483,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     @discardableResult
-    private func tryImportBridgeTokenFromPasteboardIfPresent(force: Bool = true) -> Bool {
+    private func tryImportBridgeTokenFromPasteboardIfPresent(force: Bool = true, requireConfigurationType: Bool = true) -> Bool {
         guard hasFullAccess else { return false }
         let pb = UIPasteboard.general
+        if requireConfigurationType && !pb.contains(pasteboardTypes: [SideloadConfigBridge.pasteboardType]) { return false }
         let currentCount = pb.changeCount
         if !force && currentCount == lastBridgeCheckedChangeCount {
             return false
@@ -492,15 +497,27 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
               text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(SideloadConfigBridge.tokenPrefix) else {
             return false
         }
+        return importBridgeToken(text, pasteboardChangeCount: currentCount)
+    }
+
+    @discardableResult
+    private func importBridgeToken(_ text: String, pasteboardChangeCount: Int) -> Bool {
+        guard hasFullAccess else { return false }
+        engine?.releaseMemory()
         let ok = SideloadConfigBridge.importPairingToken(text)
         if ok {
+            engine?.invalidateCache()
+            let pb = UIPasteboard.general
+            ClipboardStore.markChangeCountHandled(pasteboardChangeCount)
+            // 异步粘贴期间用户可能复制了其他内容，只清理本批口令，不覆盖新的剪贴板。
+            if pb.changeCount == pasteboardChangeCount,
+               pb.string?.trimmingCharacters(in: .whitespacesAndNewlines) == text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                pb.items = []
+            }
+            lastBridgeCheckedChangeCount = pb.changeCount
             ClipboardStore.markChangeCountHandled(pb.changeCount)
-            // 导入完成后立即清空剪贴板中的一次性密钥口令，防止敏感 Key 滞留系统剪贴板
-            pb.string = ""
-            let clearedCount = pb.changeCount
-            lastBridgeCheckedChangeCount = clearedCount
-            ClipboardStore.markChangeCountHandled(clearedCount)
             reloadConfigurationIfNeeded()
+            KeyboardPermissionHeartbeat.record(hasFullAccess: hasFullAccess, aiConfigured: AIConfig.load().isConfigured)
             if let eng = engine, !settings.incognitoModeEnabled && settings.userLearningEnabled {
                 DispatchQueue.global(qos: .utility).async {
                     _ = ObsidianMemoryVaultEngine.syncLearnedVocabToUserLexicon(eng.userLexicon)
@@ -509,9 +526,11 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             if activePanel == .ai {
                 aiPanel.refreshAfterConfigChange(hasFullAccess: hasFullAccess)
             }
-            if SideloadConfigBridge.isPairedInThisProcess {
-                triggerSideloadBridgeSync(force: true)
+            if hasCreatedQuickSettingsPanel {
+                quickSettingsPanel.showBridgeStatus(SideloadConfigBridge.loadState().lastSummary, isError: false)
             }
+        } else if hasCreatedQuickSettingsPanel {
+            quickSettingsPanel.showBridgeStatus(SideloadConfigBridge.lastImportErrorMessage ?? "配置未接收，请重新复制。", isError: true)
         }
         return ok
     }
@@ -657,6 +676,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     private func markUserKeystroke() {
         lastUserKeystrokeTime = CACurrentMediaTime()
+        if !allowsPersonalLearning { resetHabitSession() }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -805,7 +825,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             mountSubpanelIfNeeded(t9Canvas)
         }
 
-        let totalH = effectiveToolbarHeight + CGFloat(settings.heightPreset.bodyHeight)
+        let totalH = effectiveToolbarHeight + CGFloat(settings.keyboardBodyHeight)
         let hc = view.heightAnchor.constraint(equalToConstant: totalH)
         hc.priority = UILayoutPriority(999)
         hc.isActive = true
@@ -854,6 +874,11 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     private func reloadConfigurationIfNeeded() {
         lastConfigLoadedAt = CACurrentMediaTime()
+        let lexiconStamps = ["user_dict.sqlite", "user_dict.sqlite-wal"].map { AppGroup.fileStamp(of: $0) }
+        if lexiconStamps != userLexiconStamps {
+            userLexiconStamps = lexiconStamps
+            engine?.invalidateCache()
+        }
         refreshCachedAIPrefs()
         let newSettings = LingxiSettings.load(force: true)
         let newTheme = ThemeCustomization.load(force: true)
@@ -916,6 +941,20 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         return hostSnapshot.keyboardType
     }
 
+    private var punctuationField: SmartPunctuation.Field {
+        if aiPromptDraft != nil || isTranslateMode { return .text }
+        switch cachedKeyboardType {
+        case .URL: return .url
+        case .emailAddress: return .email
+        case .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad: return .number
+        default: return .text
+        }
+    }
+
+    private var allowsPersonalLearning: Bool {
+        hasFullAccess && settings.userLearningEnabled && !settings.incognitoModeEnabled && !isSecureField
+    }
+
     /// 密码框、邮箱、网址输入框中不自动插入中英/中数盘古空格（对齐 WowType `autospace.rs`）。
     private var shouldAllowPanguSpace: Bool {
         guard !isSecureField else { return false }
@@ -929,6 +968,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     /// 根据宿主输入框的 `keyboardType` 与密码属性自动适配面板与隐私策略，离开特殊输入框时自动恢复默认中/英与字母键盘。
     private func adaptToHostTraits() {
+        lettersCanvas.allowsTouchLearning = allowsPersonalLearning
         let kbType = cachedKeyboardType
         let sig = "\(kbType.rawValue)-\(isSecureField)"
         guard sig != lastAdaptedTraitSignature else { return }
@@ -984,7 +1024,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         let isCompactLandscape = traitCollection.verticalSizeClass == .compact
         let isRegularPad = traitCollection.horizontalSizeClass == .regular && traitCollection.verticalSizeClass == .regular
         let numRowExtra: CGFloat = (settings.showNumberRow && !isUsingT9Layout) ? (isCompactLandscape ? 22 : 34) : 0
-        var baseH = CGFloat(settings.heightPreset.bodyHeight) + numRowExtra
+        var baseH = CGFloat(settings.keyboardBodyHeight) + numRowExtra
         if isCompactLandscape {
             // iPhone 横屏自动收紧键盘高度，防止遮挡宿主 App 输入框
             baseH = min(baseH, settings.showNumberRow ? 184 : 168)
@@ -1397,6 +1437,17 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             self.insertDirectlyIntoHost(text)
             self.switchToPanel(.letters)
         }
+        panel.onFetchReplacementContext = { [weak self] in
+            guard let self else {
+                return HostTextReplacementContext(documentID: UUID(), before: nil, selection: nil, after: nil)
+            }
+            return HostTextReplacementContext(
+                documentID: self.textDocumentProxy.documentIdentifier,
+                before: self.textDocumentProxy.documentContextBeforeInput,
+                selection: self.textDocumentProxy.selectedText,
+                after: self.textDocumentProxy.documentContextAfterInput
+            )
+        }
         panel.onReplaceBeforeCursor = { [weak self, weak panel] deleteCount, replacement in
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
@@ -1405,8 +1456,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             self.exitTransientAIAndTranslateModes()
             self.lastAIInsertedText = replacement
             self.performEdit {
-                for _ in 0..<deleteCount {
-                    self.textDocumentProxy.deleteBackward()
+                if self.textDocumentProxy.selectedText?.isEmpty != false {
+                    for _ in 0..<deleteCount { self.textDocumentProxy.deleteBackward() }
                 }
                 self.textDocumentProxy.insertText(replacement)
             }
@@ -1461,7 +1512,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             self.openURLFromExtension(url, completion: done)
         }
         panel.onImportBridgeToken = { [weak self] in
-            self?.tryImportBridgeTokenFromPasteboardIfPresent() ?? false
+            self?.tryImportBridgeTokenFromPasteboardIfPresent(requireConfigurationType: false) ?? false
         }
         panel.onTriggerScreenshotVision = { [weak self] in
             self?.handleOpenScreenshotAI()
@@ -1567,7 +1618,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             self?.openHostPermissionsCenter()
         }
         panel.onImportBridgeToken = { [weak self] in
-            self?.tryImportBridgeTokenFromPasteboardIfPresent() ?? false
+            self?.tryImportBridgeTokenFromPasteboardIfPresent(requireConfigurationType: false) ?? false
         }
         panel.onOpenHostAppAI = { [weak self] in
             guard let url = URL(string: "lingxi://ai-settings") else { return }
@@ -1589,7 +1640,17 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             guard let self else { return }
             let layoutOrSchemeChanged = updated.layoutMode != self.settings.layoutMode || updated.inputScheme != self.settings.inputScheme
             let translateLangChanged = updated.translateTargetLang != self.settings.translateTargetLang
-            self.settings = updated
+            var manualSettings = updated
+            var changed = AIAutopilotController.settingTitles.keys.filter {
+                AIAutopilotController.readSettingValue($0, from: self.settings)
+                    != AIAutopilotController.readSettingValue($0, from: updated)
+            }
+            if updated.heightPreset != self.settings.heightPreset || updated.handedness != self.settings.handedness {
+                changed += ["keyboardHeightOffset", "keySpacingScale"]
+            }
+            manualSettings.aiAutopilotPausedKeys = Array(Set(manualSettings.aiAutopilotPausedKeys + changed)).sorted()
+            guard manualSettings.save() else { return }
+            self.settings = manualSettings
             if layoutOrSchemeChanged {
                 self.clearAllComposing()
             }
@@ -1619,11 +1680,36 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             self.applyThemeAndSettings()
             self.triggerSideloadBridgeSync(force: true)
         }
-        panel.onBridgeSyncNow = { [weak self] in
+        panel.onBridgeSyncNow = { [weak self, weak panel] in
             guard let self else { return }
             if !self.tryImportBridgeTokenFromPasteboardIfPresent() {
-                self.triggerSideloadBridgeSync(force: true)
+                panel?.showBridgeStatus(SideloadConfigBridge.lastImportErrorMessage ?? "请先在 App 复制配置，再点本页粘贴接收。", isError: true)
             }
+        }
+        panel.onImportConfiguration = { [weak self, weak panel] text in
+            guard let self else { return }
+            guard self.hasFullAccess else {
+                panel?.showBridgeStatus("请在系统键盘设置允许完全访问，再接收本机配置；离线打字不受影响。", isError: true)
+                return
+            }
+            guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(SideloadConfigBridge.tokenPrefix) else {
+                panel?.showBridgeStatus("剪贴板不是灵犀配置，请回 App 重新复制；内容未插入输入框。", isError: true)
+                return
+            }
+            _ = self.importBridgeToken(text, pasteboardChangeCount: UIPasteboard.general.changeCount)
+        }
+        panel.onConfirmConfiguration = { [weak self, weak panel] in
+            guard let self, let url = SideloadConfigBridge.loadState().receipt?.callbackURL else { return }
+            self.openURLFromExtension(url) { opened in
+                if !opened {
+                    panel?.showBridgeStatus("系统未允许打开 App。请点「复制接收回执」，回 App 的配置交接页粘贴确认。", isError: true)
+                }
+            }
+        }
+        panel.onCopyConfigurationReceipt = { [weak panel] in
+            guard let token = SideloadConfigBridge.loadState().receipt?.token else { return }
+            ConcealedPasteboard.copy(token, expiresIn: 600)
+            panel?.showBridgeStatus("已复制不含密钥的接收回执，回 App 的配置交接页粘贴确认。", isError: false)
         }
         panel.onOpenEditPad = { [weak self] in
             self?.switchToPanel(.editPad)
@@ -1643,6 +1729,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         case .character(let ch):
             feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
             handleCharacterInput(ch)
+
+        case .literalSymbol(let symbol):
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            handleCharacterInput(symbol, literal: true)
 
         case .segmentSeparator:
             markUserKeystroke()
@@ -1861,6 +1951,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 style: settings.punctuationStyle,
                 beforeCursor: activeContextBeforeCursor,
                 smartQuotePairing: settings.smartQuotePairing,
+                isEnglishMode: isEnglishMode,
+                field: punctuationField,
                 openDoubleQuote: &openDoubleQuote,
                 openSingleQuote: &openSingleQuote
             )
@@ -1954,17 +2046,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             markUserKeystroke()
             lastSpaceTapTime = 0
             feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
-            let finalText = isEnglishMode
-                ? str
-                : SmartPunctuation.convert(
-                    str,
-                    style: settings.punctuationStyle,
-                    beforeCursor: activeContextBeforeCursor,
-                    smartQuotePairing: settings.smartQuotePairing,
-                    openDoubleQuote: &openDoubleQuote,
-                    openSingleQuote: &openSingleQuote
-                )
-            insertFinalText(finalText, checkPairing: true)
+            // Number/symbol panel keys are explicit choices, including the decimal point.
+            insertFinalText(str, checkPairing: true)
             updateIdleSuggestions()
         case .backspace:
             markUserKeystroke()
@@ -2197,6 +2280,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             refreshToolbar()
         case .forgetWord(let word, let py):
             engine?.userLexicon.forget(word: word, py: py.isEmpty ? nil : py)
+            learningQueue.async { AICognitiveMemoryDB.shared.forgetVocab(word: word) }
             engine?.invalidateCache()
             recomputeCandidates()
         case .pinWord(let word, let py):
@@ -2392,7 +2476,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     // MARK: - 拼音 / 英文 / 纠错处理核心
 
-    private func handleCharacterInput(_ ch: String) {
+    private func handleCharacterInput(_ ch: String, literal: Bool = false) {
         if let swipeCmd = KeyboardSwipeCommand.parse(ch) {
             executeSwipeCommand(swipeCmd)
             return
@@ -2403,7 +2487,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         lastSelectionUndo = nil
 
         if isEnglishMode {
-            let styled = applyActiveStylishFont(ch)
+            let converted = SmartPunctuation.convert(ch, style: settings.punctuationStyle,
+                beforeCursor: activeContextBeforeCursor, isEnglishMode: true, field: punctuationField,
+                literal: literal, openDoubleQuote: &openDoubleQuote, openSingleQuote: &openSingleQuote)
+            let styled = applyActiveStylishFont(converted)
             insertFinalText(styled, checkPairing: true)
             if ch.count == 1, let s = ch.unicodeScalars.first, CharacterSet.letters.contains(s),
                settings.stylishFontID == StylishFontStyle.normal.rawValue {
@@ -2431,7 +2518,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         isLastInputFromGlide = false
 
         // 微软 / 搜狗 / 紫光双拼：分号键 `;` 作为韵母 ing 参与组合
-        if !isUsingT9Layout && settings.inputScheme.usesSemicolonFinal && ch == ";" && !rawComposing.isEmpty &&
+        if !literal && !isUsingT9Layout && settings.inputScheme.usesSemicolonFinal && ch == ";" && !rawComposing.isEmpty &&
             !SmartCandidateHelper.isVToolQuery(rawComposing, scheme: settings.inputScheme) {
             rawComposing.append(";")
             recomputeCandidates()
@@ -2510,6 +2597,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             style: settings.punctuationStyle,
             beforeCursor: activeContextBeforeCursor,
             smartQuotePairing: settings.smartQuotePairing,
+            isEnglishMode: isEnglishMode,
+            field: punctuationField,
+            literal: literal,
             openDoubleQuote: &openDoubleQuote,
             openSingleQuote: &openSingleQuote
         )
@@ -2566,18 +2656,17 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         let now = CACurrentMediaTime()
         if settings.doubleSpacePeriod,
            now - lastSpaceTapTime < 0.55,
-           let before = textDocumentProxy.documentContextBeforeInput,
-           before.hasSuffix(" "),
-           before.count >= 2 {
-            let prevChar = before[before.index(before.endIndex, offsetBy: -2)]
-            if !prevChar.isWhitespace && !".。!！?？,，".contains(prevChar) {
-                lastSpaceTapTime = 0
-                performEdit {
-                    self.textDocumentProxy.deleteBackward()
-                    self.textDocumentProxy.insertText(self.isEnglishMode ? ". " : "。")
-                }
-                return
+           let replacement = SmartPunctuation.doubleSpaceReplacement(
+               beforeCursor: textDocumentProxy.documentContextBeforeInput,
+               style: settings.punctuationStyle, isEnglishMode: isEnglishMode, field: punctuationField) {
+            lastSpaceTapTime = 0
+            performEdit {
+                self.textDocumentProxy.deleteBackward()
+                self.textDocumentProxy.insertText(replacement)
             }
+            invalidateHostContextSnapshot()
+            refreshUI()
+            return
         }
         lastSpaceTapTime = now
         insertFinalText(" ", checkPairing: false)
@@ -2679,9 +2768,11 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             sessionUndoLearnCount += 1
             if let rec = selUndo.learnRecord {
                 engine?.userLexicon.undoLearn(rec)
+                learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
             }
             if let extra = selUndo.extraLearnRecord {
                 engine?.userLexicon.undoLearn(extra)
+                learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
             }
             if selUndo.learnRecord != nil || selUndo.extraLearnRecord != nil {
                 engine?.invalidateCache()
@@ -2717,7 +2808,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         pendingPhraseSegments.removeAll()
         lastCommittedWord = nil
         clearMarkedTextIfNeeded()
-        sessionDeleteCount += 1
+        if allowsPersonalLearning { sessionDeleteCount += 1 }
         performEdit {
             // 成对括号智能退格连删：先用本地快照检查前字是否为左括号/左引号，仅命中时才发 XPC 查右字，
             // 将普通退格的跨进程 XPC 次数降低 95% 以上！
@@ -3231,13 +3322,13 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             replacingMarkedLen = 0
             clearMarkedTextIfNeeded()
         }
-        if isLastInputFromGlide {
+        if allowsPersonalLearning && isLastInputFromGlide {
             sessionGlideWords += 1
         }
-        if currentCorrectedHint != nil {
+        if allowsPersonalLearning && currentCorrectedHint != nil {
             sessionTypoCorrectedCount += 1
         }
-        if settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
+        if allowsPersonalLearning && settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
             let detected = TypingHabitTracker.detectPinyinConfusions(rawInput: prevRaw, resolvedPinyin: cand.py)
             for (k, v) in detected where v > 0 {
                 sessionConfusionCounts[k, default: 0] += v
@@ -3259,7 +3350,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
         var learnedRecord: UserLearnRecord?
         var combinedLearnRecord: UserLearnRecord?
-        let allowPrivacyLearning = settings.userLearningEnabled && !isSecureField && !settings.incognitoModeEnabled
+        let allowPrivacyLearning = allowsPersonalLearning
         if allowPrivacyLearning && cand.source != .wubi, !cand.py.isEmpty {
             let recordBigram = settings.bigramPredictionEnabled && prevWord != nil && (rawComposing.isEmpty || pendingPhraseSegments.isEmpty)
             let prevForRecord = recordBigram ? prevWord : nil
@@ -3267,10 +3358,11 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             if let prevForRecord {
                 engine?.userLexicon.learnBigram(prev: prevForRecord, next: cand.word)
             }
-            if cand.word.count >= 2 {
+            if learnedRecord != nil {
+                engine?.invalidateCache()
                 let learnedWord = cand.word
                 let learnedPy = cand.py
-                DispatchQueue.global(qos: .utility).async {
+                learningQueue.async {
                     AICognitiveMemoryDB.shared.recordVocabLearning(word: learnedWord, pinyin: learnedPy)
                 }
             }
@@ -3302,7 +3394,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 if combinedWord.count <= 4 {
                     combinedLearnRecord = engine?.userLexicon.learn(word: combinedWord, py: combinedPy)
                     engine?.invalidateCache()
-                    DispatchQueue.global(qos: .utility).async {
+                    learningQueue.async {
                         AICognitiveMemoryDB.shared.recordVocabLearning(word: combinedWord, pinyin: combinedPy)
                     }
                 }
@@ -3500,7 +3592,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     }
                 }
             }
-            if inserted != "\n" {
+            if inserted != "\n" && allowsPersonalLearning {
                 if self.settings.typingStatsEnabled {
                     TypingStatsStore.shared.recordCommit(text: inserted)
                 }
@@ -3574,7 +3666,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     private func flushTypingHabitSessionIfNeeded() {
-        guard sessionCommittedChars > 0, !settings.incognitoModeEnabled, !isSecureField else { return }
+        guard sessionCommittedChars > 0, allowsPersonalLearning else {
+            resetHabitSession()
+            return
+        }
         let start = sessionHabitStartedAt ?? Date()
         let dur = max(1, min(300, Int(Date().timeIntervalSince(start))))
         let topConfusionKey = sessionConfusionCounts.max(by: { $0.value < $1.value })?.key ?? ""
@@ -3608,6 +3703,35 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             confusionCounts: sessionConfusionCounts
         )
         let settingsSnapshot = settings
+        resetHabitSession()
+        // 异步落盘，彻底避免每打满 8 字时主线程同步写 JSON / SQLite 引发掉帧
+        learningQueue.async { [weak self] in
+            let updatedProfile = TypingHabitTracker.shared.recordTypingEvent(event)
+            AICognitiveMemoryDB.shared.recordTypingObservation(obsSample)
+            // 若开启「AI 全权自动托管」，每 15 分钟在后台静默评估本地 SQLite 数据库并自动开启匹配的新功能
+            if settingsSnapshot.aiAutopilotMode == .fullAutopilot {
+                let nowTs = Int(Date().timeIntervalSince1970)
+                let lastRun = Int(AICognitiveMemoryDB.shared.getMeta("last_autopilot_run_at") ?? "0") ?? 0
+                if nowTs - lastRun >= 900 {
+                    var mutableSettings = settingsSnapshot
+                    let outcome = AIAutopilotController.evaluateAndApplyLocal(
+                        settings: &mutableSettings,
+                        db: .shared,
+                        habitProfile: updatedProfile,
+                        applyChanges: false
+                    )
+                    if !outcome.suggestedChanges.isEmpty {
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.pendingAutopilot = (settingsSnapshot, outcome.suggestedChanges)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func resetHabitSession() {
         sessionHabitStartedAt = nil
         sessionCommittedChars = 0
         sessionCommittedWords = 0
@@ -3622,31 +3746,32 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         sessionBracketPairCount = 0
         sessionLongDraftCount = 0
         sessionVModeCount = 0
-        // 异步落盘，彻底避免每打满 8 字时主线程同步写 JSON / SQLite 引发掉帧
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let updatedProfile = TypingHabitTracker.shared.recordTypingEvent(event)
-            AICognitiveMemoryDB.shared.recordTypingObservation(obsSample)
-            // 若开启「AI 全权自动托管」，每 15 分钟在后台静默评估本地 SQLite 数据库并自动开启匹配的新功能
-            if settingsSnapshot.aiAutopilotMode == .fullAutopilot {
-                let nowTs = Int(Date().timeIntervalSince1970)
-                let lastRun = Int(AICognitiveMemoryDB.shared.getMeta("last_autopilot_run_at") ?? "0") ?? 0
-                if nowTs - lastRun >= 900 {
-                    var mutableSettings = settingsSnapshot
-                    let outcome = AIAutopilotController.evaluateAndApplyLocal(
-                        settings: &mutableSettings,
-                        db: .shared,
-                        habitProfile: updatedProfile
-                    )
-                    if outcome.appliedCount > 0 {
-                        DispatchQueue.main.async {
-                            guard let self else { return }
-                            self.settings = mutableSettings
-                            _ = mutableSettings.save()
-                        }
-                    }
-                }
-            }
+    }
+
+    private func applyPendingAutopilotChanges() {
+        guard let pending = pendingAutopilot else { return }
+        pendingAutopilot = nil
+        guard settings.aiAutopilotMode == .fullAutopilot, allowsPersonalLearning else { return }
+        let db = AICognitiveMemoryDB.shared
+        var proposed = pending.original
+        let eligible = pending.changes.filter {
+            AIAutopilotController.canAdjust($0.settingKey, settings: settings, db: db)
         }
+        for change in eligible {
+            _ = AIAutopilotController.writeSettingValue(change.settingKey, value: change.targetValue, into: &proposed)
+        }
+        var merged = AIAutopilotController.mergingChanges(from: pending.original, proposed: proposed, into: settings)
+        for change in eligible where change.isTrialRollback
+            && AIAutopilotController.readSettingValue(change.settingKey, from: merged) == change.targetValue {
+            merged.aiAutopilotPausedKeys = Array(Set(merged.aiAutopilotPausedKeys + [change.settingKey])).sorted()
+        }
+        guard merged != settings, merged.save() else { return }
+        for change in eligible where AIAutopilotController.readSettingValue(change.settingKey, from: settings) == change.currentValue
+            && AIAutopilotController.readSettingValue(change.settingKey, from: merged) == change.targetValue {
+            AIAutopilotController.recordAppliedChange(change, db: db, source: "local_auto", settings: merged)
+        }
+        settings = merged
+        applyThemeAndSettings()
     }
 
     private func insertDirectlyIntoHost(_ text: String) {
@@ -3691,6 +3816,19 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     private func commitPickedSingleCharacter(_ ch: String) {
         isCandidatesExpanded = false
+        if !settings.inputScheme.isWubi, let candidate = currentCandidates.first {
+            let syllables = candidate.py.split(separator: "'")
+            let characters = Array(candidate.word)
+            if syllables.count == characters.count, !syllables.isEmpty,
+               let index = (characters.first.map(String.init) == ch ? 0 :
+                    (characters.last.map(String.init) == ch ? characters.count - 1 : nil)) {
+                let single = PinyinCandidate(word: ch, py: String(syllables[index]), lp: candidate.lp,
+                    consumed: rawComposing.count, isExact: true, source: .dictionary)
+                commitCandidate(single)
+                refreshUI()
+                return
+            }
+        }
         let chosen = settings.traditionalChineseEnabled ? ChineseScriptConverter.toTraditional(ch, variant: settings.traditionalVariant) : ch
         clearAllComposing()
         _ = insertFinalText(chosen, checkPairing: false)
@@ -3972,6 +4110,13 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     private func handleCapturedPasteFromToolbar(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(SideloadConfigBridge.tokenPrefix) {
+            switchToPanel(.quickSettings)
+            _ = importBridgeToken(trimmed, pasteboardChangeCount: UIPasteboard.general.changeCount)
+            return
+        }
+        if trimmed.hasPrefix(KeyboardConfigTransfer.receiptPrefix) { return }
         feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
         let result = pasteMonitor.handleCapturedPaste(text, settings: settings)
         if result.shouldOfferOTPChoice {
@@ -4510,6 +4655,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     private func refreshCanvas() {
+        lettersCanvas.allowsTouchLearning = allowsPersonalLearning
         let (title, accent) = returnKeyAppearance()
         if isUsingT9Layout {
             t9Canvas.configure(

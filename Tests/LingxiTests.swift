@@ -329,7 +329,7 @@ final class LingxiTests: XCTestCase {
 
         // 数字后保留半角小数点/冒号/逗号
         XCTAssertEqual(SmartPunctuation.convert(".", style: .fullwidth, beforeCursor: "3", openDoubleQuote: &openDQ, openSingleQuote: &openSQ), ".")
-        XCTAssertEqual(SmartPunctuation.convert("。", style: .fullwidth, beforeCursor: "3", openDoubleQuote: &openDQ, openSingleQuote: &openSQ), ".")
+        XCTAssertEqual(SmartPunctuation.convert("。", style: .fullwidth, beforeCursor: "3", openDoubleQuote: &openDQ, openSingleQuote: &openSQ), "。")
         XCTAssertEqual(SmartPunctuation.convert(":", style: .fullwidth, beforeCursor: "20", openDoubleQuote: &openDQ, openSingleQuote: &openSQ), ":")
         XCTAssertEqual(SmartPunctuation.convert(",", style: .fullwidth, beforeCursor: "3", openDoubleQuote: &openDQ, openSingleQuote: &openSQ), ",")
 
@@ -544,8 +544,8 @@ final class LingxiTests: XCTestCase {
         let legacy = try JSONDecoder().decode(LingxiSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(legacy.toolbarLayout.count, ToolbarButtonID.allCases.count)
         XCTAssertEqual(legacy.toolbarLayout.map({ $0.buttonID }), ToolbarButtonID.allCases)
-        // v5.8 极简默认：AI/译/截屏识图/语音/表情符号/剪贴板/设置/撤销可见，编辑面板/九键切换默认隐藏
-        let expectedVisible: Set<ToolbarButtonID> = [.ai, .translate, .screenshot, .voice, .symbols, .clipboard, .settings, .undo]
+        // 新安装只显示常用入口；存量用户自定义的显隐不被覆盖。
+        let expectedVisible: Set<ToolbarButtonID> = [.ai, .translate, .clipboard, .settings, .undo]
         let visibleByDefault = Set(legacy.toolbarLayout.filter(\.isVisible).map(\.buttonID))
         XCTAssertEqual(visibleByDefault, expectedVisible)
         XCTAssertTrue(legacy.showComposingStrip)
@@ -3723,7 +3723,8 @@ final class LingxiTests: XCTestCase {
 
         // 2. AI 全权托管本地引擎：自动开启核心功能 + 中英混输盘古空格 + 模糊音 in/ing + 写入透明审计日志与记忆
         var settings = LingxiSettings()
-        XCTAssertEqual(settings.aiAutopilotMode, .fullAutopilot, "默认应启用 AI 全权自动托管")
+        XCTAssertEqual(settings.aiAutopilotMode, .suggest, "新用户默认给出建议，自动修改需明确选择")
+        settings.aiAutopilotMode = .fullAutopilot
         settings.typoCorrectionEnabled = false
         settings.panguSpaceLetters = false
         settings.panguSpaceDigits = false
@@ -3789,7 +3790,9 @@ final class LingxiTests: XCTestCase {
 
         // 5. LingxiSettings.aiAutopilotMode 旧版 JSON 向后兼容解码
         let legacyDecoded = try JSONDecoder().decode(LingxiSettings.self, from: Data("{\"keySoundEnabled\":false}".utf8))
-        XCTAssertEqual(legacyDecoded.aiAutopilotMode, .fullAutopilot)
+        XCTAssertEqual(legacyDecoded.aiAutopilotMode, .suggest)
+        let explicitAutopilot = try JSONDecoder().decode(LingxiSettings.self, from: Data("{\"aiAutopilotMode\":\"full_autopilot\"}".utf8))
+        XCTAssertEqual(explicitAutopilot.aiAutopilotMode, .fullAutopilot, "已经保存的用户选择必须保留")
 
         db.clearAllData()
         XCTAssertEqual(db.loadStats().memoryCount, 0)
@@ -3960,8 +3963,11 @@ final class LingxiTests: XCTestCase {
         db.recordVocabLearning(word: "13800138000", pinyin: "yi'san'ba")
 
         let lex = UserLexicon()
+        lex.forget(word: "灵犀智脑", py: "ling'xi'zhi'nao")
         let synced = ObsidianMemoryVaultEngine.syncLearnedVocabToUserLexicon(lex, db: db, minLearnCount: 2, limit: 20)
         XCTAssertEqual(synced, 1, "仅达到 2 次确认且非敏感的高频专属词应同步回流至 UserLexicon")
+        XCTAssertEqual(ObsidianMemoryVaultEngine.syncLearnedVocabToUserLexicon(lex, db: db, minLearnCount: 2, limit: 20), 0)
+        lex.forget(word: "灵犀智脑", py: "ling'xi'zhi'nao")
     }
 
     func testV75TouchCalibratorNaturalFillCardsAndObsidianPinyinSync() throws {
@@ -4006,7 +4012,7 @@ final class LingxiTests: XCTestCase {
         // 2 字母简拼不走 naturalPinyinCandidates（仅走 v 模式），避免打普通短拼干扰候选
         XCTAssertTrue(PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: "dz", cards: cards).isEmpty)
 
-        // 3. Obsidian 专有名词笔记标题自动注音并回流至 UserLexicon（自动跳过通用索引/原则标题）
+        // 3. 系统转写只作辅助，笔记标题未确认读音时不得自动回流。
         XCTAssertEqual(ObsidianMemoryVaultEngine.deriveMandarinPinyin(for: "陈明远"), "chen'ming'yuan")
         XCTAssertNil(ObsidianMemoryVaultEngine.deriveMandarinPinyin(for: "Lingxi123"))
 
@@ -4035,7 +4041,7 @@ final class LingxiTests: XCTestCase {
 
         let lex = UserLexicon()
         let syncedCount = ObsidianMemoryVaultEngine.syncLearnedVocabToUserLexicon(lex, db: db, minLearnCount: 2, limit: 20)
-        XCTAssertEqual(syncedCount, 1, "仅专有名词「陈明远」应自动注音回流，通用「职场汇报原则」应被过滤")
+        XCTAssertEqual(syncedCount, 0, "笔记标题不是确认读音，不能自动写入个人词库")
     }
 
     func testV76EnglishAutocorrectPinyinRAMCapAndFullSideloadBridge() throws {

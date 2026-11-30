@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// 灵犀 AI 全权托管与本地 SQLite 认知学习数据库中枢
-/// - 展示与控制 AI 对 26 项打字/纠错/模糊音/防丢开关的托管策略；
+/// - 展示与控制白名单内的打字设置及尺寸试调；
 /// - 可视化本地共享 `ai_cognitive_memory.sqlite`（行为观察、长期记忆、决策审计、词汇共鸣）；
 /// - 支持手动教给 AI 习惯、置顶/删除记忆、一键撤回 AI 决策、无敏感 JSON 导出与确认清空。
 struct AIAutopilotHubView: View {
@@ -28,6 +28,8 @@ struct AIAutopilotHubView: View {
     var body: some View {
         List {
             autopilotControlSection
+            adaptiveLearningSection
+            AdaptiveKeyboardSizeSection()
             obsidianVaultEntrySection
             if let outcome = appState.lastAutopilotOutcome, !outcome.suggestedChanges.isEmpty {
                 pendingSuggestionsSection(outcome.suggestedChanges)
@@ -147,7 +149,7 @@ struct AIAutopilotHubView: View {
                                 Text("AI 深度读取数据库中…")
                             } else {
                                 Image(systemName: "sparkles")
-                                Text(appState.aiConfig.isConfigured ? "AI 深度读库并全权调优" : "立即本机习惯体检并开启")
+                                Text(appState.aiConfig.isConfigured ? "深度分析与调优" : "分析本机打字习惯")
                             }
                         }
                     }
@@ -162,7 +164,7 @@ struct AIAutopilotHubView: View {
                             showFeedback("当前为手动或无痕模式，未自动修改", isError: false)
                         }
                     } label: {
-                        Text("0ms 速检")
+                        Text("本机分析")
                     }
                     .buttonStyle(LXCapsuleButtonStyle(prominent: false))
                     .disabled(appState.isRunningAutopilot || appState.settings.aiAutopilotMode == .off)
@@ -187,6 +189,43 @@ struct AIAutopilotHubView: View {
             .padding(.vertical, 6)
         } header: {
             Text("全权操控策略")
+        }
+    }
+
+    private var adaptiveLearningSection: some View {
+        let habit = TypingHabitTracker.shared.currentProfile()
+        let touch = TouchOffsetCalibrator.shared.currentProfile()
+        let samples = touch.perKey.values.filter { $0.count >= 8 }.reduce(0) { $0 + $1.count }
+        return Section {
+            LabeledContent("打字记录", value: "\(habit.totalSessions) 段 / \(habit.totalChars) 字")
+            LabeledContent("有效字母触点", value: "\(samples) 次")
+            Text("26 键至少积累 3 段、200 字和 120 次有效触点后，才会结合退格情况考虑尺寸试调。一次只试调一个尺寸项目：高度最多变动 4 pt，或间距最多变动 5%；两次自动调整至少间隔一天。再积累 200 字后复查，观察期间不继续改尺寸；退格率明显上升则恢复原值并暂停该项。退格只是参考，不等于准确率。")
+                .font(.caption).foregroundStyle(.secondary)
+            let observing = AIAutopilotController.geometryKeys.sorted().filter {
+                !(AICognitiveMemoryDB.shared.getMeta("geometry_trial_\($0)") ?? "").isEmpty
+            }
+            if !observing.isEmpty {
+                Text("正在观察试调效果：" + observing.compactMap { AIAutopilotController.settingTitles[$0] }.joined(separator: "、"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            let paused = Set(appState.settings.aiAutopilotPausedKeys + AIAutopilotController.settingTitles.keys.filter {
+                AICognitiveMemoryDB.shared.getMeta("autopilot_paused_\($0)") == "1"
+            })
+            if !paused.isEmpty {
+                Text("已暂停自动修改：" + paused.sorted().compactMap {
+                    AIAutopilotController.settingTitles[$0]
+                }.joined(separator: "、"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("允许 AI 再次调整这些项目") {
+                    appState.resumeAutopilotAdjustments()
+                    showFeedback("已恢复自动调整资格，仍需达到样本条件")
+                }
+            }
+            NavigationLink("管理生僻字、人名与专用读音") { LexiconSettingsView() }
+        } header: {
+            Text("自动适应进度")
+        } footer: {
+            Text("选择全权托管后自动应用；建议模式只提出建议。无痕、密码框、关闭个人学习或未开放完全访问时不采集触点。九宫格可手调尺寸，暂不自动推断手型。若安装未共享容器，App 与键盘各自学习；传递配置后再到键盘试打。深度分析会把脱敏摘要发给你配置的模型，本机分析不联网。")
         }
     }
 
@@ -272,7 +311,9 @@ struct AIAutopilotHubView: View {
                     Button("采纳") {
                         if appState.applyProposedAutopilotChange(item) {
                             reloadFromSQLite()
-                            showFeedback("已采纳并开启「\(item.settingTitle)」")
+                            showFeedback("已保存「\(item.settingTitle)」")
+                        } else {
+                            showFeedback("设置已变化或此项已暂停，请重新分析后再采纳", isError: true)
                         }
                     }
                     .buttonStyle(LXCapsuleButtonStyle(prominent: true))
@@ -449,6 +490,7 @@ struct AIAutopilotHubView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(mem.isPinned ? "取消置顶" : "置顶记忆")
+                        .help(mem.isPinned ? "取消置顶" : "置顶记忆")
                     }
                     .padding(.vertical, 3)
                     .swipeActions(edge: .trailing) {
@@ -516,6 +558,8 @@ struct AIAutopilotHubView: View {
                                 if appState.revertAutopilotDecision(rec) {
                                     reloadFromSQLite()
                                     showFeedback("已撤回「\(rec.settingTitle)」至「\(rec.oldValue)」")
+                                } else {
+                                    showFeedback("此项后来已修改或保存失败，未覆盖当前设置", isError: true)
                                 }
                             } label: {
                                 Label("撤回", systemImage: "arrow.uturn.backward")

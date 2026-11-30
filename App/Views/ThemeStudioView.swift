@@ -54,7 +54,6 @@ struct ThemeStudioView: View {
     @State private var previewDarkOverride: Bool? = nil
     @State private var pressedPreviewKey: String?
     @State private var bridgeToast: String?
-    @State private var isSyncingBridge = false
     @State private var showResetConfirm = false
 
     private var previewIsDark: Bool {
@@ -89,7 +88,15 @@ struct ThemeStudioView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: Design.Spacing.md) {
-                    previewCard
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("外观预览").font(.headline)
+                        previewCard
+                        Text("这是外观示意。实际布局与手感，请完成配置交接后切到灵犀键盘试打。")
+                            .font(.footnote)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ConfigurationDeliveryCard()
                     appearanceModeCard
                     groupedPresetGrid
                     advancedLinksCard
@@ -199,49 +206,6 @@ struct ThemeStudioView: View {
                     }
                 }
 
-                if !AppGroup.isAvailable {
-                    Button {
-                        Task {
-                            isSyncingBridge = true
-                            defer { isSyncingBridge = false }
-                            let res = await appState.copySideloadBridgeTokenAndSync()
-                            bridgeToast = res.message.hasPrefix("✓")
-                                ? String(res.message.dropFirst()).trimmingCharacters(in: .whitespaces)
-                                : res.message
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Group {
-                                if isSyncingBridge {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(Color(Design.Palette.accent))
-                                }
-                            }
-                            .frame(width: 20)
-                            Text("免费侧载模式：选好皮肤后需要同步给键盘")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(Color(Design.Palette.ink))
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 4)
-                            Text("同步")
-                                .font(.caption.bold())
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(Color(Design.Palette.accent), in: Capsule())
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(Color(Design.Palette.accentSoft), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isSyncingBridge)
-                }
             }
         }
     }
@@ -287,17 +251,24 @@ struct ThemeStudioView: View {
             .background(Color(hexColor: preset.toolbarBackground).opacity(hasBg ? 0.85 : 1.0))
 
             VStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    ForEach(["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"], id: \.self) { ch in
-                        mockKey(ch, fill: Color(hexColor: preset.keyFill, opacityScale: keyAlpha), text: Color(hexColor: preset.keyText), radius: radius)
+                if appState.settings.layoutMode == .t9Nine && !appState.settings.inputScheme.isWubi {
+                    ForEach([["1", "2 ABC", "3 DEF"], ["4 GHI", "5 JKL", "6 MNO"], ["7 PQRS", "8 TUV", "9 WXYZ"]], id: \.self) { row in
+                        HStack(spacing: 6) {
+                            ForEach(row, id: \.self) { label in
+                                mockKey(label, fill: Color(hexColor: preset.keyFill, opacityScale: keyAlpha), text: Color(hexColor: preset.keyText), radius: radius)
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"], id: \.self) { row in
+                        HStack(spacing: 5) {
+                            ForEach(row.map { String($0) }, id: \.self) { ch in
+                                mockKey(ch, fill: Color(hexColor: preset.keyFill, opacityScale: keyAlpha), text: Color(hexColor: preset.keyText), radius: radius)
+                            }
+                        }
+                        .padding(.horizontal, row.count == 9 ? 12 : (row.count == 7 ? 24 : 0))
                     }
                 }
-                HStack(spacing: 5) {
-                    ForEach(["A", "S", "D", "F", "G", "H", "J", "K", "L"], id: \.self) { ch in
-                        mockKey(ch, fill: Color(hexColor: preset.keyFill, opacityScale: keyAlpha), text: Color(hexColor: preset.keyText), radius: radius)
-                    }
-                }
-                .padding(.horizontal, 12)
                 HStack(spacing: 5) {
                     mockKey("123", fill: Color(hexColor: preset.specialKeyFill, opacityScale: keyAlpha), text: Color(hexColor: preset.keyText), radius: radius, widthWeight: 1.4)
                     mockKey("中/英", fill: Color(hexColor: preset.specialKeyFill, opacityScale: keyAlpha), text: Color(hexColor: preset.keyText), radius: radius, widthWeight: 1.4)

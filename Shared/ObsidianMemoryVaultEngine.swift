@@ -432,15 +432,22 @@ enum ObsidianMemoryVaultEngine {
         db: AICognitiveMemoryDB = .shared,
         habitProfile: UserTypingHabitProfile = TypingHabitTracker.shared.currentProfile(),
         topUserWords: [String] = [],
+        applySettingChanges: Bool = true,
+        authorization: (() async -> Bool)? = nil,
         recentHistory: [AIRecentResultItem] = AIRecentHistoryStore.load(),
         client: AIClient = AIClient(timeout: 45)
     ) async -> ObsidianLearningOutcome {
+        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+            return .init(usedLLM: false, upsertedNotesCount: 0, mergedNotesCount: 0,
+                         createdLinksCount: 0, appliedSettingsCount: 0, summary: "学习已暂停，未整理记忆或修改设置。")
+        }
         // 先跑 0ms 本机托管与本地双链种子，保证无网也有完整体验
         let localAutopilot = AIAutopilotController.evaluateAndApplyLocal(
             settings: &settings,
             db: db,
             habitProfile: habitProfile,
-            topUserWords: topUserWords
+            topUserWords: topUserWords,
+            applyChanges: applySettingChanges
         )
         let localSeedCount = seedAndRefreshLocalVault(db: db, habitProfile: habitProfile, topUserWords: topUserWords)
 
@@ -555,7 +562,11 @@ enum ObsidianMemoryVaultEngine {
             ) {
                 raw += chunk
             }
-            var parsed = applyConsolidationJSON(raw, settings: &settings, db: db)
+            if let authorization, !(await authorization()) {
+                return .init(usedLLM: false, upsertedNotesCount: localSeedCount, mergedNotesCount: 0,
+                             createdLinksCount: 0, appliedSettingsCount: 0, summary: "学习已暂停，未采纳后续模型结果。")
+            }
+            var parsed = applyConsolidationJSON(raw, settings: &settings, db: db, applySettingChanges: applySettingChanges)
             parsed = ObsidianLearningOutcome(
                 usedLLM: parsed.usedLLM,
                 upsertedNotesCount: parsed.upsertedNotesCount,
@@ -581,8 +592,13 @@ enum ObsidianMemoryVaultEngine {
     static func applyConsolidationJSON(
         _ rawText: String,
         settings: inout LingxiSettings,
-        db: AICognitiveMemoryDB
+        db: AICognitiveMemoryDB,
+        applySettingChanges: Bool = true
     ) -> ObsidianLearningOutcome {
+        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+            return .init(usedLLM: false, upsertedNotesCount: 0, mergedNotesCount: 0,
+                         createdLinksCount: 0, appliedSettingsCount: 0, summary: "学习已暂停，未采纳模型结果。")
+        }
         let cleaned = extractJSONObject(from: rawText)
         guard let data = cleaned.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -678,12 +694,15 @@ enum ObsidianMemoryVaultEngine {
 
         // 应用安全白名单打字功能变更（完全复用 AIAutopilotController 边界与审计日志）
         var appliedSettings = 0
-        if let changes = obj["setting_changes"] as? [[String: Any]] {
+        if applySettingChanges, let changes = obj["setting_changes"] as? [[String: Any]] {
             for ch in changes.prefix(12) {
                 guard let key = ch["key"] as? String,
-                      let targetBool = ch["value"] as? Bool,
+                      AIAutopilotController.canAdjust(key, settings: settings, db: db),
+                      let targetValue = AIAutopilotController.jsonSettingValue(ch["value"]),
+                      ["开", "关"].contains(targetValue),
                       let curBool = AIAutopilotController.readSettingBool(key, from: settings),
-                      curBool != targetBool else { continue }
+                      curBool != (targetValue == "开") else { continue }
+                let targetBool = targetValue == "开"
                 let title = AIAutopilotController.settingTitles[key] ?? key
                 let reason = (ch["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Obsidian 记忆库自学习建议调优"
                 if settings.aiAutopilotMode == .fullAutopilot {
@@ -736,6 +755,7 @@ enum ObsidianMemoryVaultEngine {
         db: AICognitiveMemoryDB = .shared
     ) {
         guard settings.aiAutopilotMode != .off,
+              settings.userLearningEnabled,
               !settings.incognitoModeEnabled,
               aiConfig.isConfigured else { return }
 
@@ -750,14 +770,16 @@ enum ObsidianMemoryVaultEngine {
         db.setMeta("last_obsidian_interaction_count", value: "\(totalInter)")
         Task.detached(priority: .utility) {
             var mutableSettings = settings
-            let outcome = await consolidateWithUserAPI(
+            _ = await consolidateWithUserAPI(
                 settings: &mutableSettings,
                 aiConfig: aiConfig,
-                db: db
+                db: db,
+                applySettingChanges: false,
+                authorization: {
+                    let latest = LingxiSettings.load(force: true)
+                    return latest.aiAutopilotMode != .off && latest.userLearningEnabled && !latest.incognitoModeEnabled
+                }
             )
-            if outcome.appliedSettingsCount > 0 {
-                _ = mutableSettings.save()
-            }
         }
     }
 
@@ -787,10 +809,7 @@ enum ObsidianMemoryVaultEngine {
         return syllables.joined(separator: "'")
     }
 
-    /// 记忆库 ↔ 词库正向回流：
-    /// 1) 将认知学习数据库中高频确认的专属词条同步至本地 `UserLexicon`；
-    /// 2) 将 Obsidian 记忆库中用户手动记录或提炼的纯中文专有名词笔记标题自动注音并回流至 `UserLexicon`，
-    /// 让项目名、人名与高频术语在 26 键/九宫格候选前排自然涌现（严格跳过隐私敏感词与通用系统标题）。
+    /// 仅同步实际选用且带确认读音的词，不把笔记标题的系统转写当作用户读音。
     @discardableResult
     static func syncLearnedVocabToUserLexicon(
         _ userLexicon: UserLexicon,
@@ -805,7 +824,8 @@ enum ObsidianMemoryVaultEngine {
             guard rec.learnCount >= minLearnCount else { continue }
             let cleanWord = rec.word.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanPy = rec.pinyin.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard cleanWord.count >= 2, cleanWord.count <= 8, !cleanPy.isEmpty else { continue }
+            guard (1...8).contains(cleanWord.count), !cleanPy.isEmpty,
+                  !userLexicon.contains(word: cleanWord, py: cleanPy) else { continue }
             guard !ClipboardClassifier.isSensitiveContent(cleanWord),
                   !AIPrivacyShield.sanitize(cleanWord).hasRedactions else { continue }
             if seenWords.insert(cleanWord).inserted,
@@ -814,21 +834,6 @@ enum ObsidianMemoryVaultEngine {
             }
         }
 
-        let genericTitleTokens = ["索引", "总览", "习惯", "原则", "画像", "偏好", "规则", "节奏", "美学", "概览", "清单", "记忆", "配置", "设置", "模式"]
-        let notes = db.fetchVaultNotes(limit: 40)
-        for note in notes {
-            guard note.folder == .wiki || note.folder == .inbox else { continue }
-            let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard title.count >= 2, title.count <= 6 else { continue }
-            guard !genericTitleTokens.contains(where: { title.contains($0) }) else { continue }
-            guard !ClipboardClassifier.isSensitiveContent(title),
-                  !AIPrivacyShield.sanitize(title).hasRedactions else { continue }
-            guard seenWords.insert(title).inserted,
-                  let derivedPy = deriveMandarinPinyin(for: title) else { continue }
-            if userLexicon.learn(word: title, py: derivedPy, prevWord: nil) != nil {
-                synced += 1
-            }
-        }
         return synced
     }
 

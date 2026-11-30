@@ -4,24 +4,56 @@ import UIKit
 
 @MainActor
 final class AppState: ObservableObject {
+    private var isApplyingAutopilotSettings = false
     @Published var settings: LingxiSettings {
         didSet {
             guard !isRefreshingState, settings != oldValue else { return }
-            settings.save()
+            if !isApplyingAutopilotSettings {
+                var changed = AIAutopilotController.settingTitles.keys.filter {
+                    AIAutopilotController.readSettingValue($0, from: settings)
+                        != AIAutopilotController.readSettingValue($0, from: oldValue)
+                }
+                if settings.heightPreset != oldValue.heightPreset || settings.handedness != oldValue.handedness {
+                    changed += ["keyboardHeightOffset", "keySpacingScale"]
+                }
+                settings.aiAutopilotPausedKeys = Array(Set(settings.aiAutopilotPausedKeys + changed)).sorted()
+            }
+            guard settings.save() else {
+                isRefreshingState = true
+                settings = oldValue
+                isRefreshingState = false
+                globalErrorMessage = "输入设置保存失败，已恢复原值，请检查可用空间后重试。"
+                return
+            }
+            refreshConfigurationDeliveryStatus()
             scheduleAutoSyncIfNeeded()
         }
     }
     @Published var theme: ThemeCustomization {
         didSet {
             guard !isRefreshingState, theme != oldValue else { return }
-            theme.save()
+            guard theme.save() else {
+                isRefreshingState = true
+                theme = oldValue
+                isRefreshingState = false
+                globalErrorMessage = "外观保存失败，已恢复原值，请检查可用空间后重试。"
+                return
+            }
+            refreshConfigurationDeliveryStatus()
             scheduleAutoSyncIfNeeded()
         }
     }
     @Published var aiConfig: AIConfig {
         didSet {
             guard !isRefreshingState, aiConfig != oldValue else { return }
-            aiConfig.save()
+            guard aiConfig.save() else {
+                isRefreshingState = true
+                aiConfig = oldValue
+                isRefreshingState = false
+                globalErrorMessage = "模型配置保存失败，请检查可用空间后重试；请勿将密钥贴到反馈里。"
+                return
+            }
+            refreshConfigurationDeliveryStatus()
             scheduleAutoSyncIfNeeded()
         }
     }
@@ -54,8 +86,13 @@ final class AppState: ObservableObject {
     @Published var userWords: [UserWordEntry] = []
     @Published var isKeyboardEnabled: Bool = false
     @Published var keyboardHeartbeat: KeyboardPermissionHeartbeat? = KeyboardPermissionHeartbeat.load()
+    @Published var configTransferState = KeyboardConfigTransfer.load() {
+        didSet { refreshConfigurationDeliveryStatus() }
+    }
+    @Published private(set) var configTransferStatus: KeyboardConfigTransfer.Status = .notTransferred
     @Published var requestedTab: Int? = nil
     @Published var showPermissionsCenter: Bool = false
+    @Published var showConfigurationTransfer: Bool = false
     @Published var showVoiceTranslator: Bool = false
     @Published var voiceTranslatorAutoStart: Bool = false
     @Published var voiceTranslatorInitialMode: VoiceTranslateMode? = nil
@@ -72,7 +109,12 @@ final class AppState: ObservableObject {
 
     /// 键盘已通过心跳回传确认「允许完全访问」处于开启状态
     var isKeyboardFullAccessConfirmed: Bool {
-        keyboardHeartbeat?.hasFullAccess == true
+        if let heartbeat = keyboardHeartbeat { return heartbeat.hasFullAccess }
+        return !AppGroup.isAvailable && configTransferState.receipt?.hasFullAccess == true
+    }
+
+    func refreshConfigurationDeliveryStatus() {
+        configTransferStatus = configTransferState.status(currentFingerprint: KeyboardConfigTransfer.configurationFingerprint())
     }
 
     static let userAvatarFileName = "lingxi_user_avatar.jpg"
@@ -86,11 +128,15 @@ final class AppState: ObservableObject {
     private var permissionsDarwinObserver: AppGroupNotifications.Observer?
 
     init() {
+        var recoveryError: String?
+        do { _ = try LingxiBackup.recoverInterruptedRestore(lexicon: UserLexicon()) }
+        catch { recoveryError = "上次恢复未完成，请保留备份并重试：" + error.localizedDescription }
         self.settings = LingxiSettings.load(force: true)
         self.theme = ThemeCustomization.load(force: true)
         self.aiConfig = AIConfig.load()
         self.cloudConfig = CloudBackendConfig.load()
         refreshAll()
+        if let recoveryError { globalErrorMessage = recoveryError }
         registerSharedContainerObservers()
         Task { @MainActor [weak self] in
             self?.runLocalAutopilotIfNeeded(force: false)
@@ -127,24 +173,27 @@ final class AppState: ObservableObject {
         habitProfile = TypingHabitTracker.shared.currentProfile()
     }
 
-    /// 免费侧载无 App Group 时：将主 App 的 AI 密钥/模型、外观、设置（以及已登录时的云端桥接凭证）打包为一次性直传口令复制到剪贴板，切出灵犀键盘即秒速生效。
+    /// 本机交接不等待云端：复制成功只代表待接收，确认由对应批次的键盘回执决定。
     func copySideloadBridgeTokenAndSync() async -> (ok: Bool, message: String) {
-        if isCloudAuthenticated {
-            _ = try? await syncCloudNow()
+        guard let transfer = SideloadConfigBridge.exportLocalTransferToken() else {
+            return (false, "无法生成配置口令，资料可能过大或存储不可写；请先备份并重试。")
         }
-        guard let token = SideloadConfigBridge.exportLocalConfigHandoffTokenFromMainApp() else {
-            return (false, "生成同步口令失败，请稍后重试。")
-        }
-        // 使用仅本机、90 秒自动过期的受保护剪贴板，避免密钥口令经通用剪贴板同步到其他设备
-        ConcealedPasteboard.copy(token, expiresIn: 90)
-        if isCloudAuthenticated {
-            return (true, "✓ 已同步云端并复制仅本机同步口令（90 秒自动过期）！切出灵犀键盘即可自动认领生效。")
-        }
-        return (true, "✓ 已复制仅本机同步口令（90 秒自动过期，含 AI 密钥、模型、外观与设置）！切出灵犀键盘（需开启完全访问）即可自动导入生效。")
+        ConcealedPasteboard.copyConfiguration(transfer.token)
+        configTransferState = KeyboardConfigTransfer.load()
+        return (true, "已复制本机配置，90 秒内切到灵犀键盘，打开快捷设置并点「接收 App 配置」。无需登录或联网；收到回执后才能确认生效。")
+    }
+
+    @discardableResult
+    func acceptKeyboardReceipt(_ receipt: KeyboardConfigTransfer.Receipt) -> Bool {
+        guard KeyboardConfigTransfer.accept(receipt) else { return false }
+        configTransferState = KeyboardConfigTransfer.load()
+        isKeyboardEnabled = true
+        return true
     }
 
     /// 响应键盘扩展发出的 Darwin 跨进程变更通知或切 Tab 时静默拉平 App 与键盘的外观/设置/字数状态，绝不反向覆盖写盘。
     func reloadSharedThemeAndSettingsIfNeeded() {
+        configTransferState = KeyboardConfigTransfer.load()
         let diskSettings = LingxiSettings.load(force: true)
         let diskTheme = ThemeCustomization.load(force: true)
         reloadTypingStatsSummary()
@@ -187,6 +236,7 @@ final class AppState: ObservableObject {
         aiUsageLedger = AIUsageLedgerStore.load()
         isKeyboardEnabled = checkKeyboardEnabled()
         keyboardHeartbeat = KeyboardPermissionHeartbeat.load()
+        configTransferState = KeyboardConfigTransfer.load()
         cognitiveStats = AICognitiveMemoryDB.shared.loadStats()
         loadCustomBackgroundPreview()
         loadUserAvatar()
@@ -229,7 +279,8 @@ final class AppState: ObservableObject {
                 return true
             }
         }
-        return keyboards.contains { $0.lowercased().contains("lingxi") }
+        return keyboards.contains { $0.lowercased().contains("lingxi") } ||
+            (!AppGroup.isAvailable && KeyboardConfigTransfer.load().receipt != nil)
     }
 
     func saveCustomBackgroundImage(_ image: UIImage) {
@@ -310,9 +361,11 @@ final class AppState: ObservableObject {
         clipboardItems = ClipboardStore.items()
     }
 
-    func addClipboardEntry(_ text: String) {
-        _ = ClipboardStore.record(text)
+    @discardableResult
+    func addClipboardEntry(_ text: String) -> Bool {
+        let recorded = ClipboardStore.record(text) != nil
         reloadClipboard()
+        return recorded
     }
 
     func togglePinClipboard(id: UUID) {
@@ -330,14 +383,36 @@ final class AppState: ObservableObject {
         reloadClipboard()
     }
 
-    func addQuickPhrase(title: String, content: String, category: String) {
-        QuickPhraseStore.add(title: title, content: content, category: category)
-        quickPhrases = QuickPhraseStore.load()
+    @discardableResult
+    func addQuickPhrase(title: String, content: String, category: String) -> Bool {
+        saveQuickPhrase(QuickPhrase(title: title, content: content, category: category))
     }
 
-    func deleteQuickPhrase(id: UUID) {
-        QuickPhraseStore.delete(id: id)
+    @discardableResult
+    func saveQuickPhrase(_ phrase: QuickPhrase) -> Bool {
+        guard !phrase.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !phrase.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !phrase.content.hasPrefix(SideloadConfigBridge.tokenPrefix),
+              !phrase.content.hasPrefix(KeyboardConfigTransfer.receiptPrefix),
+              QuickPhraseStore.upsert(phrase) else {
+            globalErrorMessage = "短语未保存，请检查内容与可用空间；配置口令不能存为短语。"
+            return false
+        }
         quickPhrases = QuickPhraseStore.load()
+        refreshConfigurationDeliveryStatus()
+        return true
+    }
+
+    @discardableResult
+    func deleteQuickPhrase(id: UUID) -> Bool {
+        let remaining = QuickPhraseStore.load().filter { $0.id != id }
+        guard QuickPhraseStore.save(remaining) else {
+            globalErrorMessage = "短语删除失败，原资料已保留。"
+            return false
+        }
+        quickPhrases = remaining
+        refreshConfigurationDeliveryStatus()
+        return true
     }
 
     // MARK: - 用户词库管理
@@ -345,16 +420,21 @@ final class AppState: ObservableObject {
     func togglePinUserWord(_ entry: UserWordEntry) {
         lexicon.togglePin(word: entry.word, py: entry.py)
         userWords = lexicon.allEntries(limit: 250)
+        refreshConfigurationDeliveryStatus()
     }
 
     func forgetUserWord(_ entry: UserWordEntry) {
         lexicon.forget(word: entry.word, py: entry.py)
+        AICognitiveMemoryDB.shared.forgetVocab(word: entry.word)
         userWords = lexicon.allEntries(limit: 250)
+        refreshConfigurationDeliveryStatus()
     }
 
     func clearUserLexicon() {
         lexicon.clearAll()
+        AICognitiveMemoryDB.shared.clearVocab()
         userWords = []
+        refreshConfigurationDeliveryStatus()
     }
 
     func exportUserLexiconTSV() -> String {
@@ -364,7 +444,16 @@ final class AppState: ObservableObject {
     func importUserLexiconTSV(_ text: String) -> Int {
         let count = lexicon.importTSV(text)
         userWords = lexicon.allEntries(limit: 250)
+        refreshConfigurationDeliveryStatus()
         return count
+    }
+
+    func savePersonalPronunciation(word: String, pinyin: String) -> Bool {
+        guard let py = LexiconTSVParser.normalizedPersonalPinyin(word: word, pinyin: pinyin),
+              lexicon.savePersonalPronunciation(word: word, py: py) else { return false }
+        userWords = lexicon.allEntries(limit: 250)
+        refreshConfigurationDeliveryStatus()
+        return true
     }
 
     // MARK: - 自定义短语 (custom.tsv)
@@ -682,10 +771,10 @@ final class AppState: ObservableObject {
         cognitiveStats = AICognitiveMemoryDB.shared.loadStats()
     }
 
-    /// 0ms 本地习惯分析与自动托管体检（默认 10 分钟节流，force=true 立即执行）
+    /// 本地习惯分析（默认 10 分钟节流，force=true 立即执行）。
     @discardableResult
     func runLocalAutopilotIfNeeded(force: Bool = false) -> AutopilotRunOutcome? {
-        guard settings.aiAutopilotMode != .off, !settings.incognitoModeEnabled else {
+        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
             refreshCognitiveStats()
             return nil
         }
@@ -696,24 +785,25 @@ final class AppState: ObservableObject {
             return nil
         }
         var copy = settings
+        let original = settings
+        habitProfile = TypingHabitTracker.shared.currentProfile()
         let topWords = userWords.prefix(24).map(\.word)
         let outcome = AIAutopilotController.evaluateAndApplyLocal(
             settings: &copy,
             db: .shared,
             habitProfile: habitProfile,
-            topUserWords: topWords
+            topUserWords: topWords,
+            applyChanges: false
         )
         _ = ObsidianMemoryVaultEngine.seedAndRefreshLocalVault(
             db: .shared,
             habitProfile: habitProfile,
             topUserWords: topWords
         )
-        if copy != settings {
-            settings = copy
-        }
-        lastAutopilotOutcome = outcome
+        let savedOutcome = persistAutopilotOutcome(outcome, original: original)
+        lastAutopilotOutcome = savedOutcome
         refreshCognitiveStats()
-        return outcome
+        return savedOutcome
     }
 
     /// 调用用户自填 API 执行 Obsidian 风格双链记忆库自学习、自动建链与个性化调优
@@ -732,11 +822,13 @@ final class AppState: ObservableObject {
             aiConfig: cfg,
             db: .shared,
             habitProfile: currentHabit,
-            topUserWords: topWords
+            topUserWords: topWords,
+            applySettingChanges: false,
+            authorization: { [weak self] in
+                await MainActor.run { self?.allowsAutopilotLearning == true }
+            }
         )
-        if copy != settings {
-            settings = copy
-        }
+        _ = runLocalAutopilotIfNeeded(force: true)
         lastObsidianOutcome = outcome
         refreshCognitiveStats()
         return outcome
@@ -790,9 +882,14 @@ final class AppState: ObservableObject {
     /// 调用用户自己的大模型深度读取 SQLite 学习数据库并全权调优打字功能 + 沉淀「懂你」认知记忆
     @discardableResult
     func runDeepAIAutopilot() async -> AutopilotRunOutcome {
+        guard !isRunningAutopilot else {
+            return .init(usedLLM: false, appliedCount: 0, suggestedChanges: [], newMemoriesCount: 0,
+                         summary: "分析正在进行，请等待本次结果。")
+        }
         isRunningAutopilot = true
         defer { isRunningAutopilot = false }
         var copy = settings
+        let original = settings
         let cfg = aiConfig
         let currentHabit = TypingHabitTracker.shared.currentProfile()
         habitProfile = currentHabit
@@ -802,34 +899,82 @@ final class AppState: ObservableObject {
             aiConfig: cfg,
             db: .shared,
             habitProfile: currentHabit,
-            topUserWords: topWords
+            topUserWords: topWords,
+            applyChanges: false,
+            authorization: { [weak self] in
+                await MainActor.run { self?.allowsAutopilotLearning == true }
+            }
         )
-        if copy != settings {
-            settings = copy
-        }
-        lastAutopilotOutcome = outcome
+        let savedOutcome = persistAutopilotOutcome(outcome, original: original)
+        lastAutopilotOutcome = savedOutcome
         refreshCognitiveStats()
-        return outcome
+        return savedOutcome
+    }
+
+    private var allowsAutopilotLearning: Bool {
+        settings.aiAutopilotMode != .off && settings.userLearningEnabled && !settings.incognitoModeEnabled
+    }
+
+    private func persistAutopilotOutcome(_ outcome: AutopilotRunOutcome, original: LingxiSettings) -> AutopilotRunOutcome {
+        guard allowsAutopilotLearning else {
+            return .init(usedLLM: outcome.usedLLM, appliedCount: 0, suggestedChanges: [],
+                         newMemoriesCount: outcome.newMemoriesCount, summary: "学习已暂停，未修改键盘设置。")
+        }
+        guard settings.aiAutopilotMode == .fullAutopilot else { return outcome }
+        let db = AICognitiveMemoryDB.shared
+        let eligible = outcome.suggestedChanges.filter {
+            AIAutopilotController.canAdjust($0.settingKey, settings: settings, db: db)
+        }
+        var proposed = original
+        for change in eligible {
+            _ = AIAutopilotController.writeSettingValue(change.settingKey, value: change.targetValue, into: &proposed)
+        }
+        let before = settings
+        var merged = AIAutopilotController.mergingChanges(from: original, proposed: proposed, into: before)
+        for change in eligible where change.isTrialRollback
+            && AIAutopilotController.readSettingValue(change.settingKey, from: merged) == change.targetValue {
+            merged.aiAutopilotPausedKeys = Array(Set(merged.aiAutopilotPausedKeys + [change.settingKey])).sorted()
+        }
+        isApplyingAutopilotSettings = true
+        settings = merged
+        isApplyingAutopilotSettings = false
+        let applied = eligible.filter {
+            AIAutopilotController.readSettingValue($0.settingKey, from: before) == $0.currentValue
+                && AIAutopilotController.readSettingValue($0.settingKey, from: settings) == $0.targetValue
+        }
+        for change in applied {
+            AIAutopilotController.recordAppliedChange(change, db: db, source: outcome.usedLLM ? "ai_llm" : "local_auto", settings: settings)
+        }
+        return .init(usedLLM: outcome.usedLLM, appliedCount: applied.count, suggestedChanges: [],
+                     newMemoriesCount: outcome.newMemoriesCount,
+                     summary: applied.isEmpty ? "分析完成，未修改设置。样本不足、手动锁定或设置已变化时会保持原样。"
+                        : "已保存 \(applied.count) 项调整，更新 \(outcome.newMemoriesCount) 项习惯记录。可在下方撤销；键盘下次打开时使用新尺寸。")
+    }
+
+    func resumeAutopilotAdjustments() {
+        settings.aiAutopilotPausedKeys = []
+        for key in AIAutopilotController.settingTitles.keys {
+            AICognitiveMemoryDB.shared.setMeta("autopilot_paused_\(key)", value: "0")
+        }
     }
 
     @discardableResult
     func applyProposedAutopilotChange(_ change: AutopilotProposedChange) -> Bool {
         var copy = settings
-        let targetBool = (change.targetValue == "开")
-        guard AIAutopilotController.writeSettingBool(change.settingKey, value: targetBool, into: &copy) else {
+        guard allowsAutopilotLearning,
+              AIAutopilotController.canAdjust(change.settingKey, settings: settings, db: .shared),
+              AIAutopilotController.readSettingValue(change.settingKey, from: settings) == change.currentValue,
+              AIAutopilotController.writeSettingValue(change.settingKey, value: change.targetValue, into: &copy) else {
             return false
         }
+        if change.isTrialRollback {
+            copy.aiAutopilotPausedKeys = Array(Set(copy.aiAutopilotPausedKeys + [change.settingKey])).sorted()
+        }
+        isApplyingAutopilotSettings = true
         settings = copy
-        AICognitiveMemoryDB.shared.insertDecision(AutopilotDecisionRecord(
-            settingKey: change.settingKey,
-            settingTitle: change.settingTitle,
-            oldValue: change.currentValue,
-            newValue: change.targetValue,
-            reason: change.reason,
-            evidence: change.evidence,
-            confidence: change.confidence,
-            source: "user_approved"
-        ))
+        isApplyingAutopilotSettings = false
+        guard settings == copy else { return false }
+        AIAutopilotController.recordAppliedChange(change, db: .shared, source: "user_approved", settings: settings)
         if let prev = lastAutopilotOutcome {
             let remaining = prev.suggestedChanges.filter { $0.id != change.id }
             lastAutopilotOutcome = AutopilotRunOutcome(
@@ -847,10 +992,14 @@ final class AppState: ObservableObject {
     @discardableResult
     func revertAutopilotDecision(_ rec: AutopilotDecisionRecord) -> Bool {
         var copy = settings
-        guard AIAutopilotController.revertDecision(rec, in: &copy, db: .shared) else {
+        guard AIAutopilotController.revertDecision(rec, in: &copy, db: .shared, recordRevert: false) else {
             return false
         }
+        isApplyingAutopilotSettings = true
         settings = copy
+        isApplyingAutopilotSettings = false
+        guard settings == copy else { return false }
+        AICognitiveMemoryDB.shared.markDecisionReverted(id: rec.id)
         refreshCognitiveStats()
         return true
     }

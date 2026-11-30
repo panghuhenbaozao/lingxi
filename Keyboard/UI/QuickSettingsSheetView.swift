@@ -5,12 +5,18 @@ final class QuickSettingsSheetView: UIView {
     var onSettingsChanged: ((LingxiSettings) -> Void)?
     var onThemeChanged: ((ThemeCustomization) -> Void)?
     var onBridgeSyncNow: (() -> Void)?
+    var onImportConfiguration: ((String) -> Void)?
+    var onConfirmConfiguration: (() -> Void)?
+    var onCopyConfigurationReceipt: (() -> Void)?
     var onOpenEditPad: (() -> Void)?
     var onOpenPermissions: (() -> Void)?
     var onClose: (() -> Void)?
 
     private let scrollView = LingxiScrollView()
     private let stackView = UIStackView()
+    private let configurationPasteTarget = PasteTargetView()
+    private var bridgeStatusMessage: String?
+    private var bridgeStatusIsError = false
     private var theme: ResolvedTheme?
     private var settings = LingxiSettings()
     private var customization = ThemeCustomization()
@@ -18,6 +24,10 @@ final class QuickSettingsSheetView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        addSubview(configurationPasteTarget)
+        configurationPasteTarget.onPasteText = { [weak self] text in
+            self?.onImportConfiguration?(text)
+        }
         scrollView.showsVerticalScrollIndicator = true
         addSubview(scrollView)
 
@@ -69,6 +79,13 @@ final class QuickSettingsSheetView: UIView {
         rebuild()
     }
 
+    func showBridgeStatus(_ message: String, isError: Bool) {
+        bridgeStatusMessage = message
+        bridgeStatusIsError = isError
+        rebuild()
+        setNeedsLayout()
+    }
+
     private func rebuild() {
         stackView.arrangedSubviews.forEach {
             stackView.removeArrangedSubview($0)
@@ -111,24 +128,125 @@ final class QuickSettingsSheetView: UIView {
             self.onSettingsChanged?(self.settings)
         })
 
-        // 免费侧载沙盒隔离时：提供一键认领/同步主 App 外观与设置的云桥接横幅
-        if !AppGroup.isAvailable {
-            let paired = SideloadConfigBridge.isPairedInThisProcess
-            let bridgeBtn = ActionClosureButton(type: .system)
-            let stateText = paired
-                ? "☁️ 云桥接已连 · 点此立即同步主 App 外观与设置"
-                : "⚠️ 免费侧载沙盒隔离 · 主 App 复制凭证后点此同步"
-            bridgeBtn.setTitle(stateText, for: .normal)
-            bridgeBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-            bridgeBtn.titleLabel?.lineBreakMode = .byTruncatingTail
-            bridgeBtn.backgroundColor = paired ? theme.accentFill.withAlphaComponent(0.18) : UIColor.systemOrange.withAlphaComponent(0.20)
-            bridgeBtn.setTitleColor(paired ? theme.candidateHighlight : UIColor.systemOrange, for: .normal)
-            bridgeBtn.layer.cornerRadius = 9
-            bridgeBtn.contentEdgeInsets = UIEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
-            bridgeBtn.actionHandler = { [weak self] in
-                self?.onBridgeSyncNow?()
+        let sizingInfo = UILabel()
+        let touchSamples = TouchOffsetCalibrator.shared.currentProfile().perKey.values
+            .filter { $0.count >= 8 }.reduce(0) { $0 + $1.count }
+        let habit = TypingHabitTracker.shared.currentProfile()
+        let isObserving = AIAutopilotController.geometryKeys.contains {
+            !(AICognitiveMemoryDB.shared.getMeta("geometry_trial_\($0)") ?? "").isEmpty
+        }
+        sizingInfo.text = "按键区 \(Int(settings.keyboardBodyHeight)) pt / 间距 \(Int((settings.keySpacingScale * 100).rounded()))%\n学习记录 \(habit.totalSessions) 段 / \(habit.totalChars) 字 · 有效触点 \(touchSamples) 次"
+            + (isObserving ? " · 试调观察中" : "")
+        sizingInfo.font = .systemFont(ofSize: 12)
+        sizingInfo.textColor = theme.keyHintText
+        sizingInfo.numberOfLines = 0
+        stackView.addArrangedSubview(sizingInfo)
+
+        let sizingRow = UIStackView()
+        sizingRow.axis = .horizontal
+        sizingRow.distribution = .fillEqually
+        sizingRow.spacing = 6
+        for (title, delta) in [("降低按键", -4.0), ("增高按键", 4.0)] {
+            let button = makeToggleChip(title, on: false, theme: theme) { [weak self] in
+                guard let self else { return }
+                var updated = self.settings
+                updated.keyboardHeightOffset = min(24, max(-12, updated.keyboardHeightOffset + delta))
+                if !updated.aiAutopilotPausedKeys.contains("keyboardHeightOffset") {
+                    updated.aiAutopilotPausedKeys.append("keyboardHeightOffset")
+                }
+                guard updated.save() else { self.showBridgeStatus("尺寸未保存，请重试", isError: true); return }
+                self.settings = updated
+                self.onSettingsChanged?(updated)
+                self.rebuild()
             }
-            stackView.addArrangedSubview(bridgeBtn)
+            button.isEnabled = !settings.elderCareModeEnabled
+            sizingRow.addArrangedSubview(button)
+        }
+        let lastSizingDecision = AICognitiveMemoryDB.shared.fetchDecisions(limit: 40).first {
+            !$0.reverted && AIAutopilotController.geometryKeys.contains($0.settingKey)
+                && AIAutopilotController.readSettingValue($0.settingKey, from: settings) == $0.newValue
+        }
+        let undoSizing = makeToggleChip("撤销试调", on: false, theme: theme) { [weak self] in
+            guard let self, let record = lastSizingDecision else { return }
+            var updated = self.settings
+            guard AIAutopilotController.revertDecision(record, in: &updated, recordRevert: false),
+                  updated.save() else { self.showBridgeStatus("当前尺寸已变化，未覆盖", isError: true); return }
+            self.settings = updated
+            AICognitiveMemoryDB.shared.markDecisionReverted(id: record.id)
+            self.onSettingsChanged?(updated)
+            self.rebuild()
+        }
+        undoSizing.isEnabled = lastSizingDecision != nil && !settings.elderCareModeEnabled
+        sizingRow.addArrangedSubview(undoSizing)
+        stackView.addArrangedSubview(sizingRow)
+        if AIAutopilotController.geometryKeys.contains(where: {
+            settings.aiAutopilotPausedKeys.contains($0) || AICognitiveMemoryDB.shared.getMeta("autopilot_paused_\($0)") == "1"
+        }) {
+            stackView.addArrangedSubview(makeToggleChip("尺寸已手动接管 · 允许 AI 再次调整", on: false, theme: theme) { [weak self] in
+                guard let self else { return }
+                var updated = self.settings
+                updated.aiAutopilotPausedKeys.removeAll { AIAutopilotController.geometryKeys.contains($0) }
+                guard updated.save() else { return }
+                for key in AIAutopilotController.geometryKeys {
+                    AICognitiveMemoryDB.shared.setMeta("autopilot_paused_\(key)", value: "0")
+                }
+                self.settings = updated
+                self.onSettingsChanged?(updated)
+                self.rebuild()
+            })
+        }
+
+        // 独立沙盒提供系统粘贴控件，接收配置不会把口令插入宿主正文。
+        if !AppGroup.isAvailable {
+            let hint = UILabel()
+            hint.text = bridgeStatusMessage ?? "个人签名可离线使用。App 修改设置后，在这里接收；本页调整直接生效。"
+            hint.font = .systemFont(ofSize: 12)
+            hint.textColor = bridgeStatusIsError ? .systemOrange : theme.keyHintText
+            hint.numberOfLines = 0
+            stackView.addArrangedSubview(hint)
+
+            let receiveRow = UIStackView()
+            receiveRow.axis = .horizontal
+            receiveRow.spacing = 8
+            receiveRow.alignment = .center
+            let receiveLabel = UILabel()
+            receiveLabel.text = "接收 App 配置"
+            receiveLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+            receiveLabel.textColor = theme.keyText
+            receiveRow.addArrangedSubview(receiveLabel)
+            var pasteConfig = UIPasteControl.Configuration()
+            pasteConfig.displayMode = .iconAndLabel
+            pasteConfig.cornerStyle = .capsule
+            pasteConfig.baseBackgroundColor = theme.accentFill
+            pasteConfig.baseForegroundColor = theme.accentText
+            let paste = UIPasteControl(configuration: pasteConfig)
+            paste.target = configurationPasteTarget
+            paste.accessibilityLabel = "粘贴并接收 App 配置"
+            receiveRow.addArrangedSubview(paste)
+            stackView.addArrangedSubview(receiveRow)
+
+            if SideloadConfigBridge.loadState().receipt != nil {
+                let confirmationRow = UIStackView()
+                confirmationRow.axis = .horizontal
+                confirmationRow.distribution = .fillEqually
+                confirmationRow.spacing = 8
+                let confirm = ActionClosureButton(type: .system)
+                confirm.setTitle("返回 App 确认", for: .normal)
+                confirm.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+                confirm.actionHandler = { [weak self] in self?.onConfirmConfiguration?() }
+                let copy = ActionClosureButton(type: .system)
+                copy.setTitle("复制接收回执", for: .normal)
+                copy.titleLabel?.font = .systemFont(ofSize: 13)
+                copy.actionHandler = { [weak self] in self?.onCopyConfigurationReceipt?() }
+                for button in [confirm, copy] {
+                    button.setTitleColor(theme.keyText, for: .normal)
+                    button.backgroundColor = theme.specialKeyFill
+                    button.layer.cornerRadius = 9
+                    button.contentEdgeInsets = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+                    confirmationRow.addArrangedSubview(button)
+                }
+                stackView.addArrangedSubview(confirmationRow)
+            }
         }
 
         // 0. 键盘布局模式（26键 / 九宫格）
@@ -140,8 +258,12 @@ final class QuickSettingsSheetView: UIView {
         ) { [weak self] idx in
             guard let self else { return }
             self.settings.layoutMode = KeyboardLayoutMode.allCases[idx]
+            if self.settings.layoutMode == .t9Nine && self.settings.inputScheme.isWubi {
+                self.settings.inputScheme = .quanpin
+            }
             self.settings.save()
             self.onSettingsChanged?(self.settings)
+            self.rebuild()
         })
 
         // 1. 输入方案（可横向滑动切换全拼 + 7 种双拼 + 五笔 86）
@@ -431,9 +553,11 @@ final class QuickSettingsSheetView: UIView {
             self.onSettingsChanged?(self.settings)
             self.rebuild()
         })
-        row2.addArrangedSubview(makeToggleChip("标点:\(settings.punctuationStyle.shortBadge)", on: settings.punctuationStyle == .fullwidth, theme: theme) { [weak self] in
+        row2.addArrangedSubview(makeToggleChip("标点:\(settings.punctuationStyle.shortBadge)", on: settings.punctuationStyle != .halfwidth, theme: theme) { [weak self] in
             guard let self else { return }
-            self.settings.punctuationStyle = (self.settings.punctuationStyle == .fullwidth) ? .halfwidth : .fullwidth
+            let modes = PunctuationStyle.allCases
+            let index = modes.firstIndex(of: self.settings.punctuationStyle) ?? 0
+            self.settings.punctuationStyle = modes[(index + 1) % modes.count]
             self.settings.save()
             self.onSettingsChanged?(self.settings)
             self.rebuild()

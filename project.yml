@@ -11,7 +11,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "7.0.0"
+    MARKETING_VERSION: "7.1.0"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
@@ -31,6 +31,7 @@ targets:
         excludes:
           - Info.plist
           - "*.entitlements"
+      - path: Keyboard/Engine/PinyinSyllables.swift
       - path: Shared
     info:
       path: App/Info.plist

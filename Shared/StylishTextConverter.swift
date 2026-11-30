@@ -1151,6 +1151,8 @@ public enum SelectionTextTransform: String, CaseIterable, Sendable {
 /// - `"` / `'` 自动交替配对中文弯引号 `“`/`”` 与 `‘`/`’`；
 /// - `{`→`「` `}`→`」` `\`→`、` `^`→`……` `_`→`——` `$`→`￥` `` ` ``→`·`；`@ # % & *` 恒定半角。
 enum SmartPunctuation {
+    enum Field { case text, url, email, number }
+
     private static let fullwidthMap: [String: String] = [
         ",": "，",
         ".": "。",
@@ -1181,19 +1183,28 @@ enum SmartPunctuation {
         style: PunctuationStyle,
         beforeCursor: String?,
         smartQuotePairing: Bool = true,
+        isEnglishMode: Bool = false,
+        field: Field = .text,
+        literal: Bool = false,
         openDoubleQuote: inout Bool,
         openSingleQuote: inout Bool
     ) -> String {
-        guard style == .fullwidth else { return input }
+        if literal { return input }
+        if style == .halfwidth || isEnglishMode || field != .text || isTechnicalContext(beforeCursor) {
+            return asciiEquivalent(input)
+        }
+        if style == .automatic, let before = beforeCursor {
+            let clause = before.split(whereSeparator: { "\n。！？!?：:".contains($0) }).last.map(String.init) ?? ""
+            if clause.contains(where: { $0.isASCII && $0.isLetter }), !clause.contains(where: isHan) {
+                return asciiEquivalent(input)
+            }
+        }
 
-        // 数字后的小数点、冒号、千分位逗号自动保留半角（3.14 / 20:22 / 3,000）
+        // ASCII numeric separators stay literal; an explicit Chinese sentence ending stays Chinese.
         if let prev = beforeCursor?.last, prev.isASCII && prev.isNumber {
             if digitKeepHalfwidth.contains(input) {
                 return input
             }
-            if input == "。" { return "." }
-            if input == "，" { return "," }
-            if input == "：" { return ":" }
         }
 
         if input == "\"" || input == "“" || input == "”" {
@@ -1214,6 +1225,41 @@ enum SmartPunctuation {
         }
 
         return fullwidthMap[input] ?? input
+    }
+
+    static func doubleSpaceReplacement(beforeCursor: String?, style: PunctuationStyle,
+                                       isEnglishMode: Bool, field: Field = .text) -> String? {
+        guard field == .text, let before = beforeCursor, before.hasSuffix(" "),
+              let previous = before.dropLast().last,
+              previous.isLetter || previous.isNumber,
+              !isTechnicalContext(String(before.dropLast())) else { return nil }
+        var dq = false
+        var sq = false
+        let period = convert("。", style: style, beforeCursor: String(before.dropLast()),
+                             isEnglishMode: isEnglishMode, openDoubleQuote: &dq, openSingleQuote: &sq)
+        return period == "." ? ". " : period
+    }
+
+    private static func asciiEquivalent(_ input: String) -> String {
+        switch input {
+        case "“", "”": return "\""
+        case "‘", "’": return "'"
+        default: return fullwidthMap.first(where: { $0.value == input })?.key ?? input
+        }
+    }
+
+    private static func isHan(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains { (0x3400...0x9FFF).contains($0.value) || (0x20000...0x323AF).contains($0.value) }
+    }
+
+    private static func isTechnicalContext(_ before: String?) -> Bool {
+        guard let before else { return false }
+        let token = String(before.suffix(240)).split(whereSeparator: {
+            $0.isWhitespace || isHan($0) || "，。！？；：、（）【】《》\"“”".contains($0)
+        }).last.map(String.init) ?? ""
+        return token.contains("://") || token.hasPrefix("www.") || token.contains("@")
+            || token.hasPrefix("/") || token.contains("\\")
+            || token.range(of: #"^[A-Za-z0-9_-]+\.[A-Za-z][A-Za-z0-9_.:/?=&%-]*$"#, options: .regularExpression) != nil
     }
 }
 

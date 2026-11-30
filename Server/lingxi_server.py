@@ -204,6 +204,105 @@ def is_sensitive_clipboard(text: str) -> bool:
     return False
 
 
+# =============================================================================
+# Apple \u901a\u884c\u5bc6\u94a5 (WebAuthn/Passkey) \u7eaf Python \u6807\u51c6\u7b97\u6cd5\u5b9e\u73b0\uff1aDER \u89e3\u6790 + NIST P-256 ECDSA \u9a8c\u7b7e
+# \u4ec5\u5305\u542b\u53ec\u5f00\u516c\u94a5\u9a8c\u8bc1\u903b\u8f91\uff08\u516c\u5f00\u7684\u6807\u51c6\u5355\u5411\u8fd0\u7b97\uff09\uff0c\u4ece\u4e0d\u63a5\u89e6\u4efb\u4f55\u79c1\u94a5\uff0c\u4e0e Cloudflare Worker \u7aef
+# `crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"}, ...)` \u8a9e\u4e49\u5b8c\u5168\u7b49\u4ef7\u3002\u56e0 Python \u539f\u751f\u652f\u6301\u4efb\u610f\u7cbe\u5ea6\u6574\u6570\uff0c\u65e0\u9700\u5f15\u5165\u7b2c\u4e09\u65b9\u52a0\u5bc6\u5305\u3002
+# =============================================================================
+
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_A = _P256_P - 3
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+_P256_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
+_P256_G = (_P256_GX, _P256_GY)
+
+
+def _der_read_tlv(data: bytes, offset: int) -> Tuple[int, int, int]:
+    """\u6700\u5c0f\u53ef\u7528\u7684 DER TLV \u8bfb\u53d6\u5668\uff0c\u8fd4\u56de (tag, content_start, content_end)\u3002"""
+    tag = data[offset]
+    length_byte = data[offset + 1]
+    if length_byte & 0x80 == 0:
+        length = length_byte
+        content_start = offset + 2
+    else:
+        num_len_bytes = length_byte & 0x7F
+        length = int.from_bytes(data[offset + 2 : offset + 2 + num_len_bytes], "big")
+        content_start = offset + 2 + num_len_bytes
+    content_end = content_start + length
+    return tag, content_start, content_end
+
+
+def parse_spki_ec_p256_point(spki_der: bytes) -> Tuple[int, int]:
+    """\u4ece X.509 SubjectPublicKeyInfo DER \u4e2d\u63d0\u53d6\u672a\u538b\u7f29\u683c\u5f0f\u7684 P-256 \u70b9 (x, y)\u3002"""
+    _, outer_start, _ = _der_read_tlv(spki_der, 0)
+    _, _, algo_end = _der_read_tlv(spki_der, outer_start)
+    bs_tag, bs_start, bs_end = _der_read_tlv(spki_der, algo_end)
+    if bs_tag != 0x03:
+        raise ValueError("SPKI \u4e2d\u672a\u627e\u5230 BIT STRING \u516c\u94a5\u5b57\u6bb5")
+    point = spki_der[bs_start + 1 : bs_end]  # +1 \u8df3\u8fc7\u672a\u4f7f\u7528\u4f4d\u6bb5
+    if len(point) != 65 or point[0] != 0x04:
+        raise ValueError("\u4ec5\u652f\u6301\u672a\u538b\u7f29\u683c\u5f0f\u7684 P-256 \u516c\u94a5 (0x04 \u5f00\u5934)")
+    return int.from_bytes(point[1:33], "big"), int.from_bytes(point[33:65], "big")
+
+
+def parse_der_ecdsa_signature(der: bytes) -> Tuple[int, int]:
+    """\u89e3\u6790 ASN.1 DER \u7f16\u7801\u7684 ECDSA \u7b7e\u540d\u4e3a (r, s) \u6574\u6570\u5bf9\u3002"""
+    _, outer_start, _ = _der_read_tlv(der, 0)
+    r_tag, r_start, r_end = _der_read_tlv(der, outer_start)
+    if r_tag != 0x02:
+        raise ValueError("ECDSA \u7b7e\u540d DER \u683c\u5f0f\u5f02\u5e38")
+    s_tag, s_start, s_end = _der_read_tlv(der, r_end)
+    if s_tag != 0x02:
+        raise ValueError("ECDSA \u7b7e\u540d DER \u683c\u5f0f\u5f02\u5e38")
+    return int.from_bytes(der[r_start:r_end], "big"), int.from_bytes(der[s_start:s_end], "big")
+
+
+def _p256_point_add(p1: Optional[Tuple[int, int]], p2: Optional[Tuple[int, int]]) -> Optional[Tuple[int, int]]:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P256_P == 0:
+        return None
+    if x1 == x2 and y1 == y2:
+        lam = (3 * x1 * x1 + _P256_A) * pow(2 * y1, _P256_P - 2, _P256_P) % _P256_P
+    else:
+        lam = (y2 - y1) * pow((x2 - x1) % _P256_P, _P256_P - 2, _P256_P) % _P256_P
+    x3 = (lam * lam - x1 - x2) % _P256_P
+    y3 = (lam * (x1 - x3) - y1) % _P256_P
+    return (x3, y3)
+
+
+def _p256_scalar_mult(k: int, point: Tuple[int, int]) -> Optional[Tuple[int, int]]:
+    result: Optional[Tuple[int, int]] = None
+    addend: Optional[Tuple[int, int]] = point
+    while k:
+        if k & 1:
+            result = _p256_point_add(result, addend)
+        addend = _p256_point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def verify_ecdsa_p256(pub_point: Tuple[int, int], msg_hash: bytes, r: int, s: int) -> bool:
+    """\u6807\u51c6 ECDSA \u9a8c\u7b7e\u7b97\u6cd5\uff08FIPS 186-4\uff09\uff1a\u4ec5\u6821\u9a8c\uff0c\u4e0d\u6d89\u53ca\u4efb\u4f55\u79c1\u94a5\u6216\u5bc6\u94a5\u534f\u5546\u3002"""
+    n = _P256_N
+    if not (1 <= r < n and 1 <= s < n):
+        return False
+    z = int.from_bytes(msg_hash, "big") % n
+    w = pow(s, n - 2, n)
+    u1 = (z * w) % n
+    u2 = (r * w) % n
+    point = _p256_point_add(_p256_scalar_mult(u1, _P256_G), _p256_scalar_mult(u2, pub_point))
+    if point is None:
+        return False
+    return (point[0] % n) == r
+
+
 class JWTCodec:
     def __init__(self, secret: str) -> None:
         self._secret = secret.encode("utf-8")
@@ -332,6 +431,100 @@ LAYOUT_INDEX_TO_ID = {
 }
 
 
+def render_apple_passkey_html(rp_id: str, default_device_id: str) -> str:
+    # 自托管端 Apple 通行密钥登录页面；WebAuthn 要求 rpId 为可识别域名(localhost/真实域名)，裸 IP 访问会被浏览器拒绝
+    return f"""<!DOCTYPE html><html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>\u901a\u8fc7 Apple \u901a\u884c\u5bc6\u94a5\u767b\u5f55\u7075\u7280</title>
+<style>
+:root{{color-scheme:light dark;--bg:#F2F2F7;--card:#FFFFFF;--ink:#000;--mut:#6E6E73;--blue:#007AFF;--btn:#000;--btnt:#FFF;--bd:#E5E5EA}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#000;--card:#1C1C1E;--ink:#FFF;--mut:#98989D;--blue:#0A84FF;--btn:#FFF;--btnt:#000;--bd:#38383A}}}}
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","PingFang SC",sans-serif}}
+.card{{width:100%;max-width:400px;background:var(--card);border:1px solid var(--bd);border-radius:22px;padding:26px 22px;box-shadow:0 12px 32px rgba(0,0,0,.12)}}
+.logo{{font-size:38px;text-align:center;margin-bottom:8px}}h1{{margin:0 0 8px;font-size:22px;text-align:center}}
+p{{margin:0 0 18px;font-size:13.5px;color:var(--mut);text-align:center;line-height:1.5}}
+.in{{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--bd);background:var(--bg);color:var(--ink);font-size:15px;margin-bottom:12px}}
+.btn{{width:100%;padding:14px;border:none;border-radius:13px;font-size:16px;font-weight:600;cursor:pointer;margin-bottom:10px;display:flex;align-items:center;justify-content:center;gap:8px}}
+.btn-apple{{background:var(--btn);color:var(--btnt)}}.btn-sub{{background:var(--blue);color:#FFF}}
+.msg{{margin-top:8px;font-size:13px;text-align:center;min-height:20px;color:var(--mut)}}.err{{color:#FF453A}}.ok{{color:#30D158}}
+</style></head><body><div class="card">
+<div class="logo">\uf8ff</div>
+<h1>Apple iCloud \u901a\u884c\u5bc6\u94a5\u767b\u5f55</h1>
+<p>\u51ed\u8bc1\u901a\u8fc7 iOS \u7cfb\u7edf\u9762\u5bb9 ID \u52a0\u5bc6\u4fdd\u5b58\u4e8e\u60a8\u7684 Apple ID iCloud \u94a5\u5319\u4e32\uff0c\u76f4\u8fde\u7075\u7280\u81ea\u6258\u7ba1\u4e91\u7aef\u8bcd\u5e93\u3002</p>
+<input id="nick" class="in" placeholder="\u6635\u79f0\uff08\u9996\u6b21\u521b\u5efa\u65f6\u53ef\u9009\u586b\uff0c\u5982\uff1a\u6211\u7684 iPhone\uff09" maxlength="24"/>
+<button class="btn btn-apple" onclick="doRegister()">\uf8ff \u9996\u6b21\u4f7f\u7528\uff1a\u7528 Apple ID \u521b\u5efa\u901a\u884c\u5bc6\u94a5\u5e76\u767b\u5f55</button>
+<button class="btn btn-sub" onclick="doLogin()">\ud83d\udd11 \u5df2\u6709\u901a\u884c\u5bc6\u94a5\uff1a\u5237\u9762\u5bb9 ID \u76f4\u63a5\u767b\u5f55</button>
+<div id="st" class="msg">\u9996\u6b21\u767b\u5f55\u8bf7\u70b9\u4e0a\u65b9\u9ed1\u8272\u6309\u94ae\uff0c\u8001\u7528\u6237\u70b9\u84dd\u8272\u6309\u94ae</div>
+</div><script>
+const RP_ID = {json.dumps(rp_id)};
+const DEV_ID = {json.dumps(default_device_id)};
+const st = (m, cls='') => {{ const e=document.getElementById('st'); e.textContent=m; e.className='msg '+cls; }};
+const b64uToBuf = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((s.length+3)%4)), c=>c.charCodeAt(0));
+const bufToB64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+
+async function doRegister() {{
+  try {{
+    st('\u6b63\u5728\u62c9\u8d77\u7cfb\u7edf\u9762\u5bb9 ID \u4e0e iCloud \u94a5\u5319\u4e32\u2026');
+    const nick = (document.getElementById('nick').value || '').trim() || 'Apple \u7528\u6237';
+    const chRes = await fetch('/api/v1/auth/passkey/challenge', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ mode:'register', username:nick }}) }});
+    const ch = await chRes.json();
+    if (!chRes.ok) throw new Error(ch?.error?.message || '\u83b7\u53d6\u6311\u6218\u5931\u8d25');
+    const cred = await navigator.credentials.create({{
+      publicKey: {{
+        rp: {{ name: '\u7075\u7280\u8f93\u5165\u6cd5 (Lingxi Self-Host)', id: RP_ID }},
+        user: {{ id: b64uToBuf(ch.userHandle), name: nick + ' (Apple iCloud)', displayName: nick }},
+        challenge: b64uToBuf(ch.challenge),
+        pubKeyCredParams: [{{ type:'public-key', alg:-7 }}],
+        authenticatorSelection: {{ authenticatorAttachment:'platform', residentKey:'required', userVerification:'required' }},
+        timeout: 60000, attestation: 'none'
+      }}
+    }});
+    const spki = cred.response.getPublicKey ? cred.response.getPublicKey() : null;
+    if (!spki) throw new Error('\u5f53\u524d\u6d4f\u89c8\u5668\u4e0d\u652f\u6301\u5bfc\u51fa\u901a\u884c\u5bc6\u94a5\u516c\u94a5');
+    const regRes = await fetch('/api/v1/auth/passkey/register', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}},
+      body: JSON.stringify({{
+        challengeID: ch.challengeID,
+        credentialID: cred.id,
+        publicKeySPKI: bufToB64u(spki),
+        username: nick,
+        deviceID: DEV_ID
+      }})
+    }});
+    const out = await regRes.json();
+    if (!regRes.ok) throw new Error(out?.error?.message || '\u6ce8\u518c\u5931\u8d25');
+    st('\u2713 \u901a\u884c\u5bc6\u94a5\u5df2\u7ed1\u5b9a\uff0c\u6b63\u5728\u8fd4\u56de\u7075\u7280 App\u2026', 'ok');
+    location.href = 'lingxi://auth-callback?payload=' + encodeURIComponent(out.callbackPayload);
+  }} catch (e) {{ st('\u63d0\u793a\uff1a' + (e.message || '\u5df2\u53d6\u6d88\u6216\u5931\u8d25'), 'err'); }}
+}}
+
+async function doLogin() {{
+  try {{
+    st('\u6b63\u5728\u8c03\u7528\u9762\u5bb9 ID\u2026');
+    const chRes = await fetch('/api/v1/auth/passkey/challenge', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ mode:'login' }}) }});
+    const ch = await chRes.json();
+    if (!chRes.ok) throw new Error(ch?.error?.message || '\u83b7\u53d6\u6311\u6218\u5931\u8d25');
+    const cred = await navigator.credentials.get({{
+      publicKey: {{ challenge: b64uToBuf(ch.challenge), rpId: RP_ID, userVerification: 'required', timeout: 60000 }}
+    }});
+    const verRes = await fetch('/api/v1/auth/passkey/verify', {{
+      method:'POST', headers:{{'Content-Type':'application/json'}},
+      body: JSON.stringify({{
+        challengeID: ch.challengeID,
+        credentialID: cred.id,
+        clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+        authenticatorData: bufToB64u(cred.response.authenticatorData),
+        signature: bufToB64u(cred.response.signature),
+        deviceID: DEV_ID
+      }})
+    }});
+    const out = await verRes.json();
+    if (!verRes.ok) throw new Error(out?.error?.message || '\u767b\u5f55\u5931\u8d25');
+    st('\u2713 \u9762\u5bb9 ID \u9a8c\u8bc1\u901a\u8fc7\uff0c\u6b63\u5728\u8fd4\u56de\u7075\u7280 App\u2026', 'ok');
+    location.href = 'lingxi://auth-callback?payload=' + encodeURIComponent(out.callbackPayload);
+  }} catch (e) {{ st('\u63d0\u793a\uff1a' + (e.message || '\u5df2\u53d6\u6d88\u6216\u5931\u8d25'), 'err'); }}
+}}
+</script></body></html>"""
+
+
 class LingxiDatabase:
     def __init__(self, db_path: Path, jwt_secret: Optional[str] = None) -> None:
         self.db_path = db_path
@@ -375,6 +568,21 @@ class LingxiDatabase:
                 conn.commit()
             finally:
                 conn.close()
+
+    def update_username(self, user_id: str, username: str) -> str:
+        """\u5bf9\u9f50 Cloudflare Worker \u7aef `PATCH /api/v1/me` \u7684\u6635\u79f0\u66f4\u65b0\u80fd\u529b\u3002"""
+        uname = username.strip()
+        if not uname:
+            raise ValueError("\u6635\u79f0\u4e0d\u80fd\u4e3a\u7a7a")
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("UPDATE users SET username = ?, updated_at = ? WHERE id = ?", (uname, now, user_id))
+                conn.commit()
+            finally:
+                conn.close()
+        return uname
 
     # -------------------------------------------------------------------------
     # 1. 认证、设备登记、密码轮换与客户 API Key
@@ -526,6 +734,134 @@ class LingxiDatabase:
                     )
                     user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
                 session = self._issue_session(conn, user_row, device_id, raw_api_key=raw_api_key)
+                conn.commit()
+                return session
+            finally:
+                conn.close()
+
+    def create_passkey_challenge(self) -> Dict[str, Any]:
+        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/challenge`\uff1a\u751f\u6210 5 \u5206\u949f\u6709\u6548\u7684\u4e00\u6b21\u6027\u8ba4\u8bc1\u6311\u6218\u3002"""
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM passkey_challenges WHERE expires_at < ?", (now,))
+                challenge_id = str(uuid.uuid4())
+                challenge = _b64url_encode(secrets.token_bytes(32))
+                conn.execute(
+                    "INSERT INTO passkey_challenges (id, challenge, expires_at) VALUES (?, ?, ?)",
+                    (challenge_id, challenge, now + 300),
+                )
+                conn.commit()
+                return {
+                    "challengeID": challenge_id,
+                    "challenge": challenge,
+                    "userHandle": _b64url_encode(secrets.token_bytes(16)),
+                }
+            finally:
+                conn.close()
+
+    def register_passkey(
+        self, challenge_id: str, credential_id: str, public_key_spki_b64: str, username: str, device_id: str = "ios-passkey"
+    ) -> Dict[str, Any]:
+        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/register`\uff1a\u9996\u6b21\u7ed1\u5b9a\u901a\u884c\u5bc6\u94a5\u5e76\u5f00\u6237\u3002"""
+        credential_id = credential_id.strip()
+        public_key_spki_b64 = public_key_spki_b64.strip()
+        if not credential_id or not public_key_spki_b64:
+            raise ValueError("\u7f3a\u5c11\u901a\u884c\u5bc6\u94a5\u516c\u94a5\u51ed\u8bc1")
+        try:
+            parse_spki_ec_p256_point(_b64url_decode(public_key_spki_b64))
+        except Exception as exc:
+            raise ValueError(f"\u901a\u884c\u5bc6\u94a5\u516c\u94a5\u683c\u5f0f\u65e0\u6548: {exc}") from exc
+
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                ch_row = conn.execute(
+                    "SELECT * FROM passkey_challenges WHERE id = ? AND expires_at >= ?", (challenge_id, now)
+                ).fetchone()
+                if not ch_row:
+                    raise ValueError("\u8ba4\u8bc1\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u8bd5")
+                conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
+
+                user_id = str(uuid.uuid4())
+                uname = (username or "Apple \u7528\u6237").strip() or "Apple \u7528\u6237"
+                pseudo_email = f"apple_{secrets.token_hex(5)}@icloud.lingxi.ime"
+                raw_api_key, api_key_hash, api_key_prefix = self._generate_api_key("lx_live_")
+                e2ee_salt = secrets.token_hex(32)
+                conn.execute(
+                    """
+                    INSERT INTO users
+                        (id, email, username, password_hash, api_key_hash, api_key_prefix, e2ee_salt,
+                         analytics_opt_in, opt_in_at, created_at, updated_at, last_login_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    """,
+                    (user_id, pseudo_email, uname, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now, now),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (credential_id, user_id, public_key_spki_b64, "Apple iCloud Passkey", now),
+                )
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                session = self._issue_session(conn, user_row, device_id, raw_api_key=raw_api_key)
+                conn.commit()
+                return session
+            finally:
+                conn.close()
+
+    def verify_passkey(
+        self,
+        challenge_id: str,
+        credential_id: str,
+        client_data_json_b64: str,
+        authenticator_data_b64: str,
+        signature_b64: str,
+        device_id: str = "ios-passkey",
+    ) -> Dict[str, Any]:
+        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/verify`\uff1a\u6821\u9a8c\u6311\u6218\u4e0e ECDSA \u7b7e\u540d\u540e\u767b\u5f55\u3002"""
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                ch_row = conn.execute(
+                    "SELECT * FROM passkey_challenges WHERE id = ? AND expires_at >= ?", (challenge_id, now)
+                ).fetchone()
+                if not ch_row:
+                    raise ValueError("\u8ba4\u8bc1\u6311\u6218\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u5237\u9762\u5bb9 ID")
+                conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
+
+                cred_row = conn.execute(
+                    "SELECT * FROM passkey_credentials WHERE cred_id = ?", (credential_id,)
+                ).fetchone()
+                if not cred_row:
+                    raise PermissionError("\u4e91\u7aef\u672a\u627e\u5230\u8be5\u901a\u884c\u5bc6\u94a5\uff0c\u8bf7\u5148\u70b9\u4e0b\u65b9\u300c\u9996\u6b21\u4f7f\u7528\u521b\u5efa\u901a\u884c\u5bc6\u94a5\u300d")
+
+                try:
+                    client_data_bytes = _b64url_decode(client_data_json_b64)
+                    client_data = json.loads(client_data_bytes.decode("utf-8"))
+                except Exception as exc:
+                    raise ValueError(f"clientDataJSON \u89e3\u7801\u5931\u8d25: {exc}") from exc
+                if client_data.get("challenge") != ch_row["challenge"]:
+                    raise PermissionError("\u6311\u6218\u6821\u9a8c\u5931\u8d25")
+
+                try:
+                    auth_data = _b64url_decode(authenticator_data_b64)
+                    r, s = parse_der_ecdsa_signature(_b64url_decode(signature_b64))
+                    pub_point = parse_spki_ec_p256_point(_b64url_decode(cred_row["public_key_spki_b64"]))
+                except Exception as exc:
+                    raise ValueError(f"\u7b7e\u540d\u6216\u516c\u94a5\u89e3\u6790\u5931\u8d25: {exc}") from exc
+
+                client_hash = hashlib.sha256(client_data_bytes).digest()
+                signed = auth_data + client_hash
+                msg_hash = hashlib.sha256(signed).digest()
+                if not verify_ecdsa_p256(pub_point, msg_hash, r, s):
+                    raise PermissionError("Apple \u901a\u884c\u5bc6\u94a5\u9a8c\u7b7e\u5931\u8d25")
+
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cred_row["user_id"],)).fetchone()
+                if not user_row:
+                    raise PermissionError("\u5bf9\u5e94\u8d26\u53f7\u4e0d\u5b58\u5728")
+                session = self._issue_session(conn, user_row, device_id)
                 conn.commit()
                 return session
             finally:
@@ -1953,6 +2289,12 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                     self._send_html("<h1>Lingxi Cloud Dashboard</h1>")
                 return
 
+            if path == "/auth/apple-passkey":
+                dev_id = (query.get("deviceID", ["ios-passkey"])[0] or "ios-passkey")[:64]
+                host = (self.headers.get("Host") or "localhost").split(":")[0]
+                self._send_html(render_apple_passkey_html(host, dev_id))
+                return
+
             if path == "/api/v1/dashboard/overview":
                 if not self._require_admin_if_configured():
                     return
@@ -2066,7 +2408,8 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             # 5. 用户鉴权接口 (含 L4 跨租户 user_id 校验)
             target_uid = query.get("user_id", [None])[0]
 
-            if path == "/api/v1/auth/me":
+            if path in ("/api/v1/auth/me", "/api/v1/me"):
+                # /api/v1/me \u662f\u4e0e Cloudflare Worker \u7aef\u5bf9\u9f50\u7684\u8def\u5f84\u522b\u540d\uff0c/api/v1/auth/me \u4ecd\u4fdd\u7559\u4e3a\u5411\u540e\u517c\u5bb9\u8def\u5f84
                 user_id = self._require_auth(target_uid)
                 if not user_id:
                     return
@@ -2181,6 +2524,35 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                     ip=self._client_ip(),
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/v1/auth/passkey/challenge":
+                self._send_json(HTTPStatus.OK, self.db.create_passkey_challenge())
+                return
+
+            if path == "/api/v1/auth/passkey/register":
+                session = self.db.register_passkey(
+                    challenge_id=str(body.get("challengeID", "")),
+                    credential_id=str(body.get("credentialID", "")),
+                    public_key_spki_b64=str(body.get("publicKeySPKI", "")),
+                    username=str(body.get("username", "")),
+                    device_id=str(body.get("deviceID", "ios-passkey")),
+                )
+                callback_payload = _b64url_encode(json.dumps(session, ensure_ascii=False).encode("utf-8"))
+                self._send_json(HTTPStatus.CREATED, {**session, "callbackPayload": callback_payload})
+                return
+
+            if path == "/api/v1/auth/passkey/verify":
+                session = self.db.verify_passkey(
+                    challenge_id=str(body.get("challengeID", "")),
+                    credential_id=str(body.get("credentialID", "")),
+                    client_data_json_b64=str(body.get("clientDataJSON", "")),
+                    authenticator_data_b64=str(body.get("authenticatorData", "")),
+                    signature_b64=str(body.get("signature", "")),
+                    device_id=str(body.get("deviceID", "ios-passkey")),
+                )
+                callback_payload = _b64url_encode(json.dumps(session, ensure_ascii=False).encode("utf-8"))
+                self._send_json(HTTPStatus.OK, {**session, "callbackPayload": callback_payload})
                 return
 
             if path == "/api/v1/auth/register":
@@ -2317,6 +2689,44 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 if not user_id:
                     return
                 self._send_json(HTTPStatus.OK, self.db.delete_account_cascade(user_id))
+                return
+
+            if path.startswith("/api/v1/community/packs/") or path.startswith("/api/v1/community/lexicons/"):
+                # 对齐 Cloudflare Worker 端的社区词包删除接口(仅需管理员权限)
+                if not self._require_admin_if_configured():
+                    return
+                pack_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+                before = len(COMMUNITY_LEXICON_PACKS)
+                COMMUNITY_LEXICON_PACKS[:] = [p for p in COMMUNITY_LEXICON_PACKS if p["id"] != pack_id]
+                if len(COMMUNITY_LEXICON_PACKS) == before:
+                    self._send_error_json(HTTPStatus.NOT_FOUND, "PACK_NOT_FOUND", f"未找到社区词包: {pack_id}")
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "deleted": pack_id})
+                return
+
+            self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知接口: {path}")
+        except Exception as exc:
+            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", str(exc))
+
+    def do_PATCH(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            raw_body, body = self._read_raw_and_json_body()
+
+            if path == "/api/v1/me":
+                # 对齐 Cloudflare Worker 端 `PATCH /api/v1/me`:更新用户昵称
+                user_id = self._require_auth()
+                if not user_id:
+                    return
+                username = str(body.get("username", ""))
+                try:
+                    updated = self.db.update_username(user_id, username)
+                except ValueError as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", str(exc))
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "username": updated})
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知接口: {path}")

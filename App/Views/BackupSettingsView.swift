@@ -138,7 +138,9 @@ struct BackupSettingsView: View {
         .alert("恢复完成", isPresented: $showRestoreSuccess) {
             Button("好", role: .cancel) {}
         } message: {
-            Text("已恢复 \(restoredCount) 份数据。下次切到灵犀键盘时会自动加载。")
+            Text(AppGroup.isAvailable
+                 ? "已恢复 \(restoredCount) 份数据。重新切到灵犀键盘验证效果。"
+                 : "已恢复 App 中的 \(restoredCount) 份数据。个人签名下请再完成配置交接；键盘私有沙盒不会被这次恢复自动覆盖。")
         }
     }
 
@@ -158,7 +160,7 @@ struct BackupSettingsView: View {
                         .foregroundStyle(Color(Design.Palette.ink))
                     Text(lastBackupExportAt > 0
                          ? "换手机或重装前，建议再导出一份最新的备份。"
-                         : "免费侧载的 App 过期或被删除时数据会丢失，建议定期备份。")
+                         : "重签或换机前建议先备份。证书过期不等同于数据已删除；卸载或更换标识可能清除原沙盒。")
                         .font(.caption)
                         .foregroundStyle(Color(Design.Palette.stone))
                         .fixedSize(horizontal: false, vertical: true)
@@ -352,9 +354,10 @@ struct BackupSettingsView: View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
                 contentRow(icon: "checkmark.circle.fill", tint: Color(Design.Palette.success), text: "设置、皮肤配色、AI 智脑配置（含 API 密钥、文风 DNA、多话题对话与用量历史）")
-                contentRow(icon: "checkmark.circle.fill", tint: Color(Design.Palette.success), text: "个人词库、自定义短语、快捷短语、常用表情")
+                contentRow(icon: "checkmark.circle.fill", tint: Color(Design.Palette.success), text: "个人词库、自定义短语、快捷短语、速填名片、常用表情、键位映射与壁纸图片")
                 contentRow(icon: "checkmark.circle.fill", tint: Color(Design.Palette.success), text: "剪贴板记录、打字统计与习惯、触控校准、跨屏接力设置")
-                contentRow(icon: "minus.circle.fill", tint: Color(Design.Palette.stone), text: "不包含：本地保险箱、键盘壁纸图片")
+                contentRow(icon: "checkmark.circle.fill", tint: Color(Design.Palette.success), text: "长文草稿、项目资料与翻译术语（本地资料库）")
+                contentRow(icon: "minus.circle.fill", tint: Color(Design.Palette.stone), text: "不包含：本地保险箱、SQLite 认知记忆库、其他隔离沙盒的私有资料；记忆笔记请另外从记忆库导出。")
             }
             .padding(.vertical, 4)
         } header: {
@@ -421,7 +424,7 @@ struct BackupSettingsView: View {
     private func performRestore() {
         guard let payload = pendingPayload else { return }
         do {
-            // 必须传入 AppState 共享的同一个 UserLexicon 实例（恢复后重连数据库）
+            // 原位恢复数据库，保留 AppState 与键盘已有连接。
             let count = try LingxiBackup.restoreFiles(payload, lexicon: appState.lexicon)
             // 从磁盘重载全部内存状态，避免 didSet 用旧值回写覆盖恢复的数据
             appState.refreshAll()

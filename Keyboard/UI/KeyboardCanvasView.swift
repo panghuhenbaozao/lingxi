@@ -37,6 +37,7 @@ enum ShiftState {
 final class KeyboardCanvasView: UIView {
     enum Event {
         case character(String)
+        case literalSymbol(String)
         case segmentSeparator
         case shiftTap
         case shiftDoubleTap
@@ -57,6 +58,12 @@ final class KeyboardCanvasView: UIView {
     }
 
     var onEvent: ((Event) -> Void)?
+    var allowsTouchLearning = false {
+        didSet {
+            if !allowsTouchLearning { calibratedOffsets = [:] }
+            if allowsTouchLearning != oldValue { lastLayoutSignature = nil; setNeedsLayout() }
+        }
+    }
     /// 由宿主 UIInputViewController 绑定系统原生 `handleInputModeList(from:with:)`，支持点击切键盘 + 长按弹系统键盘选择菜单
     var onConfigureGlobeButton: ((UIButton) -> Void)? {
         didSet {
@@ -84,6 +91,8 @@ final class KeyboardCanvasView: UIView {
         let inputScheme: InputScheme
         let punctuationStyle: PunctuationStyle
         let showNumberRow: Bool
+        let keySpacingScale: Double
+        let elderCareModeEnabled: Bool
         let themeID: String
     }
 
@@ -144,7 +153,6 @@ final class KeyboardCanvasView: UIView {
         globeOverlayButton.addTarget(self, action: #selector(handleGlobeTouchEnd), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
         keysContainer.addSubview(globeOverlayButton)
 
-        calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
 
         sideRailStack.axis = .vertical
         sideRailStack.distribution = .fillEqually
@@ -195,7 +203,7 @@ final class KeyboardCanvasView: UIView {
         self.returnTitle = returnTitle
         self.returnHighlighted = returnHighlighted
         self.validNextLetters = validNextLetters
-        if fullVisualChanged {
+        if fullVisualChanged && allowsTouchLearning {
             self.calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
         }
 
@@ -288,11 +296,18 @@ final class KeyboardCanvasView: UIView {
             inputScheme: settings.inputScheme,
             punctuationStyle: settings.punctuationStyle,
             showNumberRow: settings.showNumberRow,
+            keySpacingScale: settings.keySpacingScale,
+            elderCareModeEnabled: settings.elderCareModeEnabled,
             themeID: theme?.preset.id ?? ""
         )
 
         let geometryChanged = (sig != lastLayoutSignature)
         if geometryChanged {
+            if allowsTouchLearning {
+                let context = "\(Int(totalW.rounded()))x\(Int(totalH.rounded()))-\(settings.handedness.rawValue)-\(settings.showNumberRow)-\(settings.elderCareModeEnabled ? 1 : settings.keySpacingScale)"
+                TouchOffsetCalibrator.shared.setGeometryContext(context)
+                calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
+            }
             lastLayoutSignature = sig
             let railWidth: CGFloat = isOneHanded ? 48 : 0
             let gridWidth = totalW - (isOneHanded ? railWidth + 8 : 0)
@@ -375,13 +390,14 @@ final class KeyboardCanvasView: UIView {
         let hPad: CGFloat = 3.5
         let vTop: CGFloat = 6
         let vBottom: CGFloat = 5
-        let rowSpacing: CGFloat = 10
-        let colSpacing: CGFloat = size.width < 340 ? 4.5 : 5.5
+        let spacingScale = CGFloat(settings.elderCareModeEnabled ? 1 : min(1.25, max(0.75, settings.keySpacingScale)))
+        let rowSpacing: CGFloat = 10 * spacingScale
+        let colSpacing: CGFloat = (size.width < 340 ? 4.5 : 5.5) * spacingScale
 
         let usableW = size.width - hPad * 2
         let hasNumRow = settings.showNumberRow
         let numRows: CGFloat = hasNumRow ? 5.0 : 4.0
-        let effRowSpacing: CGFloat = hasNumRow ? 6.5 : rowSpacing
+        let effRowSpacing: CGFloat = hasNumRow ? 6.5 * spacingScale : rowSpacing
         let rowH = (size.height - vTop - vBottom - effRowSpacing * (numRows - 1)) / numRows
         let r1Unit = (usableW - colSpacing * 9) / 10.0
 
@@ -547,17 +563,17 @@ final class KeyboardCanvasView: UIView {
         let puncAlts: [String]
         if isEnglishMode {
             puncPrimary = "."
-            puncAlts = [".", ",", "?", "!", "'", ";"]
+            puncAlts = [".", "。", ",", "，", "?", "!"]
         } else if settings.inputScheme.usesSemicolonFinal {
             // 微软/搜狗/紫光双拼：分号键 `;` 一键直达韵母 ing，长按仍可划选常用标点
             puncPrimary = ";"
-            puncAlts = [";", "，", "。", "？", "！", "、"]
+            puncAlts = [";", "，", "。", ".", "？", "！"]
         } else if settings.punctuationStyle == .halfwidth {
             puncPrimary = ","
-            puncAlts = [",", ".", "?", "!", ";", ":"]
+            puncAlts = [",", ".", "。", "?", "!", ":"]
         } else {
             puncPrimary = "，"
-            puncAlts = ["，", "。", "？", "！", "、", "；"]
+            puncAlts = ["，", "。", ".", ",", "？", "！"]
         }
         result.append(KeyModel(
             id: "k_punc",
@@ -639,14 +655,6 @@ final class KeyboardCanvasView: UIView {
                let c = p.lowercased().first,
                c >= "a" && c <= "z" {
                 initialVisited = [String(c)]
-                let dx = Double(pt.x - hitKey.rect.midX)
-                let dy = Double(pt.y - hitKey.rect.midY)
-                TouchOffsetCalibrator.shared.recordTouch(key: String(c), dx: dx, dy: dy)
-                calibratedTapCounter += 1
-                if calibratedTapCounter >= 16 {
-                    calibratedTapCounter = 0
-                    calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
-                }
             }
 
             let track = ActiveTouch(
@@ -929,12 +937,24 @@ final class KeyboardCanvasView: UIView {
     }
 
     private func commitKey(_ key: KeyModel, track: ActiveTouch) {
+        if allowsTouchLearning, !track.longPressTriggered, !track.flickedSecondary,
+           !track.flickedDown, !track.glideActive,
+           case .character(let primary, _, _, _) = key.kind,
+           primary.count == 1, let letter = primary.lowercased().first, letter >= "a", letter <= "z" {
+            TouchOffsetCalibrator.shared.recordTouch(key: String(letter),
+                dx: Double(track.startPoint.x - key.rect.midX), dy: Double(track.startPoint.y - key.rect.midY))
+            calibratedTapCounter += 1
+            if calibratedTapCounter >= 16 {
+                calibratedTapCounter = 0
+                calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
+            }
+        }
         switch key.kind {
         case .character(let primary, let secondary, let downPunct, _):
             // 提交反馈由 KVC 事件回调的 triggerKeyFeedback 统一承担（含音效与强度映射），
             // 此处不再重复触发 mediumTap，避免同刻双震粘连。
             if track.longPressTriggered, let picked = popupView.selectedText {
-                onEvent?(.character(picked))
+                onEvent?(picked.allSatisfy({ $0.isPunctuation || $0.isSymbol }) ? .literalSymbol(picked) : .character(picked))
             } else if track.flickedSecondary, let sec = secondary {
                 onEvent?(.character(sec))
             } else if track.flickedDown, let down = downPunct {
@@ -944,7 +964,7 @@ final class KeyboardCanvasView: UIView {
             }
         case .punctuation(let primary, _):
             if track.longPressTriggered, let picked = popupView.selectedText {
-                onEvent?(.character(picked))
+                onEvent?(.literalSymbol(picked))
             } else {
                 onEvent?(.character(primary))
             }
@@ -1146,7 +1166,7 @@ final class KeyboardCanvasView: UIView {
         guard gridBounds.contains(point) else { return nil }
 
         let useDynamicBias = settings.dynamicKeyHitBoxEnabled && !validNextLetters.isEmpty && !isEnglishMode
-        let hasCalib = !calibratedOffsets.isEmpty
+        let hasCalib = allowsTouchLearning && !calibratedOffsets.isEmpty
         var best: KeyModel?
         var bestDist = CGFloat.infinity
         for key in keys {

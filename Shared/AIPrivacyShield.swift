@@ -241,6 +241,9 @@ enum AITextDiffEngine {
         if a.count * b.count > 180_000 {
             let aChunks = splitIntoSentenceChunks(original)
             let bChunks = splitIntoSentenceChunks(revised)
+            if aChunks.count * bChunks.count > 180_000 {
+                return buildReport(from: [(.deleted, original), (.inserted, revised)])
+            }
             return buildReport(from: lcsDiff(aChunks, bChunks))
         }
 

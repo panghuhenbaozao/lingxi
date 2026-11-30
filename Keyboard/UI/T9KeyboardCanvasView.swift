@@ -75,6 +75,8 @@ final class T9KeyboardCanvasView: UIView {
         let height: CGFloat
         let handedness: HandednessMode
         let needsGlobeKey: Bool
+        let keySpacingScale: Double
+        let elderCareModeEnabled: Bool
     }
 
     private struct LeftSignature: Equatable {
@@ -200,10 +202,12 @@ final class T9KeyboardCanvasView: UIView {
             width: totalW,
             height: totalH,
             handedness: settings.handedness,
-            needsGlobeKey: needsGlobeKey
+            needsGlobeKey: needsGlobeKey,
+            keySpacingScale: settings.keySpacingScale,
+            elderCareModeEnabled: settings.elderCareModeEnabled
         )
         let pad: CGFloat = 5
-        let gap: CGFloat = 5.5
+        let gap: CGFloat = 5.5 * CGFloat(settings.elderCareModeEnabled ? 1 : min(1.25, max(0.75, settings.keySpacingScale)))
         let railWidth: CGFloat = isOneHanded ? 46 : 0
         let hostW = totalW - (isOneHanded ? railWidth + 8 : 0)
         let leftColW = min(64, max(48, hostW * 0.165))

@@ -11,6 +11,8 @@ struct AIWorkbenchSheet: View {
 
     let initialTab: Int
     let initialDraft: String?
+    let initialAction: AIPresetAction?
+    @State private var didPrepareInitialAction = false
 
     @State private var tab = 0
     @State private var feedback: String?
@@ -80,10 +82,12 @@ struct AIWorkbenchSheet: View {
         "再委婉自然一点", "精简到一半字数", "换成正式商务口吻", "译成地道英文", "多给 2 个备选说法"
     ]
 
-    init(initialTab: Int = 0, initialDraft: String? = nil) {
+    init(initialTab: Int = 0, initialDraft: String? = nil, initialAction: AIPresetAction? = nil) {
         self.initialTab = initialTab
         self.initialDraft = initialDraft
+        self.initialAction = initialAction
         _tab = State(initialValue: initialTab)
+        _selectedSkillID = State(initialValue: initialAction.map { "builtin:\($0.rawValue)" } ?? "free")
     }
 
     private var activeThreadIndex: Int? {
@@ -272,6 +276,10 @@ struct AIWorkbenchSheet: View {
             }
             .onAppear {
                 loadThreadsIfNeeded()
+                if initialAction != nil && !didPrepareInitialAction {
+                    didPrepareInitialAction = true
+                    startNewThread()
+                }
                 overrideScene = appState.aiConfig.activeScenePersona
                 overrideThinking = appState.aiConfig.thinkingMode
                 if let d = initialDraft, !d.isEmpty {

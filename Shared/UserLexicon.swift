@@ -12,6 +12,11 @@ struct UserWordEntry: Identifiable, Equatable {
     let isPinned: Bool
 }
 
+struct ConfirmedPronunciation: Codable, Equatable {
+    let word: String
+    let pinyin: String
+}
+
 /// 单次学习凭证，供「选错立即退格（⌫）」精准撤销误学词条与误学二元搭配（对齐 WowType undoLearn）。
 struct UserLearnRecord: Equatable {
     let word: String
@@ -23,14 +28,20 @@ struct UserLearnRecord: Equatable {
 final class UserLexicon {
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let dbFileName = "user_dict.sqlite"
+    static let backupRequiredColumns: [String: Set<String>] = [
+        "user_words": ["word", "py", "abbr", "len", "freq", "last_used", "pinned"],
+        "bigrams": ["prev_word", "next_word", "freq", "last_used"]
+    ]
 
     private var db: OpaquePointer?
+    private let databaseURL: URL
     private var singleAbbrStmt: OpaquePointer?
     private var singleT9Stmt: OpaquePointer?
     private var predictNextStmt: OpaquePointer?
     private let queue = DispatchQueue(label: "com.lingxi.userlexicon", qos: .userInitiated)
 
-    init() {
+    init(databaseURL: URL = AppGroup.fileURL(UserLexicon.dbFileName)) {
+        self.databaseURL = databaseURL
         openDatabase()
     }
 
@@ -53,7 +64,7 @@ final class UserLexicon {
     }
 
     private func openDatabase() {
-        let url = AppGroup.fileURL(Self.dbFileName)
+        let url = databaseURL
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let handle else {
@@ -64,6 +75,8 @@ final class UserLexicon {
         self.db = handle
 
         let schema = """
+        PRAGMA mmap_size = 0;
+        PRAGMA cache_size = -512;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS user_words (
@@ -213,6 +226,42 @@ final class UserLexicon {
     }
 
     /// 学习一次上屏选择（包含自造词合并），返回可供退格重选撤回的凭证。
+    func contains(word: String, py: String) -> Bool {
+        queue.sync {
+            guard let db else { return false }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT 1 FROM user_words WHERE word = ? AND py = ? LIMIT 1", -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, word, -1, Self.sqliteTransient)
+            sqlite3_bind_text(stmt, 2, py, -1, Self.sqliteTransient)
+            return sqlite3_step(stmt) == SQLITE_ROW
+        }
+    }
+
+    func savePersonalPronunciation(word: String, py: String) -> Bool {
+        guard LexiconTSVParser.normalizedPersonalPinyin(word: word, pinyin: py) == py else { return false }
+        return queue.sync {
+            guard let db else { return false }
+            let sql = """
+            INSERT INTO user_words (word, py, abbr, t9_abbr, len, freq, last_used, pinned)
+            VALUES (?, ?, ?, ?, ?, 1, ?, 1)
+            ON CONFLICT(word, py) DO UPDATE SET pinned = 1, last_used = excluded.last_used
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+            defer { sqlite3_finalize(stmt) }
+            let syllables = py.split(separator: "'")
+            let abbr = syllables.compactMap(\.first).map(String.init).joined()
+            sqlite3_bind_text(stmt, 1, word, -1, Self.sqliteTransient)
+            sqlite3_bind_text(stmt, 2, py, -1, Self.sqliteTransient)
+            sqlite3_bind_text(stmt, 3, abbr, -1, Self.sqliteTransient)
+            sqlite3_bind_text(stmt, 4, Self.toT9Digits(abbr), -1, Self.sqliteTransient)
+            sqlite3_bind_int(stmt, 5, Int32(syllables.count))
+            sqlite3_bind_double(stmt, 6, Date().timeIntervalSince1970)
+            return sqlite3_step(stmt) == SQLITE_DONE
+        }
+    }
+
     @discardableResult
     func learn(word: String, py: String, prevWord: String? = nil) -> UserLearnRecord? {
         let syllables = py.split(separator: "'").map(String.init)
@@ -554,29 +603,20 @@ final class UserLexicon {
         }
     }
 
-    /// 用备份中的 SQLite 数据整体替换当前词库：关旧连接 → 清理 WAL/SHM 残留 → 原子写盘 → 重开连接。
-    /// 注意：键盘扩展等其他进程的旧连接仍指向被替换前的文件，恢复后需重启键盘才读到新词库。
-    /// - Parameter data: 备份内的 user_dict.sqlite 字节
-    /// - Throws: 写盘失败或重开数据库失败时抛出（调用方据此提示恢复失败）
+    func backupData() throws -> Data {
+        try queue.sync {
+            guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
+            return try SQLiteSnapshot.capture(db)
+        }
+    }
+
+    /// SQLite backup API preserves live connections and includes uncheckpointed WAL data.
     func restore(data: Data) throws {
         try queue.sync {
-            if let db {
-                sqlite3_close(db)
-                self.db = nil
-            }
-            let url = AppGroup.fileURL(Self.dbFileName)
-            // WAL/SHM 残留会在重开后覆盖恢复的数据，必须先清除
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + "-wal"))
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: url.path + "-shm"))
-            try data.write(to: url, options: [.atomic])
-            openDatabase()
-            guard db != nil else {
-                throw NSError(
-                    domain: "com.lingxi.userlexicon",
-                    code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "恢复词库后无法重新打开数据库"]
-                )
-            }
+            guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
+            try SQLiteSnapshot.restore(data, to: db, requiredTables: ["user_words", "bigrams"], requiredColumns: Self.backupRequiredColumns)
+            sqlite3_exec(db, "ALTER TABLE user_words ADD COLUMN t9_abbr TEXT NOT NULL DEFAULT '';", nil, nil, nil)
+            sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_uw_t9 ON user_words (t9_abbr, pinned DESC, freq DESC);", nil, nil, nil)
         }
     }
 }

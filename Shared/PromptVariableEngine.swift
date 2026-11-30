@@ -84,6 +84,12 @@ enum PromptVariableEngine {
         !extractVariables(from: template).isEmpty
     }
 
+    static func missingRequiredFields(template: String, values: [String: String]) -> [String] {
+        extractVariables(from: template).filter {
+            (values[$0.name] ?? $0.initialValue).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.map(\.name)
+    }
+
     /// 渲染动态变量与内置上下文令牌（`{{当前日期}}` / `{{当前时间}}` / `{{当前城市}}` / `{{当前场景}}` / `{{剪贴板}}`）
     static func render(
         template: String,

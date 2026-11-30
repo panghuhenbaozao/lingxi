@@ -7,10 +7,8 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             HomeTestView(onSelectTab: { selectedTab = $0 })
-                .lxToast($appState.globalToastMessage)
-                .lxToast($appState.globalErrorMessage, isError: true)
                 .tabItem {
-                    Label("首页", systemImage: "keyboard")
+                    Label("键盘", systemImage: "keyboard")
                 }
                 .tag(0)
 
@@ -22,13 +20,13 @@ struct ContentView: View {
 
             AISettingsView()
                 .tabItem {
-                    Label("AI", systemImage: "sparkles")
+                    Label("助手", systemImage: "sparkles")
                 }
                 .tag(2)
 
             ClipboardPhrasesView()
                 .tabItem {
-                    Label("剪贴板", systemImage: "doc.on.clipboard")
+                    Label("常用", systemImage: "doc.on.clipboard")
                 }
                 .tag(3)
 
@@ -39,8 +37,8 @@ struct ContentView: View {
                 .tag(4)
         }
         .tint(Color(Design.Palette.accent))
-        // 跟随系统字号；最大辅助字号下卡片会严重变形，上限设为 accessibility3
-        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
+        .lxToast($appState.globalToastMessage)
+        .lxToast($appState.globalErrorMessage, isError: true)
         .onChange(of: selectedTab) { _ in
             appState.reloadSharedThemeAndSettingsIfNeeded()
         }
@@ -52,6 +50,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $appState.showPermissionsCenter) {
             PermissionsCenterSheet()
+                .environmentObject(appState)
+        }
+        .sheet(isPresented: $appState.showConfigurationTransfer) {
+            KeyboardConfigurationTransferView()
                 .environmentObject(appState)
         }
         .sheet(isPresented: $appState.showVoiceTranslator) {
