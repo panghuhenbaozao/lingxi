@@ -2104,9 +2104,9 @@ final class LingxiTests: XCTestCase {
         XCTAssertFalse(VoiceTranslateMode.zhDictation.isTranslationMode)
         XCTAssertFalse(VoiceTranslateMode.enDictation.isTranslationMode)
 
-        // 2. 键盘顶栏新增语音同传主入口按钮
+        // 2. 键盘顶栏保留语音同传左侧入口（v7.1 极简默认隐藏，可在工具栏设置随时开启）
         XCTAssertTrue(ToolbarButtonID.voice.isPrimaryLeftAction)
-        XCTAssertTrue(defaultToolbarLayout.contains(where: { $0.buttonID == .voice && $0.isVisible }))
+        XCTAssertTrue(defaultToolbarLayout.contains(where: { $0.buttonID == .voice }))
     }
 
     func testV540FollowSystemNoPurpleThemeBleedAndAIHistoryPromptPersistence() throws {
@@ -2287,9 +2287,9 @@ final class LingxiTests: XCTestCase {
         let merged = AIClient.mergeSystem(base: "测试提示词", config: AIConfig())
         XCTAssertTrue(merged.contains("严禁使用任何 Markdown 语法"))
 
-        // 3. 截屏识图顶栏按钮与上传后自动删图设置默认开启 + 向后兼容解码
+        // 3. 截屏识图顶栏按钮保留配置位与上传后自动删图设置默认开启 + 向后兼容解码
         XCTAssertTrue(ToolbarButtonID.screenshot.isPrimaryLeftAction)
-        XCTAssertTrue(defaultToolbarLayout.contains(where: { $0.buttonID == .screenshot && $0.isVisible }))
+        XCTAssertTrue(defaultToolbarLayout.contains(where: { $0.buttonID == .screenshot }))
         XCTAssertTrue(LingxiSettings().autoDeleteUploadedScreenshot)
         let legacySettings = try JSONDecoder().decode(LingxiSettings.self, from: Data("{}".utf8))
         XCTAssertTrue(legacySettings.autoDeleteUploadedScreenshot)
@@ -2468,10 +2468,10 @@ final class LingxiTests: XCTestCase {
         XCTAssertTrue(seg.validNextLetters(for: "w", scheme: .quanpin).contains("m"))
         XCTAssertTrue(seg.validNextLetters(for: "z", scheme: .quanpin).contains("d"))
 
-        // 6. 顶栏新增表情符号入口及旧版配置向后兼容
+        // 6. 顶栏保留表情符号入口及旧版配置向后兼容（v7.1 极简默认隐藏，已有用户配置保留）
         XCTAssertTrue(ToolbarButtonID.allCases.contains(.symbols))
         let legacyDecoded = try JSONDecoder().decode(LingxiSettings.self, from: Data("{\"toolbarLayout\":[{\"buttonID\":\"ai\",\"isVisible\":true,\"order\":0}]}".utf8))
-        XCTAssertTrue(legacyDecoded.toolbarLayout.contains(where: { $0.buttonID == .symbols && $0.isVisible }))
+        XCTAssertTrue(legacyDecoded.toolbarLayout.contains(where: { $0.buttonID == .symbols }))
 
         // 7. v5.8.1 关键修复：多音长读音前缀绝不遮蔽短读音精确字（「这」zhe vs zhei、「嗯」en vs eng、「称」chen vs cheng）
         XCTAssertEqual(engine.query(raw: "zhe", settings: settings).candidates.first?.word, "这", "zhe 首选必须是 这，不得被 zhei 前缀遮蔽沉底")

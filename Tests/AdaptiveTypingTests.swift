@@ -365,7 +365,7 @@ final class AdaptiveTypingTests: XCTestCase {
         settings.autoLearnThreshold = 5
         XCTAssertTrue(engine.query(raw: "ji", settings: settings).candidates.contains { $0.word == word && $0.py == "ji" })
         settings.layoutMode = .t9Nine
-        XCTAssertTrue(engine.query(raw: "54", settings: settings).candidates.contains { $0.word == word && $0.py == "ji" })
+        XCTAssertTrue(engine.queryT9(digits: "54", lockedSyllables: [], settings: settings).candidates.contains { $0.word == word && $0.py == "ji" })
     }
 
     func testCorrectedSelectionsAndForgetDoNotRemainInVocabCounts() throws {

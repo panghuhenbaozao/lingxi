@@ -14,16 +14,24 @@ enum SQLiteSnapshot {
 
     static func capture(_ database: OpaquePointer) throws -> Data {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("lingxi_snapshot_\(UUID().uuidString).sqlite")
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { cleanupSQLiteFiles(at: url) }
         var destination: OpaquePointer?
         guard sqlite3_open_v2(url.path, &destination, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
               let opened = destination else {
             if let destination { sqlite3_close_v2(destination) }
             throw SnapshotError.unavailable
         }
-        defer { sqlite3_close_v2(opened) }
+        var closed = false
+        defer {
+            if !closed { sqlite3_close_v2(opened) }
+        }
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
         try copy(from: database, to: opened)
+        // 源库处于 WAL 模式时，backup 会带入 WAL 头文件标记；切换为 DELETE 日志模式并在读取字节前关闭句柄，
+        // 确保导出的单文件快照完全自包含，无需外部 -shm/-wal 即可被只读/读写打开校验。
+        sqlite3_exec(opened, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
+        sqlite3_close_v2(opened)
+        closed = true
         return try Data(contentsOf: url)
     }
 
@@ -35,14 +43,23 @@ enum SQLiteSnapshot {
         try withSource(data, requiredTables: requiredTables, requiredColumns: requiredColumns) { try copy(from: $0, to: database) }
     }
 
+    private static func cleanupSQLiteFiles(at url: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: url)
+        try? fm.removeItem(atPath: url.path + "-wal")
+        try? fm.removeItem(atPath: url.path + "-shm")
+        try? fm.removeItem(atPath: url.path + "-journal")
+    }
+
     private static func withSource<T>(_ data: Data, requiredTables: Set<String>, requiredColumns: [String: Set<String>], body: (OpaquePointer) throws -> T) throws -> T {
         guard data.count >= 100, data.count <= 128 * 1024 * 1024,
               data.starts(with: Data("SQLite format 3\0".utf8)) else { throw SnapshotError.invalid }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("lingxi_restore_\(UUID().uuidString).sqlite")
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        defer { try? FileManager.default.removeItem(at: url) }
+        defer { cleanupSQLiteFiles(at: url) }
         var source: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &source, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let opened = source else {
+        // 对临时副本使用 READWRITE 打开，兼容带有 WAL 头标志的旧快照（READONLY 在无 -shm 伴随文件时会报 SQLITE_CANTOPEN）
+        guard sqlite3_open_v2(url.path, &source, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let opened = source else {
             if let source { sqlite3_close_v2(source) }
             throw SnapshotError.invalid
         }

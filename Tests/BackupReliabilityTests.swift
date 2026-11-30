@@ -66,6 +66,7 @@ final class BackupReliabilityTests: XCTestCase {
         first.learn(word: "恢复前词条", py: "hui'fu'qian'ci'tiao")
         let snapshot = try first.backupData()
         first.learn(word: "恢复后新增", py: "hui'fu'hou'xin'zeng")
+        XCTAssertTrue(first.contains(word: "恢复后新增", py: "hui'fu'hou'xin'zeng"))
         XCTAssertTrue(second.allEntries(limit: 20).contains { $0.word == "恢复后新增" })
         try first.restore(data: snapshot)
         XCTAssertTrue(first.allEntries(limit: 20).contains { $0.word == "恢复前词条" })
