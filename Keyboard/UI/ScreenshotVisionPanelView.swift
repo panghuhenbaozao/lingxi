@@ -680,7 +680,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 return
             }
 
-            let chosenModel = visionResolution.model?.id ?? visionCfg.resolvedVisionModel()
+            let chosenModel = visionResolution.model ?? visionCfg.resolvedVisionModel()
             let supportsNativeVision = visionCfg.isConfigured
                 && ScreenshotOCRService.modelLikelySupportsVision(modelID: chosenModel, provider: visionCfg.provider)
             var acc = ""
@@ -956,7 +956,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             return
         }
         UIPasteboard.general.string = out
-        _ = ClipboardStore.record(out, sourceChangeCount: UIPasteboard.general.changeCount)
+        _ = ClipboardStore.record(out, changeCount: UIPasteboard.general.changeCount)
         copyButton.setTitle("✓已复", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.copyButton.setTitle("复制", for: .normal)
