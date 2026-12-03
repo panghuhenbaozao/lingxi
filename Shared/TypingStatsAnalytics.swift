@@ -31,9 +31,16 @@ struct TypingStatsMetrics: Equatable {
     var deletes = 0
     var corrections = 0
     var glideWords = 0
+    var top1Commits = 0
+    var top2to5Commits = 0
+    var otherRankCommits = 0
+    var resplitCount = 0
+    var quickUndoCount = 0
 
     var averageCharsPerMinute: Double { activeSeconds > 0 ? Double(chars) * 60 / activeSeconds : 0 }
     var deletionRate: Double { chars > 0 ? Double(deletes) / Double(chars) : 0 }
+    var rankedCommits: Int { top1Commits + top2to5Commits + otherRankCommits }
+    var top1HitRate: Double? { rankedCommits > 0 ? Double(top1Commits) / Double(rankedCommits) : nil }
 }
 
 struct TypingStatsPeriodSummary {
@@ -47,6 +54,10 @@ struct TypingStatsPeriodSummary {
     var activeSecondsChange: Double? { change(current.activeSeconds, previous?.activeSeconds) }
     var speedChange: Double? { change(current.averageCharsPerMinute, previous?.averageCharsPerMinute) }
     var deletionRateChange: Double? { change(current.deletionRate, previous?.deletionRate) }
+    var top1HitRateChange: Double? {
+        guard let cur = current.top1HitRate, let prev = previous?.top1HitRate else { return nil }
+        return change(cur, prev)
+    }
 
     private func change(_ current: Double, _ previous: Double?) -> Double? {
         guard let previous, previous > 0 else { return nil }
@@ -174,6 +185,11 @@ struct TypingStatsAnalytics {
             result.deletes += row.stat.deletes
             result.corrections += row.stat.corrections
             result.glideWords += row.stat.glideWords
+            result.top1Commits += row.stat.top1Commits
+            result.top2to5Commits += row.stat.top2to5Commits
+            result.otherRankCommits += row.stat.otherRankCommits
+            result.resplitCount += row.stat.resplitCount
+            result.quickUndoCount += row.stat.quickUndoCount
         }
     }
 

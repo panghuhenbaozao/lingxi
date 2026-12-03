@@ -39,6 +39,12 @@ struct TypingDailyStat: Codable, Equatable {
     var hourlyChars: [Int] = Array(repeating: 0, count: 24)
     var schemeChars: [String: Int] = [:]
     var fastestMinuteChars: Int = 0
+    /// 仅记录候选位次与操作计数，绝不保存任何输入文字
+    var top1Commits: Int = 0
+    var top2to5Commits: Int = 0
+    var otherRankCommits: Int = 0
+    var resplitCount: Int = 0
+    var quickUndoCount: Int = 0
 
     static let maximumCount = 1_000_000_000
     static let knownSchemes: Set<String> = Set(InputScheme.allCases.map(\.rawValue) + ["t9", "english", "other"])
@@ -58,6 +64,11 @@ struct TypingDailyStat: Codable, Equatable {
         hourlyChars = try values.decodeIfPresent([Int].self, forKey: .hourlyChars) ?? Array(repeating: 0, count: 24)
         schemeChars = try values.decodeIfPresent([String: Int].self, forKey: .schemeChars) ?? [:]
         fastestMinuteChars = try values.decodeIfPresent(Int.self, forKey: .fastestMinuteChars) ?? 0
+        top1Commits = try values.decodeIfPresent(Int.self, forKey: .top1Commits) ?? 0
+        top2to5Commits = try values.decodeIfPresent(Int.self, forKey: .top2to5Commits) ?? 0
+        otherRankCommits = try values.decodeIfPresent(Int.self, forKey: .otherRankCommits) ?? 0
+        resplitCount = try values.decodeIfPresent(Int.self, forKey: .resplitCount) ?? 0
+        quickUndoCount = try values.decodeIfPresent(Int.self, forKey: .quickUndoCount) ?? 0
         self = normalized()
     }
 
@@ -70,6 +81,11 @@ struct TypingDailyStat: Codable, Equatable {
         value.corrections = Self.clamped(corrections)
         value.glideWords = Self.clamped(glideWords)
         value.fastestMinuteChars = Self.clamped(fastestMinuteChars)
+        value.top1Commits = Self.clamped(top1Commits)
+        value.top2to5Commits = Self.clamped(top2to5Commits)
+        value.otherRankCommits = Self.clamped(otherRankCommits)
+        value.resplitCount = Self.clamped(resplitCount)
+        value.quickUndoCount = Self.clamped(quickUndoCount)
         value.hourlyChars = Array(hourlyChars.prefix(24)).map(Self.clamped)
         value.hourlyChars += Array(repeating: 0, count: 24 - value.hourlyChars.count)
         value.schemeChars = schemeChars.reduce(into: [:]) { result, pair in
@@ -89,6 +105,11 @@ struct TypingDailyStat: Codable, Equatable {
         result.corrections = max(lhs.corrections, rhs.corrections)
         result.glideWords = max(lhs.glideWords, rhs.glideWords)
         result.fastestMinuteChars = max(lhs.fastestMinuteChars, rhs.fastestMinuteChars)
+        result.top1Commits = max(lhs.top1Commits, rhs.top1Commits)
+        result.top2to5Commits = max(lhs.top2to5Commits, rhs.top2to5Commits)
+        result.otherRankCommits = max(lhs.otherRankCommits, rhs.otherRankCommits)
+        result.resplitCount = max(lhs.resplitCount, rhs.resplitCount)
+        result.quickUndoCount = max(lhs.quickUndoCount, rhs.quickUndoCount)
         result.hourlyChars = zip(lhs.hourlyChars, rhs.hourlyChars).map { max($0.0, $0.1) }
         result.schemeChars = lhs.schemeChars
         for (scheme, count) in rhs.schemeChars {
@@ -324,6 +345,32 @@ final class TypingStatsStore {
     func recordGlideWord(context: TypingStatsRecordingContext, at now: Date = Date()) {
         enqueue(context: context, at: now) { _, stat in
             stat.glideWords = min(TypingDailyStat.maximumCount, stat.glideWords + 1)
+        }
+    }
+
+    /// 记录候选选词位次（0=首选，1...4=2~5位，5+=后续位），绝不记录文字本身。
+    func recordCandidateRank(_ rank: Int, context: TypingStatsRecordingContext, at now: Date = Date()) {
+        guard rank >= 0 else { return }
+        enqueue(context: context, at: now) { _, stat in
+            if rank == 0 {
+                stat.top1Commits = min(TypingDailyStat.maximumCount, stat.top1Commits + 1)
+            } else if rank <= 4 {
+                stat.top2to5Commits = min(TypingDailyStat.maximumCount, stat.top2to5Commits + 1)
+            } else {
+                stat.otherRankCommits = min(TypingDailyStat.maximumCount, stat.otherRankCommits + 1)
+            }
+        }
+    }
+
+    func recordResplit(context: TypingStatsRecordingContext, at now: Date = Date()) {
+        enqueue(context: context, at: now) { _, stat in
+            stat.resplitCount = min(TypingDailyStat.maximumCount, stat.resplitCount + 1)
+        }
+    }
+
+    func recordQuickUndo(context: TypingStatsRecordingContext, at now: Date = Date()) {
+        enqueue(context: context, at: now) { _, stat in
+            stat.quickUndoCount = min(TypingDailyStat.maximumCount, stat.quickUndoCount + 1)
         }
     }
 

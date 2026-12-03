@@ -224,27 +224,141 @@ enum AppGroup {
         return obj
     }
 
-    /// 从 iOS embedded.mobileprovision 二进制 CMS 包中解析 XML plist 并提取 com.apple.security.application-groups。
-    static func parseAppGroupsFromMobileProvisionData(_ data: Data) -> [String] {
-        guard let start = data.range(of: Data("<?xml".utf8)),
+    /// 解析当前包（或键盘扩展对应的宿主主 App）的 embedded.mobileprovision 描述文件。
+    static func currentProvisioningProfile() -> ProvisioningProfileInfo? {
+        if let own = readMobileProvisionProfile(in: Bundle.main.bundleURL) {
+            return own
+        }
+        if let hostURL = parentAppBundleURL() {
+            return readMobileProvisionProfile(in: hostURL)
+        }
+        return nil
+    }
+
+    /// 从 iOS embedded.mobileprovision 二进制 CMS 包中解析 XML plist，提取 App Groups、团队与有效期元数据。
+    static func parseProvisioningProfile(from data: Data) -> ProvisioningProfileInfo? {
+        let startRange = data.range(of: Data("<?xml".utf8)) ?? data.range(of: Data("<plist".utf8))
+        guard let start = startRange,
               let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex) else {
-            return []
+            return nil
         }
         let xmlData = data.subdata(in: start.lowerBound..<end.upperBound)
-        guard let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any],
-              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
-            return []
+        guard let plist = try? PropertyListSerialization.propertyList(from: xmlData, options: [], format: nil) as? [String: Any] else {
+            return nil
         }
-        return groups.sorted { lhs, rhs in
+        let entitlements = plist["Entitlements"] as? [String: Any]
+        let rawGroups = entitlements?["com.apple.security.application-groups"] as? [String] ?? []
+        let sortedGroups = rawGroups.sorted { lhs, rhs in
             lhs.contains("lingxi") && !rhs.contains("lingxi")
         }
+        let name = (plist["Name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let teamName = (plist["TeamName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ProvisioningProfileInfo(
+            appGroups: sortedGroups,
+            profileName: (name?.isEmpty == false) ? name : nil,
+            teamName: (teamName?.isEmpty == false) ? teamName : nil,
+            creationDate: plist["CreationDate"] as? Date,
+            expirationDate: plist["ExpirationDate"] as? Date
+        )
+    }
+
+    /// 从 iOS embedded.mobileprovision 二进制 CMS 包中解析 XML plist 并提取 com.apple.security.application-groups。
+    static func parseAppGroupsFromMobileProvisionData(_ data: Data) -> [String] {
+        parseProvisioningProfile(from: data)?.appGroups ?? []
+    }
+
+    private static func readMobileProvisionProfile(in bundleURL: URL) -> ProvisioningProfileInfo? {
+        let provURL = bundleURL.appendingPathComponent("embedded.mobileprovision")
+        guard let data = try? Data(contentsOf: provURL) else { return nil }
+        return parseProvisioningProfile(from: data)
     }
 
     private static func readMobileProvisionAppGroups(in bundleURL: URL) -> [String] {
-        let provURL = bundleURL.appendingPathComponent("embedded.mobileprovision")
-        guard let data = try? Data(contentsOf: provURL) else { return [] }
-        return parseAppGroupsFromMobileProvisionData(data)
+        readMobileProvisionProfile(in: bundleURL)?.appGroups ?? []
+    }
+}
+
+/// 个人签名与描述文件健康状态元数据（纯本机解析 embedded.mobileprovision，不联网、不上传）。
+public struct ProvisioningProfileInfo: Equatable {
+    public enum HealthLevel: String, Equatable {
+        case healthy
+        case expiringSoon
+        case expired
+        case unknown
+
+        public var badgeTitle: String {
+            switch self {
+            case .healthy: return "签名有效"
+            case .expiringSoon: return "即将到期"
+            case .expired: return "已过期"
+            case .unknown: return "未检出描述文件"
+            }
+        }
+    }
+
+    public let appGroups: [String]
+    public let profileName: String?
+    public let teamName: String?
+    public let creationDate: Date?
+    public let expirationDate: Date?
+
+    public init(
+        appGroups: [String],
+        profileName: String?,
+        teamName: String?,
+        creationDate: Date?,
+        expirationDate: Date?
+    ) {
+        self.appGroups = appGroups
+        self.profileName = profileName
+        self.teamName = teamName
+        self.creationDate = creationDate
+        self.expirationDate = expirationDate
+    }
+
+    /// 免费个人 Apple ID 侧载证书有效期通常为 7 天（留出 1.5 天时区与签发窗口容差）。
+    public var isLikelyFreePersonalSigning: Bool {
+        guard let created = creationDate, let expires = expirationDate else { return false }
+        let lifespan = expires.timeIntervalSince(created)
+        return lifespan > 0 && lifespan <= 8.5 * 86_400
+    }
+
+    public func remainingInterval(from now: Date = Date()) -> TimeInterval? {
+        expirationDate.map { $0.timeIntervalSince(now) }
+    }
+
+    public func remainingDays(from now: Date = Date()) -> Int? {
+        guard let interval = remainingInterval(from: now) else { return nil }
+        if interval <= 0 { return 0 }
+        return Int(floor(interval / 86_400))
+    }
+
+    public func remainingHours(from now: Date = Date()) -> Int? {
+        guard let interval = remainingInterval(from: now) else { return nil }
+        if interval <= 0 { return 0 }
+        return Int(ceil(interval / 3_600))
+    }
+
+    public func healthLevel(from now: Date = Date()) -> HealthLevel {
+        guard let interval = remainingInterval(from: now) else { return .unknown }
+        if interval <= 0 { return .expired }
+        if interval <= 48 * 3_600 { return .expiringSoon }
+        return .healthy
+    }
+
+    public func remainingSummary(from now: Date = Date()) -> String {
+        guard let interval = remainingInterval(from: now) else { return "未检出到期时间" }
+        if interval <= 0 { return "已过期，请先备份再续签" }
+        let hours = Int(ceil(interval / 3_600))
+        if hours < 24 {
+            return "剩余约 \(max(1, hours)) 小时"
+        }
+        let days = Int(floor(interval / 86_400))
+        let remHours = Int(floor((interval.truncatingRemainder(dividingBy: 86_400)) / 3_600))
+        if remHours > 0 && days < 14 {
+            return "剩余 \(days) 天 \(remHours) 小时"
+        }
+        return "剩余 \(days) 天"
     }
 }
 

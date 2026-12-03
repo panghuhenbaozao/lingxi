@@ -415,4 +415,67 @@ final class TypingStatsAnalyticsTests: XCTestCase {
         let t9Ctx = TypingStatsRecordingContext(settings: settings, isSecureField: false)
         XCTAssertEqual(t9Ctx.scheme, "t9")
     }
+
+    func testQualityMetricsAreZeroForLegacyDataPrivacyGatedMergedAndAggregated() throws {
+        // 1. 旧版 JSON 解码新增质量指标默认为 0
+        let legacy = try JSONDecoder().decode(TypingDailyStat.self, from: Data(#"{"chars":20,"activeSeconds":10}"#.utf8))
+        XCTAssertEqual(legacy.top1Commits, 0)
+        XCTAssertEqual(legacy.top2to5Commits, 0)
+        XCTAssertEqual(legacy.otherRankCommits, 0)
+        XCTAssertEqual(legacy.resplitCount, 0)
+        XCTAssertEqual(legacy.quickUndoCount, 0)
+
+        // 2. 隐私场景（无痕/密码框/关闭统计）绝不记录质量计数
+        withStore { store in
+            let blocked = [
+                TypingStatsRecordingContext(enabled: false, isIncognito: false, isSecureField: false, scheme: "quanpin"),
+                TypingStatsRecordingContext(enabled: true, isIncognito: true, isSecureField: false, scheme: "quanpin"),
+                TypingStatsRecordingContext(enabled: true, isIncognito: false, isSecureField: true, scheme: "quanpin")
+            ]
+            for ctx in blocked {
+                store.recordCandidateRank(0, context: ctx, at: date())
+                store.recordResplit(context: ctx, at: date())
+                store.recordQuickUndo(context: ctx, at: date())
+            }
+            XCTAssertTrue(store.snapshot().days.isEmpty)
+
+            // 3. 正常场景精确分桶与首选命中率汇总
+            store.recordCandidateRank(0, context: allowed, at: date(2))
+            store.recordCandidateRank(0, context: allowed, at: date(2))
+            store.recordCandidateRank(0, context: allowed, at: date(2))
+            store.recordCandidateRank(2, context: allowed, at: date(2))
+            store.recordCandidateRank(7, context: allowed, at: date(2))
+            store.recordResplit(context: allowed, at: date(2))
+            store.recordQuickUndo(context: allowed, at: date(2))
+
+            let stat = try XCTUnwrap(store.snapshot().days["2026-12-02"])
+            XCTAssertEqual(stat.top1Commits, 3)
+            XCTAssertEqual(stat.top2to5Commits, 1)
+            XCTAssertEqual(stat.otherRankCommits, 1)
+            XCTAssertEqual(stat.resplitCount, 1)
+            XCTAssertEqual(stat.quickUndoCount, 1)
+
+            // 4. 合并取逐项最大值
+            var incoming = TypingDailyStat(chars: 10, activeSeconds: 5)
+            incoming.top1Commits = 4
+            incoming.top2to5Commits = 1
+            incoming.otherRankCommits = 0
+            incoming.resplitCount = 2
+            incoming.quickUndoCount = 1
+            let merged = stat.merging(incoming)
+            XCTAssertEqual(merged.top1Commits, 4)
+            XCTAssertEqual(merged.top2to5Commits, 1)
+            XCTAssertEqual(merged.otherRankCommits, 1)
+            XCTAssertEqual(merged.resplitCount, 2)
+            XCTAssertEqual(merged.quickUndoCount, 1)
+
+            // 5. Analytics 首选命中率计算（3 / 5 = 0.6）
+            let analytics = TypingStatsAnalytics(snapshot: store.snapshot(), calendar: calendar, now: date(2))
+            let summary = analytics.summary(period: .day, anchor: date(2))
+            XCTAssertEqual(summary.current.rankedCommits, 5)
+            XCTAssertEqual(summary.current.top1HitRate ?? -1, 0.6, accuracy: 0.0001)
+            XCTAssertEqual(summary.current.resplitCount, 1)
+            XCTAssertEqual(summary.current.quickUndoCount, 1)
+        }
+    }
 }

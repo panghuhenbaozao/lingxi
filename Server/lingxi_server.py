@@ -41,6 +41,7 @@ SCHEMA_PATH = SERVER_DIR / "schema.sql"
 DASHBOARD_HTML_PATH = SERVER_DIR / "dashboard.html"
 DEFAULT_DB_PATH = SERVER_DIR / "lingxi_cloud.sqlite3"
 
+SERVER_VERSION = "5.2.0"
 PBKDF2_ITERATIONS = 100_000
 ACCESS_TOKEN_TTL_SECONDS = 3600 * 24
 REFRESH_TOKEN_TTL_SECONDS = 3600 * 24 * 30
@@ -2233,7 +2234,7 @@ class LingxiDatabase:
             ]
 
             return {
-                "version": "4.0.0",
+                "version": SERVER_VERSION,
                 "stats": {
                     "users": int(u_cnt),
                     "optedInUsers": int(opt_cnt),
@@ -2457,8 +2458,18 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         return True, bool(provided and hmac.compare_digest(provided, expected))
 
     def _require_admin_if_configured(self) -> bool:
+        """管理接口默认 fail-closed：未配置 LINGXI_ADMIN_TOKEN 返回 503（除非显式启用本地开发开关），配置后令牌不匹配返回 401。"""
         configured, authorized = self._is_admin_authorized()
-        if configured and not authorized:
+        if not configured:
+            if getattr(self.server, "allow_insecure_local_admin", False):
+                return True
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "ADMIN_NOT_CONFIGURED",
+                "管理接口已启用 fail-closed 保护，请先配置环境变量 LINGXI_ADMIN_TOKEN",
+            )
+            return False
+        if not authorized:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "ADMIN_AUTH_REQUIRED", "管理接口已开启管理员保护，请提供 X-Admin-Token")
             return False
         return True
@@ -2518,8 +2529,16 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, overview)
                 return
 
-            if path == "/api/v1/health":
-                self._send_json(HTTPStatus.OK, self.db.server_stats())
+            if path in ("/api/v1/health", "/v1/health"):
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "status": "ok",
+                        "service": "lingxi-cloud-backend",
+                        "version": SERVER_VERSION,
+                    },
+                )
                 return
 
             # 2. M4 词库社区 TSV 词包订阅接口与可持续发展状态接口
@@ -2528,16 +2547,15 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/v1/sustainability/status":
-                stats = self.db.server_stats()
                 self._send_json(
                     HTTPStatus.OK,
                     {
+                        "version": SERVER_VERSION,
                         "openCoreLicense": "MIT Permanent Open-Core",
                         "e2eeProtocol": "LXE2 / LXE1 (PBKDF2 + ChaCha20-Poly1305 / AES-256-GCM)",
                         "syncTransports": ["local_noop", "lan_p2p", "e2ee_cloud"],
                         "tiers": ["free", "self_hosted", "pro", "enterprise"],
                         "communityPacks": len(self.db.list_community_packs()),
-                        "serverStats": stats,
                     },
                 )
                 return
@@ -2928,7 +2946,13 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", str(exc))
 
 
-def create_server(host: str, port: int, db_path: Path, quiet: bool = False) -> ThreadingHTTPServer:
+def create_server(
+    host: str,
+    port: int,
+    db_path: Path,
+    quiet: bool = False,
+    allow_insecure_local_admin: bool = False,
+) -> ThreadingHTTPServer:
     db = LingxiDatabase(db_path)
 
     class BoundHandler(LingxiHTTPRequestHandler):
@@ -2937,6 +2961,7 @@ def create_server(host: str, port: int, db_path: Path, quiet: bool = False) -> T
     BoundHandler.db = db
     httpd = ThreadingHTTPServer((host, port), BoundHandler)
     setattr(httpd, "quiet_logs", quiet)
+    setattr(httpd, "allow_insecure_local_admin", bool(allow_insecure_local_admin and host in ("127.0.0.1", "localhost")))
     return httpd
 
 
@@ -2963,9 +2988,10 @@ def run_self_test() -> None:
                 return err.code, json.loads(err.read().decode("utf-8"))
 
         try:
-            # 1. 健康检查与 Web 控制台看板可访问性
+            # 1. 健康检查（最小化公开字段，不泄漏用户/同步计数）与 Web 控制台看板可访问性
             code, health = request_json("GET", "/api/v1/health")
-            assert code == 200 and health["status"] == "ok"
+            assert code == 200 and health["status"] == "ok" and health["version"] == SERVER_VERSION
+            assert "users" not in health and "syncRecords" not in health, f"Health must not expose private counts: {health}"
             with urllib.request.urlopen(base_url + "/dashboard", timeout=5) as dash_resp:
                 dash_html = dash_resp.read().decode("utf-8")
                 assert dash_resp.status == 200 and "跨设备实时剪贴板接力" in dash_html
@@ -3113,36 +3139,50 @@ def run_self_test() -> None:
             )
             assert code == 200 and consent_res["granted"] is True
 
-            # 10. B 端企业 API 接入、Scope 校验、计费与 180 天审计流水
-            code, b2b_client = request_json("POST", "/api/v1/b2b/clients", {"org": "灵犀企业分析伙伴", "scopes": "profile:read,aggregate:read"})
-            assert code == 201 and b2b_client["serviceKey"].startswith("lxb_live_")
-            code, b2b_agg = request_json(
-                "GET",
-                "/api/v1/b2b/aggregate-profiles",
-                headers={"X-Service-Key": b2b_client["serviceKey"]},
-            )
-            assert code == 200 and b2b_agg["auditLogged"] is True and b2b_agg["optedInCohortSize"] >= 1
-
-            code, exported = request_json("GET", "/api/v1/compliance/export", headers=bearer)
-            assert code == 200 and exported["format"] == "LINGXI-GDPR-PORTABLE-EXPORT"
-            assert len(exported["consentAuditTrail"]) >= 1
-            assert lex_res["profile"]["domainAffinity"].get("topTerms") == [], "Zero-knowledge: topTerms must not persist plaintext words"
-
-            # 11. 管理端令牌门禁与 Apple 硬件密钥 ECDSA 签名登录校验
+            # 10 & 11. 管理端 fail-closed 门禁（未配置 503 -> 配置后无令牌 401 -> 携带令牌 200/201）+ B 端企业 API 审计
             prev_admin_token = os.environ.get("LINGXI_ADMIN_TOKEN")
-            os.environ["LINGXI_ADMIN_TOKEN"] = "selftest-admin-secret"
+            os.environ.pop("LINGXI_ADMIN_TOKEN", None)
             try:
+                code_503, err_503 = request_json("GET", "/api/v1/dashboard/overview")
+                assert code_503 == 503 and err_503.get("error", {}).get("code") == "ADMIN_NOT_CONFIGURED", (
+                    f"Admin overview must fail-closed with 503 when unset, got {code_503}: {err_503}"
+                )
+                code_b2b_503, _ = request_json("POST", "/api/v1/b2b/clients", {"org": "未配置令牌测试"})
+                assert code_b2b_503 == 503, f"B2B client creation must fail-closed with 503 when unset, got {code_b2b_503}"
+
+                os.environ["LINGXI_ADMIN_TOKEN"] = "selftest-admin-secret"
+                admin_hdr = {"X-Admin-Token": "selftest-admin-secret"}
+
                 code_unauth, _ = request_json("GET", "/api/v1/dashboard/overview")
                 assert code_unauth == 401, f"Admin overview must return 401 when LINGXI_ADMIN_TOKEN is set, got {code_unauth}"
-                code_auth, ov = request_json("GET", "/api/v1/dashboard/overview", headers={"X-Admin-Token": "selftest-admin-secret"})
-                assert code_auth == 200 and "stats" in ov
+                code_auth, ov = request_json("GET", "/api/v1/dashboard/overview", headers=admin_hdr)
+                assert code_auth == 200 and "stats" in ov and ov["version"] == SERVER_VERSION
                 code_b2b_block, _ = request_json("POST", "/api/v1/b2b/clients", {"org": "未授权测试"})
                 assert code_b2b_block == 401, f"B2B client creation must require admin token when configured, got {code_b2b_block}"
+
+                code, b2b_client = request_json(
+                    "POST",
+                    "/api/v1/b2b/clients",
+                    {"org": "灵犀企业分析伙伴", "scopes": "profile:read,aggregate:read"},
+                    headers=admin_hdr,
+                )
+                assert code == 201 and b2b_client["serviceKey"].startswith("lxb_live_")
+                code, b2b_agg = request_json(
+                    "GET",
+                    "/api/v1/b2b/aggregate-profiles",
+                    headers={"X-Service-Key": b2b_client["serviceKey"]},
+                )
+                assert code == 200 and b2b_agg["auditLogged"] is True and b2b_agg["optedInCohortSize"] >= 1
             finally:
                 if prev_admin_token is None:
                     os.environ.pop("LINGXI_ADMIN_TOKEN", None)
                 else:
                     os.environ["LINGXI_ADMIN_TOKEN"] = prev_admin_token
+
+            code, exported = request_json("GET", "/api/v1/compliance/export", headers=bearer)
+            assert code == 200 and exported["format"] == "LINGXI-GDPR-PORTABLE-EXPORT"
+            assert len(exported["consentAuditTrail"]) >= 1
+            assert lex_res["profile"]["domainAffinity"].get("topTerms") == [], "Zero-knowledge: topTerms must not persist plaintext words"
 
             # 未签名 / 缺少公钥的硬件登录必须被拒绝（防止串号与认证绕过）
             code_hw_bad, _ = request_json(
@@ -3242,6 +3282,11 @@ def main() -> None:
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="SQLite 数据库文件路径")
     parser.add_argument("--self-test", action="store_true", help="运行端到端全链路自检测试并退出")
     parser.add_argument("--backup-drill", action="store_true", help="执行 L5 数据库热快照与恢复演练校验")
+    parser.add_argument(
+        "--allow-insecure-local-admin",
+        action="store_true",
+        help="仅限 127.0.0.1/localhost 本地开发：未配置 LINGXI_ADMIN_TOKEN 时允许访问管理接口",
+    )
     args = parser.parse_args()
 
     if args.self_test:
@@ -3255,7 +3300,12 @@ def main() -> None:
         print(f"OK  L5 Backup & Restore Drill Verified: {json.dumps(res, ensure_ascii=False)}")
         return
 
-    httpd = create_server(args.host, args.port, Path(args.db))
+    httpd = create_server(
+        args.host,
+        args.port,
+        Path(args.db),
+        allow_insecure_local_admin=args.allow_insecure_local_admin,
+    )
     lan_ip = detect_lan_ip()
     print(f"灵犀输入法云端服务与 Web 控制台已启动 (DB: {args.db})")
     print(f"  - 本机 Web 控制台: http://127.0.0.1:{args.port}/dashboard")

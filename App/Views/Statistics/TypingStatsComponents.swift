@@ -79,6 +79,16 @@ struct TypingStatsMetricGrid: View {
                      unit: current.chars > 0 ? "%" : "", icon: "delete.left",
                      change: summary.deletionRateChange)
             }
+            if let hitRate = current.top1HitRate {
+                HStack(spacing: 10) {
+                    tile("首选命中率", value: String(format: "%.1f", hitRate * 100),
+                         unit: "%", icon: "target",
+                         change: summary.top1HitRateChange)
+                    tile("快撤 / 改字", value: "\(current.quickUndoCount) / \(current.resplitCount)",
+                         unit: "次", icon: "arrow.uturn.backward",
+                         change: nil)
+                }
+            }
         }
     }
 

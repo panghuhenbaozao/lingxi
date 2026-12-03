@@ -295,13 +295,17 @@ public enum SideloadConfigBridge {
             defer { dummyDst.deallocate() }
             var stream = compression_stream(
                 dst_ptr: dummyDst, dst_size: 0,
-                src_ptr: basePtr.advanced(by: offset), src_size: compressedCount,
+                src_ptr: basePtr.advanced(by: offset), src_size: 0,
                 state: nil
             )
             guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else {
                 return nil
             }
             defer { compression_stream_destroy(&stream) }
+
+            // libcompression 的 compression_stream_init 会重置 src_ptr/src_size，必须在初始化成功后再绑定输入缓冲区。
+            stream.src_ptr = basePtr.advanced(by: offset)
+            stream.src_size = compressedCount
 
             let chunkSize = 64 * 1024
             let chunk = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
@@ -320,7 +324,7 @@ public enum SideloadConfigBridge {
                 if status == COMPRESSION_STATUS_END {
                     return output.isEmpty ? nil : output
                 }
-                if status != COMPRESSION_STATUS_OK {
+                if status != COMPRESSION_STATUS_OK || (produced == 0 && stream.src_size == 0) {
                     return nil
                 }
             }

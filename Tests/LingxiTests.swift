@@ -1221,14 +1221,18 @@ final class LingxiTests: XCTestCase {
         }
         XCTAssertNil(ClipboardStore.pendingBannerItem(), "删除待展示条目后应自动清空 pendingBannerItem")
 
-        // CloudBackendConfig 向后兼容解码（缺少 avatarThemeIndex 时默认为 0，旧版 127.0.0.1:8787 与 workers.dev 自动迁移至中国直连 Cloudflare Pages 节点）
-        let legacyCloudJSON = Data("{\"serverBaseURL\":\"http://127.0.0.1:8787\",\"username\":\"测试用户\"}".utf8)
-        let cfg = try JSONDecoder().decode(CloudBackendConfig.self, from: legacyCloudJSON)
+        // CloudBackendConfig 向后兼容解码：缺少 avatarThemeIndex 时默认为 0；显式自托管 localhost 地址应被保留，空地址与旧版 workers.dev 自动迁移至默认 Cloudflare Pages 节点
+        let localSelfHostJSON = Data("{\"serverBaseURL\":\"http://127.0.0.1:8787\",\"username\":\"测试用户\"}".utf8)
+        let cfg = try JSONDecoder().decode(CloudBackendConfig.self, from: localSelfHostJSON)
         XCTAssertEqual(cfg.username, "测试用户")
         XCTAssertEqual(cfg.avatarThemeIndex, 0)
         XCTAssertFalse(cfg.isLocalOnlyAccount)
-        XCTAssertEqual(cfg.normalizedBaseURL, CloudBackendConfig.defaultCloudServerURL)
+        XCTAssertEqual(cfg.normalizedBaseURL, "http://127.0.0.1:8787")
         XCTAssertEqual(CloudBackendConfig.defaultCloudServerURL, "https://lingxi-ime.pages.dev")
+
+        let emptyServerJSON = Data("{\"serverBaseURL\":\"\",\"username\":\"空地址用户\"}".utf8)
+        let emptyMigrated = try JSONDecoder().decode(CloudBackendConfig.self, from: emptyServerJSON)
+        XCTAssertEqual(emptyMigrated.normalizedBaseURL, CloudBackendConfig.defaultCloudServerURL)
 
         let legacyWorkersJSON = Data("{\"serverBaseURL\":\"https://lingxi-cloud.1455952.workers.dev\",\"username\":\"旧版用户\"}".utf8)
         let migratedCfg = try JSONDecoder().decode(CloudBackendConfig.self, from: legacyWorkersJSON)

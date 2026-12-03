@@ -9,6 +9,7 @@ struct HomeTestView: View {
     @State private var sandboxText = ""
     @State private var clearedText: String?
     @State private var showGuide = false
+    @State private var signingProfile: ProvisioningProfileInfo?
     @FocusState private var isTestingFocused: Bool
 
     private var presetName: String {
@@ -28,6 +29,10 @@ struct HomeTestView: View {
                 VStack(alignment: .leading, spacing: 24) {
                     if let voiceNotice = appState.voiceEngineBannerMessage, !voiceNotice.isEmpty {
                         voiceWarmupBanner(voiceNotice)
+                    }
+                    if let profile = signingProfile,
+                       profile.healthLevel() == .expiringSoon || profile.healthLevel() == .expired {
+                        signingExpiryBanner(profile)
                     }
                     introduction
                     if !appState.isKeyboardEnabled { setupCard }
@@ -60,7 +65,62 @@ struct HomeTestView: View {
                 }
             }
             .sheet(isPresented: $showGuide) { OnboardingGuideView() }
-            .onAppear { appState.reloadSharedThemeAndSettingsIfNeeded() }
+            .onAppear {
+                appState.reloadSharedThemeAndSettingsIfNeeded()
+                let profile = AppGroup.currentProvisioningProfile()
+                signingProfile = profile
+                Task { await SigningReminderService.refreshScheduledRemindersIfEnabled(profile: profile) }
+            }
+        }
+    }
+
+    private func signingExpiryBanner(_ profile: ProvisioningProfileInfo) -> some View {
+        let isExpired = profile.healthLevel() == .expired
+        let tint = isExpired ? Color(Design.Palette.error) : Color(Design.Palette.warning)
+        return LXCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
+                    LXIconTile(
+                        icon: isExpired ? "xmark.seal.fill" : "exclamationmark.triangle.fill",
+                        tint: tint,
+                        size: 32
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(isExpired ? "个人签名已过期" : "个人签名即将到期")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(Design.Palette.ink))
+                        Text("\(profile.remainingSummary()) · 建议先备份资料，续签时保留原 Bundle ID")
+                            .font(.footnote)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack(spacing: 10) {
+                    NavigationLink {
+                        BackupSettingsView()
+                    } label: {
+                        Text("立即备份")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(tint.opacity(0.14), in: Capsule())
+                            .foregroundStyle(tint)
+                    }
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        LocalDiagnosticsView()
+                    } label: {
+                        Text("查看签名详情")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color(Design.Palette.surface), in: Capsule())
+                            .foregroundStyle(Color(Design.Palette.ink))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
     }
 

@@ -154,6 +154,8 @@ targets:
         buildPhase: resources
       - path: Keyboard/Resources/supplement_lexicon.tsv
         buildPhase: resources
+      - path: Tools/data/wowtype/regress.tsv
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lingxi.ime.tests

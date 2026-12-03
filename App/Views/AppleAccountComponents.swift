@@ -618,7 +618,7 @@ struct AppleStyleSignInSheet: View {
         do {
             let res = try await CloudBackendClient.shared.checkServerHealth()
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            let ver = res["version"] as? String ?? "5.1.4"
+            let ver = res["version"] as? String ?? "5.2.0"
             workingStatus = ""
             let route = CloudBackendClient.shared.lastActiveRouteDescription
             cloudProbeState = .online(latencyMs: ms, route: route)

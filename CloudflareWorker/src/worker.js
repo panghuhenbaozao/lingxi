@@ -1,6 +1,6 @@
 import { DASHBOARD_HTML } from "./dashboard.js";
 
-const VERSION = "5.1.4";
+const VERSION = "5.2.0";
 const ACCESS_TTL_SEC = 86400;
 const REFRESH_TTL_SEC = 86400 * 30;
 const PBKDF2_ITERATIONS = 100000;
@@ -277,6 +277,17 @@ function checkAdminAccess(request, env) {
   return { configured: true, authorized: Boolean(provided && eqSafe(provided, expected)) };
 }
 
+function requireAdmin(request, env, actionLabel) {
+  const admin = checkAdminAccess(request, env);
+  if (!admin.configured) {
+    return eres(503, "ADMIN_NOT_CONFIGURED", `${actionLabel}需要服务端先配置 ADMIN_TOKEN 环境变量（已启用 fail-closed 安全保护）`);
+  }
+  if (!admin.authorized) {
+    return eres(401, "ADMIN_AUTH_REQUIRED", `${actionLabel}需要提供有效的管理员 X-Admin-Token`);
+  }
+  return null;
+}
+
 const relayRateBuckets = new Map();
 function checkRelayRateLimit(ip, kind, maxCalls = 45, windowSec = 60) {
   const key = `${kind}:${ip || "unknown"}`;
@@ -528,13 +539,14 @@ export default {
       if (m === "GET" && (path === "/" || path === "/dashboard")) {
         return new Response(DASHBOARD_HTML, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", ...CORS } });
       }
-      if (m === "GET" && (path === "/api/v1/health" || path === "/v1/health")) return jres(await getStats(env));
+      if (m === "GET" && (path === "/api/v1/health" || path === "/v1/health")) {
+        return jres({ ok: true, status: "ok", service: "lingxi-cloud-backend-cf", version: VERSION });
+      }
 
       if (m === "GET" && path === "/api/v1/dashboard/overview") {
-        const admin = checkAdminAccess(request, env);
-        if (admin.configured && !admin.authorized) {
-          return eres(401, "ADMIN_AUTH_REQUIRED", "管理看板已启用管理员保护，请提供有效的 X-Admin-Token");
-        }
+        const denied = requireAdmin(request, env, "访问管理看板");
+        if (denied) return denied;
+        const admin = { authorized: true };
         const [stats, profRes, nsRes, devRes, b2bRes, conRes, audRes, packs] = await Promise.all([
           getStats(env),
           env.DB.prepare("SELECT u.id AS user_id,u.username,u.email,p.* FROM users u LEFT JOIN user_typing_profiles p ON p.user_id=u.id ORDER BY u.last_login_at DESC LIMIT 50").all(),
@@ -630,10 +642,8 @@ export default {
         return jres({ packs: await listPacks(env) });
       }
       if (m === "POST" && path === "/api/v1/community/packs") {
-        const admin = checkAdminAccess(request, env);
-        if (admin.configured && !admin.authorized) {
-          return eres(401, "ADMIN_AUTH_REQUIRED", "发布社区词包需要管理员 X-Admin-Token");
-        }
+        const denied = requireAdmin(request, env, "发布社区词包");
+        if (denied) return denied;
         const b = await rjson(request);
         if (!b.name?.trim() || !b.tsv?.trim()) return eres(400, "BAD_REQUEST", "词包名称与 TSV 不能为空");
         const id = "pack_" + randHex(6);
@@ -643,10 +653,8 @@ export default {
         return jres({ ok: true, id }, 201);
       }
       if (m === "DELETE" && path.startsWith("/api/v1/community/packs/")) {
-        const admin = checkAdminAccess(request, env);
-        if (admin.configured && !admin.authorized) {
-          return eres(401, "ADMIN_AUTH_REQUIRED", "删除社区词包需要管理员 X-Admin-Token");
-        }
+        const denied = requireAdmin(request, env, "删除社区词包");
+        if (denied) return denied;
         const packId = decodeURIComponent(path.slice("/api/v1/community/packs/".length));
         await env.DB.prepare("DELETE FROM community_lexicons WHERE id=?").bind(packId).run();
         return jres({ ok: true, deleted: packId });
@@ -1029,21 +1037,14 @@ export default {
       }
 
       if (m === "GET" && path === "/api/v1/sustainability/status") {
-        const [uCnt, sCnt, pCnt] = await Promise.all([
-          env.DB.prepare("SELECT COUNT(*) AS c FROM users").first(),
-          env.DB.prepare("SELECT COUNT(*) AS c FROM sync_records WHERE tombstone=0").first(),
-          env.DB.prepare("SELECT COUNT(*) AS c FROM community_lexicons").first(),
-        ]);
+        const pCnt = await env.DB.prepare("SELECT COUNT(*) AS c FROM community_lexicons").first();
         return jres({
+          version: VERSION,
           openCoreLicense: "MIT Permanent Open-Core",
           e2eeProtocol: "LXE2 / LXE1 (PBKDF2 + ChaCha20-Poly1305 / AES-256-GCM)",
           syncTransports: ["local_noop", "lan_p2p", "e2ee_cloud"],
           tiers: ["free", "self_hosted", "pro", "enterprise"],
-          communityPacks: Number(pCnt?.c || 0),
-          serverStats: {
-            users: Number(uCnt?.c || 0),
-            syncRecords: Number(sCnt?.c || 0),
-          },
+          communityPacks: BUILTIN_PACKS.length + Number(pCnt?.c || 0),
         });
       }
 
@@ -1097,10 +1098,8 @@ export default {
       }
 
       if (m === "POST" && path === "/api/v1/b2b/clients") {
-        const admin = checkAdminAccess(request, env);
-        if (!admin.configured || !admin.authorized) {
-          return eres(401, "ADMIN_AUTH_REQUIRED", "签发 B 端企业密钥需要配置并携带管理员 X-Admin-Token");
-        }
+        const denied = requireAdmin(request, env, "签发 B 端企业密钥");
+        if (denied) return denied;
         const b = await rjson(request), org = String(b.org || "灵犀企业客户").trim(), scopes = String(b.scopes || "profile:read,aggregate:read");
         const sk = `lxb_live_${randHex(18)}`, pre = sk.slice(0, 14) + "...", id = crypto.randomUUID();
         await env.DB.prepare("INSERT INTO api_clients (id,org,key_hash,key_prefix,scopes,created_at) VALUES (?,?,?,?,?,?)").bind(id, org, await sha256(sk), pre, scopes, nowSec()).run();
@@ -1108,10 +1107,8 @@ export default {
       }
 
       if (m === "POST" && path === "/api/v1/b2b/simulate-query") {
-        const admin = checkAdminAccess(request, env);
-        if (!admin.configured || !admin.authorized) {
-          return eres(401, "ADMIN_AUTH_REQUIRED", "执行 B 端模拟查询需要管理员 X-Admin-Token");
-        }
+        const denied = requireAdmin(request, env, "执行 B 端模拟查询");
+        if (denied) return denied;
         const b = await rjson(request), cid = String(b.clientID || "");
         const cli = await env.DB.prepare("SELECT * FROM api_clients WHERE id=?").bind(cid).first();
         if (!cli) return eres(404, "NOT_FOUND", "企业客户不存在");
@@ -1159,10 +1156,8 @@ export default {
       }
 
       if (m === "POST" && path === "/api/v1/dashboard/seed-demo") {
-        const admin = checkAdminAccess(request, env);
-        if (!admin.configured || !admin.authorized) {
-          return eres(401, "ADMIN_AUTH_REQUIRED", "注入演示数据需要管理员 X-Admin-Token");
-        }
+        const denied = requireAdmin(request, env, "注入演示数据");
+        if (denied) return denied;
         const now = nowSec();
         let d = await env.DB.prepare("SELECT * FROM users WHERE email='demo@lingxi.ime'").first();
         if (!d) {

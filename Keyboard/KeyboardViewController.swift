@@ -2887,6 +2887,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         if !isRepeat, let selUndo = lastSelectionUndo, !selUndo.isExpired {
             lastSelectionUndo = nil
             sessionUndoLearnCount += 1
+            TypingStatsStore.shared.recordQuickUndo(context: typingStatsContext())
             if let rec = selUndo.learnRecord {
                 engine?.userLexicon.undoLearn(rec)
                 learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
@@ -3417,10 +3418,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             }
         }
 
-        commitCandidate(cand)
+        commitCandidate(cand, candidateRank: index)
     }
 
-    private func commitCandidate(_ cand: PinyinCandidate) {
+    private func commitCandidate(_ cand: PinyinCandidate, candidateRank: Int? = 0) {
         isCandidatesExpanded = false
         editingSyllableIndex = nil
         savedSentenceCandidatesBeforeEdit = []
@@ -3431,6 +3432,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             clearAllComposing()
             switchToPanel(.clipboard)
             return
+        }
+        if let rank = candidateRank, cand.source != .smartHelper {
+            TypingStatsStore.shared.recordCandidateRank(rank, context: typingStatsContext())
         }
 
         let prevRaw = rawComposing
@@ -4600,6 +4604,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             savedSentenceCandidatesBeforeEdit = currentCandidates
         }
         editingSyllableIndex = idx
+        TypingStatsStore.shared.recordResplit(context: typingStatsContext())
         let singleList = engine.candidatesForSingleToken(currentTokens[idx], isT9: isUsingT9Layout, settings: settings, limit: 360)
         if !singleList.isEmpty {
             currentCandidates = singleList

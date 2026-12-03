@@ -241,7 +241,9 @@ struct TypingStatsView: View {
         } header: {
             Text("核心指标")
         } footer: {
-            Text(summary.comparisonLabel + "。删除率是删除次数除以字数。")
+            Text(summary.current.rankedCommits > 0
+                 ? summary.comparisonLabel + "。删除率是删除次数除以字数；首选命中率仅统计候选位次，不保存输入文字。"
+                 : summary.comparisonLabel + "。删除率是删除次数除以字数。")
         }
 
         Section {

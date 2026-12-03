@@ -63,7 +63,7 @@ enum KeyboardSettingsPage: String, CaseIterable, Identifiable {
         case .stats: return "字数 打字速度 统计 时长 月报 年报 排行"
         case .sync: return "同步 账号 登录 换机 备份 恢复 导出 加密 局域网 WiFi 云端 词库健康 清理"
         case .vault: return "密码 保险箱 FaceID 面容 安全 身份证 银行卡"
-        case .guide: return "帮助 教程 权限 完全访问 麦克风 相册 设置不生效 个人签名 侧载 AppGroup 配置 交接 诊断"
+        case .guide: return "帮助 教程 权限 完全访问 麦克风 相册 设置不生效 个人签名 侧载 AppGroup 配置 交接 诊断 续签 签名 到期 7天 证书 描述文件"
         }
     }
 
