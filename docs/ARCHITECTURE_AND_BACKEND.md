@@ -17,7 +17,7 @@
 
 ### 1. 彻底清理低频干扰项并迁入主 App
 - 从 [LingxiSettings.swift](file:///D:/Lingxi/Shared/LingxiSettings.swift) 的 `ToolbarButtonID` 与 [TopToolbarView.swift](file:///D:/Lingxi/Keyboard/UI/TopToolbarView.swift) 中彻底移除 **表情 (`emoji`)**、**光标移动 (`edit`)** 以及 **`⋯` 聚合折叠按钮**。
-- 在主 App 的 [ClipboardPhrasesView.swift](file:///D:/Lingxi/App/Views/ClipboardPhrasesView.swift) 中新增第三个分段 **「表情与颜文字」**，支持搜索与一键复制常用 Emoji、颜文字及特殊符号。
+- 在主 App 的 [ClipboardPhrasesView.swift](file:///D:/Lingxi/App/Views/ClipboardPhrasesView.swift)（「常用」页）中提供三个分段 **「剪贴板」「常用短语」「工具」**，整合表情符号、颜文字、速填名片、防丢草稿、跨屏接力与一键脱敏净链。
 
 ### 2. 双簇极简常规态（30pt 黄金胶囊高度）
 - **左主功能簇 (`leftClusterStack`)**：`[✨ 灵犀 AI]` 与 `[💬 译]`。
@@ -51,7 +51,7 @@
 ### 1. 三套 `SyncService` 可插拔实现
 - **`LocalNoopSyncService`**（[SyncInfra.swift](file:///D:/Lingxi/Shared/Services/SyncInfra.swift)）：默认纯本地离线实现。
 - **`LANSyncService`**（[CrossDeviceSyncAndRelay.swift](file:///D:/Lingxi/Shared/Services/CrossDeviceSyncAndRelay.swift)）：M2 局域网同 Wi-Fi 双机直连同步，基于 Apple 原生 `Network.framework` (`NWListener` / `NWConnection`) + 6 位配对码派生的 `ChaCha20-Poly1305` 加密通道，无需经过任何云端服务器。
-- **`CloudBackendClient`**（[CloudBackendClient.swift](file:///D:/Lingxi/Shared/Services/CloudBackendClient.swift)）：M3 零知识 E2EE 云同步，基于 `(lamport_ts, device_id)` 全序 LWW 寄存器合并与 `sync_state` 每设备增量水位线，覆盖 7 大核心命名空间（`settings`, `theme`, `phrases`, `quickPhrases`, `recentEmojis`, `typingStats`, `lexicon`）。
+- **`CloudBackendClient`**（[CloudBackendClient.swift](file:///D:/Lingxi/Shared/Services/CloudBackendClient.swift)）：M3 零知识 E2EE 云同步，基于 `(lamport_ts, device_id)` 全序 LWW 寄存器合并与 `sync_state` 每设备增量水位线，覆盖 10 大核心命名空间（`settings`, `theme`, `phrases`, `quickPhrases`, `recentEmojis`, `typingStats`, `lexicon`, `aiUsage`, `writingLibrary`, `fillCards`）。
 
 ### 2. 纵深五层安全体系 (STRIDE 威胁建模落地)
 - **L1 端侧**：
@@ -61,7 +61,7 @@
 - **L2 密钥学**：
   - `Argon2id/HKDF-SHA256` 派生主密钥，密码永不上传；
   - [SyncCrypto.swift](file:///D:/Lingxi/Shared/Services/SyncCrypto.swift) 同时支持 `ChaCha20-Poly1305` (`sealChaChaPoly` / `openChaChaPoly`) 与 `AES-256-GCM`；
-  - 支持 `POST /api/v1/auth/rotate-key` 密钥轮换与全量重加密事务。
+  - 支持 `POST /api/v1/auth/password/change`（携带 `rotateE2EESalt: true`）进行密码变更、盐值轮换与端侧全量重加密事务。
 - **L3 传输**：
   - `SyncCrypto.signRequest` 生成 `HMAC-SHA256(body‖ts‖nonce)` 请求签名（`X-Lingxi-Timestamp` / `X-Lingxi-Nonce` / `X-Lingxi-Signature`），服务端强制校验 5 分钟防重放窗口。
 - **L4 服务端**：

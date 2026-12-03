@@ -15,6 +15,16 @@
 
 本轮将主 App 调整为「键盘 / 外观 / 助手 / 常用 / 设置」：试打优先、设置可搜索、手感预设可撤销、助手按任务进入、短语支持搜索与编辑。新安装默认只给输入调优建议；已经保存的自动托管与工具栏偏好不覆盖。
 
+### 账号与 AI 服务改造（当前工作区）
+
+- 「设置」顶部是账号头像、昵称和同步状态；其余四个 Tab 的右上角头像也可打开账号页，未登录显示登录入口。
+- 填密钥：**助手 → 添加 AI 服务 → 选服务商 → 粘贴 API Key → 选择模型 → 保存**。地址在表单里直接可见，支持中转和局域网模型。
+- 一个服务可保存多个 Key、勾选多个模型并改显示名。当前 AI 卡片可切换服务和模型；任务、技能或单个对话可单独指定模型。
+- 键盘 AI 面板的「⇄ 服务 · 模型」按钮可原地切换；生成期间禁用切换。隔离沙盒下需先交接配置，键盘的选择不会自动传回 App。
+- 打字统计（第二批）：键盘快捷设置顶部显示「今天 · 本周 · 连续天数」；个人签名隔离时点按即可把统计和 AI 用量带回 App（只含数字）。统计页支持日/周/月/年/全部、趋势、年度热力图、时段、输入方案、个人记录、月度与年度回顾、CSV 导出和按日期清除。
+- AI 用量与余额：按服务、模型、任务查看调用次数、Token 与参考费用；可设总预算和单个服务预算；DeepSeek 官方地址和 OpenRouter 可查询余额或额度，中转地址不查询。详见 [第二批验收记录](docs/STATISTICS_ACCOUNTING_VALIDATION.md)。
+- 本地仅执行静态检查与 Python 回归。Swift 编译、XCTest、签名安装和真机视觉尚待验证，不能把现有 IPA 当成本次产物。详见 [第一批验收记录](docs/AI_SERVICES_VALIDATION.md)。
+
 ### 个人证书的可用路径
 
 - 工程仍为一个主 App + 一个键盘扩展，不新增签名 App ID，不要求付费开发团队才能使用基础离线输入。
@@ -22,7 +32,7 @@
 - 当前签名提供可用 App Group 时直接共享设置；没有共享目录时，进入 App 的「配置交接」。复制本机配置后，90 秒内在键盘快捷设置中使用系统粘贴按钮接收，再返回 App 确认。也可以复制接收回执手动确认。
 - 本机交接无需登录和联网，但跨沙盒粘贴需要完全访问。口令可能含密钥，不要发到聊天或分享给别人。
 - 只有收到匹配回执才显示「键盘已确认接收」；复制成功、未知权限和真正接收分开显示。App 修改后需重新传递，键盘内调整可直接作用于自身。
-- 交接合并设置、主题/背景、模型配置、短语、常用语、名片及最多最近 40 篇记忆笔记，不自动删除键盘已有资料，不通过口令传递普通剪贴板历史与统计。
+- 交接携带全部 AI 服务及密钥，AI 服务列表以 App 为准，整体替换键盘里的服务；设置、主题/背景、短语、常用语、名片及最多最近 40 篇记忆笔记继续合并，不删除键盘已有的其他资料。不通过配置口令传递普通剪贴板历史与统计。
 - 证书有效期、安装是否被系统接受、续签和设备信任由签名工具与 iOS 管理。重签尽量保留 Bundle ID，卸载或换标识前备份。
 
 构建流程增加 `Tools/verify_ipa.py`，检查双目标、版本/回调、可执行文件和离线资源。**它不验证证书或真机安装。** 真实键盘手感、语音限制、签名后运行以及 Swift 编译仍需要 macOS/Xcode 与实际 iPhone 验证。
@@ -51,15 +61,15 @@
   - **单位换算与极客工具**：`v+3d`/`v-7d`/`vmingtian` 相对日期、`v180cm`/`v65kg`/`v38c`/`v10km`/`v100ping`/`v1.5gb` 精准换算、`vts` 时间戳、`vuuid` 随机 UUID。
 - **✨ 选区原地包裹与大小写转换 + ⏳ 验证码 15 分钟阅后即焚 + 剪贴板多选拼段上屏 + 👴 长辈大字关怀模式**：选中文字后顶栏 0ms 一键套 `「」`/`《》`/`（）`/`“”`/`**粗**` 或切换 `Aa` 大小写；未置顶验证码超时自动清理，键盘支持多选碎片一键拼段上屏；1 键开启 22pt 超大字长辈关怀与选词轻声语音播报（关闭自动还原原配置）。
 - **🎙️ 0ms 离线口述去口水清洗器 (`VoiceTranscriptCleaner`)**：自动折叠口误自纠、清理语境安全填充词并做盘古排版，支持红绿 Diff 对照。
-- **🕶 全局无痕隐私模式 & 6 项系统级 Siri / 快捷指令 (`AppIntents`)**：开启后键盘顶栏常驻醒目 **`🕶 无痕`** 徽标（1 点即退），期间零学习、零统计、零草稿留底、零剪贴板留痕、零 AI 历史落盘。
+- **🕶 全局无痕隐私模式 & 7 项系统级 Siri / 快捷指令 (`AppIntents`)**：开启后键盘顶栏常驻醒目 **`🕶 无痕`** 徽标（1 点即退），期间零学习、零统计、零草稿留底、零剪贴板留痕、零 AI 历史落盘。
 
 ### 3. Hamster 仓式触控交互 + 表情语义快筛 + 16 键专业文本编辑台
-- **18 种仓式按键上下划动动作命令 (`#command`)**：支持 `#paste`、`#copy`、`#undo`、`#selectAll`、`#moveLeft/Right`、`#traditional`、`#incognito`、`#ai`、`#ai3v`、`#lint`、`#mask` 等划动动作及 12 组成对括号智能入内/越过/连删 (`PairedBracketHelper`)。
+- **18 种仓式按键上下划动动作命令 (`#command`)**：支持 `#firstChar`、`#lastChar`、`#paste`、`#undo`、`#clear`、`#cursorLeft`、`#cursorRight`、`#toggleLang`、`#toggleTrad`、`#aiPanel`、`#aiPolish`、`#ai3v`、`#lintFix`、`#translate`、`#date`、`#time`、`#newline`、`#incognito` 等划动动作及 12 组成对括号智能入内/越过/连删 (`PairedBracketHelper`)。
 - **16 键专业光标与排版编辑台 (`TextEditingPadView`)**：十字方向键、行首/行尾、向后/向前删、按词删、撤销、隐私安全粘贴、一键离线排版、一键离线脱敏、简繁切换。
 - **270+ 词条 Emoji 实时联想 + 语义快筛栏**：全拼/双拼/九键/五笔均支持句尾词 Emoji 联想，键盘表情面板新增 **全部 / 情绪 / 手势 / 职场 / 美食 / 祝福 / 动物** 一键快筛条。
 
-### 4. 三协议流式 AI 写作中枢（Obsidian 风格双链自学习记忆库 + AI 全权托管 + 10 大专业工作室）
-- **🕸️ Obsidian 风格「LLM Wiki」双链自学习记忆库与 AI 全权托管 (`AICognitiveMemoryDB` + `ObsidianMemoryVaultEngine` + `AIAutopilotController` + `ObsidianVaultGraphView`)**：参考 Obsidian + Zettelkasten + A-MEM 架构，在主 App 与键盘扩展共享的本地加密 SQLite 库（`ai_cognitive_memory.sqlite`）中持久化原子常青笔记（`index / wiki / persona / habits / inbox`）、双向 `[[Wikilinks]]` 知识图谱与 `log.md` 演化日志；使用你填写的任意大模型 API 自动将打字习惯、高频词汇、对话偏好与自述拆解为带 YAML Frontmatter 的双链笔记（并可在日常采纳 AI 输出后静默自进化），每次 AI 调用实时执行 **2-Hop 图谱 Graph-RAG 按需召回 + Ebbinghaus 记忆强化**，支持交互式关系图谱点选跳转与一键导出 Obsidian `.md` 整库；同时在 26 项安全打字功能白名单内全权托管自动开启纠错、动态热区、盘古空格、草稿防丢与易混模糊音（全透明审计、支持 1 键撤回，密码框与无痕模式零入库）。
+### 4. 三协议流式 AI 写作中枢（Obsidian 风格双链自学习记忆库 + AI 调优托管 + 10 大专业工作室）
+- **🕸️ Obsidian 风格「LLM Wiki」双链自学习记忆库与 AI 调优托管 (`AICognitiveMemoryDB` + `ObsidianMemoryVaultEngine` + `AIAutopilotController` + `ObsidianVaultGraphView`)**：参考 Obsidian + Zettelkasten + A-MEM 架构，在主 App 与键盘扩展共享的受 iOS 系统文件保护（`completeUntilFirstUserAuthentication`）本地 SQLite 库（`ai_cognitive_memory.sqlite`）中持久化原子常青笔记（`index / wiki / persona / habits / inbox`）、双向 `[[Wikilinks]]` 知识图谱与 `log.md` 演化日志；使用你填写的任意大模型 API 自动将打字习惯、高频词汇、对话偏好与自述拆解为带 YAML Frontmatter 的双链笔记（并可在日常采纳 AI 输出后静默自进化），每次 AI 调用实时执行 **2-Hop 图谱 Graph-RAG 按需召回 + Ebbinghaus 记忆强化**，支持交互式关系图谱点选跳转与一键导出 Obsidian `.md` 整库；同时在 26 项安全打字功能白名单内提供建议（默认 `.suggest`）或用户授权后的全权托管调优（全透明审计、支持 1 键撤回，密码框与无痕模式零入库）。
 - **三协议原生直连 + 自动容灾切换 + 隐私脱敏护盾**：支持 **Google Gemini**（`store=false`）、**OpenAI 兼容接口**（DeepSeek / Qwen / OpenAI / 反代）与 **Anthropic Claude** 原生协议；支持 402/429/5xx 零正文瞬时自动切备用档案，发往外部模型前自动脱敏手机号/身份证/银行卡/密钥并流式无感还原。
 - **10 大 AI 专业工作室**：
   - **多话题富文本工作台 (`AIWorkbenchSheet`)**：Cherry Studio 级原生 Markdown 渲染（标题、要点、引用、带一键复制的围栏代码块）+ 策略参谋 + 模型盲测竞技场。
@@ -89,7 +99,7 @@ python3 Server/lingxi_server.py --backup-drill
 ### 方式 A：GitHub Actions 云端打包 `.ipa`（Windows + SideStore / AltStore 侧载）
 
 1. 将本 `Lingxi` 目录推送到你的 GitHub 仓库（私有或公开均可）。
-2. 打开仓库 **Actions -> Build & Test Lingxi iOS IPA**，点击 **Run workflow**（`push` 也会自动触发）。
+2. 打开仓库 **Actions -> Build & Test Lingxi iOS IPA**，点击 **Run workflow**（`main`、`master` 和 `feat/**` 的 `push` 也会自动触发；只有主分支更新 Release）。
 3. macOS runner 会先跑完 `Tools/verify_swift_integrity.py`、`Tools/engine_prototype.py`（92/92 + 66/66 WowType 官方回归集）与 Xcode `LingxiTests` 全量单元测试，随后上传 `Lingxi-unsigned-ipa`。
 4. 下载并通过 **SideStore / AltStore** 安装到 iPhone；[AppGroup.swift](Shared/AppGroup.swift) 已内置适配侧载生成的 `ALTAppGroups`（全工程严格维持 2 个 App ID，兼容免费 Apple ID 3 App ID 上限）。
 
