@@ -4123,22 +4123,20 @@ final class LingxiTests: XCTestCase {
 
         let initial = Data(#"{"safe":true}"#.utf8)
         try initial.write(to: url, options: .atomic)
-        let source = SnapshotSyncSource(namespace: .settings, fileName: tempFile, key: "snapshot")
+        let source = SnapshotSyncSource(entries: [.init(namespace: .settings, fileName: tempFile)])
         let fakeLXE1 = SyncChange(
             namespace: .settings,
-            key: "snapshot",
-            payload: Data("LXE1".utf8) + Data(repeating: 0xAB, count: 40),
+            key: "main",
+            ciphertext: Data("LXE1".utf8) + Data(repeating: 0xAB, count: 40),
             lamportTS: 99,
-            deviceID: "remote",
-            updatedAt: Int(Date().timeIntervalSince1970)
+            deviceID: "remote"
         )
         let fakeLXE2 = SyncChange(
             namespace: .settings,
-            key: "snapshot",
-            payload: Data("LXE2".utf8) + Data(repeating: 0xCD, count: 40),
+            key: "main",
+            ciphertext: Data("LXE2".utf8) + Data(repeating: 0xCD, count: 40),
             lamportTS: 100,
-            deviceID: "remote",
-            updatedAt: Int(Date().timeIntervalSince1970)
+            deviceID: "remote"
         )
         XCTAssertEqual(source.apply([fakeLXE1, fakeLXE2]), 0, "原始 LXE1/LXE2 密文绝不能直接覆写本地明文配置")
         XCTAssertEqual(try Data(contentsOf: url), initial)

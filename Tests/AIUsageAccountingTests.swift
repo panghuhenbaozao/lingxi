@@ -226,11 +226,18 @@ final class AIUsageAccountingTests: XCTestCase {
         let cost = AICostEstimator.estimateUSD(for: huge)
         XCTAssertTrue(cost.isFinite && cost > 0)
 
-        var totals = AIUsageTotals(calls: Int.max - 1, tokens: Int.max - 1, inputChars: Int.max - 1,
-                                   outputChars: Int.max - 1, thoughtChars: Int.max - 1, costUSD: 1.0)
+        var totals = AIUsageTotals()
+        totals.calls = AIUsageTotals.maximum - 1
+        totals.tokens = AIUsageTotals.maximum - 1
+        totals.inputChars = AIUsageTotals.maximum - 1
+        totals.outputChars = AIUsageTotals.maximum - 1
+        totals.thoughtChars = AIUsageTotals.maximum - 1
+        totals.costMicroUSD = AIUsageTotals.maximum - 1
         totals.add(huge)
-        XCTAssertEqual(totals.calls, Int.max)
-        XCTAssertEqual(totals.tokens, Int.max)
+        XCTAssertEqual(totals.calls, AIUsageTotals.maximum)
+        XCTAssertEqual(totals.tokens, AIUsageTotals.maximum)
+        XCTAssertEqual(totals.inputChars, AIUsageTotals.maximum)
+        XCTAssertEqual(totals.costMicroUSD, AIUsageTotals.maximum)
     }
 
     func testSameSecondPostClearEntryPreservedBySubSecondTimestamp() {
