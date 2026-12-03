@@ -409,7 +409,11 @@ final class PinyinEngine {
                     fuzzyAlts.append(String(syl.dropLast(2)) + finA)
                 }
             }
+            // 保护单音节歧义精确多字词（如 xian -> 索引 3 的「西安」），避免在不同 limit 下被兜底单字挤出 Top-5
             var insertPos = min(3, out.count)
+            while insertPos < out.count && out[insertPos].isExact && out[insertPos].word.count >= 2 {
+                insertPos += 1
+            }
             var existingWords = Set(out.map(\.word))
             for alt in fuzzyAlts where segmenter.validSyllables.contains(alt) {
                 let altTok = PinyinToken(text: alt, raw: trimmed, kind: .complete, end: trimmed.count)

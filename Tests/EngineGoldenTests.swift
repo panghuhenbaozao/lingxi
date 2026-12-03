@@ -105,7 +105,7 @@ final class EngineGoldenTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(total, 60, "regress.tsv 回归集用例数量异常偏少")
         XCTAssertTrue(
             failures.isEmpty,
-            "Swift PinyinEngine WowType 回归集失败 \(failures.count)/\(total) 条:\n" + failures.joined(separator: "\n")
+            "Swift PinyinEngine WowType 回归集失败 \(failures.count)/\(total) 条: " + failures.joined(separator: " ; ")
         )
     }
 }
