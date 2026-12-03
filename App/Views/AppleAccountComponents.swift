@@ -202,7 +202,6 @@ struct AppleStyleSignInSheet: View {
     @State private var username: String = ""
     @State private var password: String = ""
     @State private var apiKey: String = ""
-    @State private var showEmailForm: Bool = false
     @State private var showServerConfig: Bool = false
     @State private var isWorking: Bool = false
     @State private var workingStatus: String = ""
@@ -234,7 +233,7 @@ struct AppleStyleSignInSheet: View {
                         .padding(.top, 8)
 
                         Text("登录灵犀云端账号")
-                            .font(.system(size: 26, weight: .bold))
+                            .font(.title2.weight(.bold))
                             .foregroundStyle(Color(Design.Palette.ink))
 
                         Text("国内直连，无需代理。\n词库、外观和打字习惯端到端加密同步，服务器看不到内容。")
@@ -457,7 +456,7 @@ struct AppleStyleSignInSheet: View {
             .background(Color(.systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("关闭") { dismiss() }
                         .foregroundStyle(Color(Design.Palette.accent))
                 }

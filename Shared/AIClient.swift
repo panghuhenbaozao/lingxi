@@ -9,7 +9,7 @@ enum AIClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingAPIKey:
-            return "请先在「灵犀输入法 App -> AI 智脑」中填写 API Key（本地 Ollama 无需填写）"
+            return "还没有可用的 AI 服务：请在灵犀 App 的「助手」页添加服务并填写 API Key（局域网里的 Ollama、LM Studio 不用填）。"
         case .invalidEndpoint:
             return "AI 接口地址格式无效"
         case .httpError(let code, let message):
@@ -20,8 +20,12 @@ enum AIClientError: LocalizedError {
                 return "接口拒绝访问 (403)：当前 Key 无该模型权限、渠道余额不足或地区受限。\(message.isEmpty ? "" : " (\(message))")"
             case 404:
                 return "接口或模型不存在 (404)：请检查接口地址是否含 /v1 或重新拉取模型。\(message.isEmpty ? "" : " (\(message))")"
+            case 402:
+                return "余额不足 (402)：请到服务商控制台充值，或换一个 Key、换一个服务。\(message.isEmpty ? "" : " (\(message))")"
             case 429:
                 return "请求过于频繁或额度已耗尽 (429)：\(message)"
+            case 500...599:
+                return "服务暂时不可用 (\(code))：服务商那边出错了，稍后再试，或在「助手」页设置出错时改用的服务。\(message.isEmpty ? "" : " (\(message))")"
             default:
                 return "请求失败 (\(code)): \(message)"
             }
@@ -191,7 +195,9 @@ final class AIClient {
             guard let url = comps.url else { throw AIClientError.invalidEndpoint }
 
             var request = makeRequest(url: url, method: "GET")
-            request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+            if !config.activeAPIKey.isEmpty {
+                request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+            }
             if useQueryKeyAuth && !config.activeAPIKey.isEmpty {
                 request.setValue("Bearer \(config.activeAPIKey)", forHTTPHeaderField: "Authorization")
             }
@@ -213,8 +219,10 @@ final class AIClient {
                     retryComps.queryItems = retryItems
                     if let retryURL = retryComps.url {
                         var retryReq = makeRequest(url: retryURL, method: "GET")
-                        retryReq.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
-                        retryReq.setValue("Bearer \(config.activeAPIKey)", forHTTPHeaderField: "Authorization")
+                        if !config.activeAPIKey.isEmpty {
+                            retryReq.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+                            retryReq.setValue("Bearer \(config.activeAPIKey)", forHTTPHeaderField: "Authorization")
+                        }
                         for (k, v) in config.customHeaders where !k.isEmpty {
                             retryReq.setValue(v, forHTTPHeaderField: k)
                         }
@@ -374,7 +382,9 @@ final class AIClient {
         guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
 
         var request = makeRequest(url: url, method: "GET")
-        request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-api-key")
+        if !config.activeAPIKey.isEmpty {
+            request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-api-key")
+        }
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         for (k, v) in config.customHeaders where !k.isEmpty {
             request.setValue(v, forHTTPHeaderField: k)
@@ -680,7 +690,9 @@ final class AIClient {
         modelOverride: String? = nil,
         thinkingOverride: AIThinkingMode? = nil,
         allowMarkdown: Bool = false,
-        includePersonalContext: Bool = true
+        includePersonalContext: Bool = true,
+        routeOverride: AIRoute? = nil,
+        onRoute: ((AIRouteReport) -> Void)? = nil
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         streamConversationEvents(
             turns: [AIChatTurn(role: "user", content: prompt)],
@@ -692,11 +704,13 @@ final class AIClient {
             modelOverride: modelOverride,
             thinkingOverride: thinkingOverride,
             allowMarkdown: allowMarkdown,
-            includePersonalContext: includePersonalContext
+            includePersonalContext: includePersonalContext,
+            routeOverride: routeOverride,
+            onRoute: onRoute
         )
     }
 
-    /// 多轮流式推理（App 写作工作台与单轮技能共用底座，自动采集真实 Token 账本）。
+    /// 多轮流式推理入口：先按任务分配选出服务和模型，再交给底层请求。
     func streamConversationEvents(
         turns: [AIChatTurn],
         systemInstruction: String,
@@ -707,13 +721,51 @@ final class AIClient {
         modelOverride: String? = nil,
         thinkingOverride: AIThinkingMode? = nil,
         allowMarkdown: Bool = false,
-        includePersonalContext: Bool = true
+        includePersonalContext: Bool = true,
+        routeOverride: AIRoute? = nil,
+        onRoute: ((AIRouteReport) -> Void)? = nil
+    ) -> AsyncThrowingStream<AIStreamChunk, Error> {
+        let resolution = AITaskRouter.resolve(
+            config: config,
+            task: AITaskRouter.task(forFeatureTag: featureTag),
+            preferDeep: preferDeep,
+            override: routeOverride
+        )
+        return streamConversationEventsRouted(
+            turns: turns,
+            systemInstruction: systemInstruction,
+            config: resolution.config,
+            featureTag: featureTag,
+            preferFast: preferFast,
+            preferDeep: preferDeep,
+            modelOverride: modelOverride ?? resolution.model,
+            thinkingOverride: thinkingOverride,
+            allowMarkdown: allowMarkdown,
+            includePersonalContext: includePersonalContext,
+            onRoute: onRoute
+        )
+    }
+
+    /// 多轮流式推理（App 写作工作台与单轮技能共用底座，自动采集真实 Token 账本）。
+    private func streamConversationEventsRouted(
+        turns: [AIChatTurn],
+        systemInstruction: String,
+        config: AIConfig,
+        featureTag: String,
+        preferFast: Bool,
+        preferDeep: Bool,
+        modelOverride: String?,
+        thinkingOverride: AIThinkingMode?,
+        allowMarkdown: Bool,
+        includePersonalContext: Bool,
+        onRoute: ((AIRouteReport) -> Void)?
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let startTime = Date()
                 var firstTokenAt: Date?
                 var answerChars = 0
+                var receivedOutput = false
                 var thoughtChars = 0
                 var reportedUsage = AITokenUsage()
                 let effectiveThinking = thinkingOverride ?? config.thinkingMode
@@ -743,11 +795,13 @@ final class AIClient {
                     if firstTokenAt == nil { firstTokenAt = Date() }
                     switch chunk {
                     case .thought(let t):
+                        if !t.isEmpty { receivedOutput = true }
                         let restored = shouldRestore ? thoughtRestorer.push(t) : t
                         guard !restored.isEmpty else { return }
                         thoughtChars += restored.count
                         continuation.yield(.thought(restored))
                     case .answer(let a):
+                        if !a.isEmpty { receivedOutput = true }
                         let restored = shouldRestore ? answerRestorer.push(a) : a
                         guard !restored.isEmpty else { return }
                         answerChars += restored.count
@@ -763,6 +817,8 @@ final class AIClient {
 
                 var activeProviderRaw = config.provider.rawValue
                 var activeModelUsed = chosenModel
+                var activeServiceID = config.activeProfileID
+                var activeServiceName = config.activeServiceName
 
                 func dispatchProvider(cfg: AIConfig, model: String, sysPrompt: String) async throws {
                     switch cfg.provider {
@@ -772,7 +828,7 @@ final class AIClient {
                             turns: shieldedTurns,
                             systemInstruction: sysPrompt,
                             model: model,
-                            thinkingMode: effectiveThinking,
+                            thinkingMode: thinkingOverride ?? cfg.thinkingMode,
                             config: cfg,
                             onUsage: usageCollector,
                             yield: trackingYield
@@ -783,7 +839,7 @@ final class AIClient {
                             turns: shieldedTurns,
                             systemInstruction: sysPrompt,
                             model: model,
-                            thinkingMode: effectiveThinking,
+                            thinkingMode: thinkingOverride ?? cfg.thinkingMode,
                             config: cfg,
                             onUsage: usageCollector,
                             yield: trackingYield
@@ -794,11 +850,29 @@ final class AIClient {
                             turns: shieldedTurns,
                             systemInstruction: sysPrompt,
                             model: model,
-                            thinkingMode: effectiveThinking,
+                            thinkingMode: thinkingOverride ?? cfg.thinkingMode,
                             config: cfg,
                             onUsage: usageCollector,
                             yield: trackingYield
                         )
+                    }
+                }
+
+                func report(_ cfg: AIConfig, model: String, notice: String?) {
+                    onRoute?(AIRouteReport(serviceID: cfg.activeProfileID, serviceName: cfg.activeServiceName, model: model, notice: notice))
+                }
+
+                /// 同一服务的 Key 依次尝试：还没输出正文、且是 Key 本身的问题时才换下一个
+                func dispatchWithKeys(cfg: AIConfig, model: String, sysPrompt: String) async throws {
+                    let keys = AIKeyRotation.orderedKeys(for: cfg, featureTag: featureTag)
+                    for (index, key) in keys.enumerated() {
+                        do {
+                            try await dispatchProvider(cfg: cfg.withAPIKey(key), model: model, sysPrompt: sysPrompt)
+                            return
+                        } catch {
+                            guard AIRequestRetryPolicy.canTryNextKey(error: error, receivedOutput: receivedOutput, attempt: index, keyCount: keys.count, featureTag: featureTag) else { throw error }
+                            report(cfg, model: model, notice: "已换用第 \(index + 2) 个 Key")
+                        }
                     }
                 }
 
@@ -820,12 +894,13 @@ final class AIClient {
                         finalSystem += "\n【隐私占位符约束】输入文本中的 [PHONE_n]、[ID_n]、[EMAIL_n]、[CARD_n]、[SECRET_n]、[IP_n]、[PRIV_n] 为受保护占位符，请在输出中按原样保留这些占位符，不要篡改或省略方括号。"
                     }
 
+                    report(config, model: chosenModel, notice: nil)
                     do {
-                        try await dispatchProvider(cfg: config, model: chosenModel, sysPrompt: finalSystem)
+                        try await dispatchWithKeys(cfg: config, model: chosenModel, sysPrompt: finalSystem)
                     } catch {
                         // 生产级自动容灾切换：仅在尚未输出正文且遇到 402/429/5xx/网络超时时无缝切备用渠道档案
-                        if answerChars == 0,
-                           Self.shouldTriggerFailover(for: error),
+                        if !receivedOutput,
+                           Self.shouldTriggerFailover(for: error, featureTag: featureTag),
                            let backup = config.resolvedFailoverConfig() {
                             if shouldRestore {
                                 answerRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shieldMapping)
@@ -833,8 +908,11 @@ final class AIClient {
                             }
                             let backupModel = backup.config.resolvedModel(preferFast: preferFast, preferDeep: preferDeep)
                             activeProviderRaw = backup.config.provider.rawValue
+                            activeServiceID = backup.config.activeProfileID
+                            activeServiceName = backup.config.activeServiceName
                             activeModelUsed = backupModel
-                            try await dispatchProvider(cfg: backup.config, model: backupModel, sysPrompt: finalSystem)
+                            report(backup.config, model: backupModel, notice: "已改用 \(backup.profileName)")
+                            try await dispatchWithKeys(cfg: backup.config, model: backupModel, sysPrompt: finalSystem)
                         } else {
                             throw error
                         }
@@ -857,17 +935,19 @@ final class AIClient {
                     let totalMs = max(10, Int(now.timeIntervalSince(startTime) * 1000))
                     let ttftMs = max(10, Int((firstTokenAt ?? now).timeIntervalSince(startTime) * 1000))
                     let settings = LingxiSettings.load()
-                    _ = TypingHabitTracker.shared.recordAIUsage(
-                        AIAPIUsagePayload(
-                            feature: featureTag,
-                            provider: activeProviderRaw,
-                            targetLang: settings.translateTargetLang,
-                            formalTone: settings.translateFormalTone,
-                            inputChars: totalInputChars,
-                            outputChars: max(1, answerChars),
-                            latencyMs: totalMs
+                    if !settings.incognitoModeEnabled {
+                        _ = TypingHabitTracker.shared.recordAIUsage(
+                            AIAPIUsagePayload(
+                                feature: featureTag,
+                                provider: activeProviderRaw,
+                                targetLang: settings.translateTargetLang,
+                                formalTone: settings.translateFormalTone,
+                                inputChars: totalInputChars,
+                                outputChars: max(1, answerChars),
+                                latencyMs: totalMs
+                            )
                         )
-                    )
+                    }
                     AIUsageLedgerStore.append(
                         AIUsageLedgerEntry(
                             provider: activeProviderRaw,
@@ -881,7 +961,9 @@ final class AIClient {
                             thoughtChars: thoughtChars,
                             promptTokens: reportedUsage.promptTokens,
                             completionTokens: reportedUsage.completionTokens,
-                            reasoningTokens: reportedUsage.reasoningTokens
+                            reasoningTokens: reportedUsage.reasoningTokens,
+                            serviceID: activeServiceID,
+                            serviceName: activeServiceName
                         )
                     )
                     continuation.finish()
@@ -906,7 +988,8 @@ final class AIClient {
         preferFast: Bool = false,
         preferDeep: Bool = false,
         allowMarkdown: Bool = false,
-        includePersonalContext: Bool = true
+        includePersonalContext: Bool = true,
+        routeOverride: AIRoute? = nil
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -919,7 +1002,8 @@ final class AIClient {
                         preferFast: preferFast,
                         preferDeep: preferDeep,
                         allowMarkdown: allowMarkdown,
-                        includePersonalContext: includePersonalContext
+                        includePersonalContext: includePersonalContext,
+                        routeOverride: routeOverride
                     ) {
                         if case .answer(let text) = event, !text.isEmpty {
                             continuation.yield(text)
@@ -942,7 +1026,8 @@ final class AIClient {
             prompt: "请回复：灵犀AI连接成功",
             systemInstruction: "简短直接回复，不超过20字。",
             config: config,
-            featureTag: "connectivity_test"
+            featureTag: "connectivity_test",
+            includePersonalContext: false
         ) {
             collected += chunk
         }
@@ -979,7 +1064,8 @@ final class AIClient {
                 config: config,
                 featureTag: "connectivity_test",
                 modelOverride: chosen,
-                thinkingOverride: .off
+                thinkingOverride: .off,
+                includePersonalContext: false
             ) {
                 if case .answer(let a) = ev, !a.isEmpty {
                     if firstMs == nil { firstMs = Int(Date().timeIntervalSince(start) * 1000) }
@@ -1011,12 +1097,23 @@ final class AIClient {
     }
 
     /// 纯函数：判断主渠道异常是否属于可容灾切备用的瞬时故障（402/429/5xx/网络超时）。
-    static func shouldTriggerFailover(for error: Error) -> Bool {
+    static func shouldTriggerFailover(for error: Error, featureTag: String = "") -> Bool {
+        // 连接测试只测被测的服务，不能让备用服务替它回答
+        if featureTag == AITaskRouter.connectivityTestTag { return false }
         if error is CancellationError { return false }
         if case let AIClientError.httpError(code, _) = error {
             return code == 402 || code == 429 || (500...599).contains(code)
         }
         if error is URLError { return true }
+        return false
+    }
+
+
+    /// Key 本身的问题（无效、余额不足、没有权限、被限流）：同一服务换下一个 Key 可能就好了
+    static func isKeyLevelFailure(_ error: Error) -> Bool {
+        if case let AIClientError.httpError(code, _) = error {
+            return code == 401 || code == 402 || code == 403 || code == 429
+        }
         return false
     }
 
@@ -1098,6 +1195,7 @@ final class AIClient {
 
     // MARK: - 多模态截屏识图流式推理（同时兼容 Gemini inlineData 与 OpenAI Vision image_url）
 
+    /// 识图请求入口：按「识图」任务分配选服务和模型。
     func streamVisionEvents(
         imageData: Data,
         mimeType: String = "image/jpeg",
@@ -1105,13 +1203,41 @@ final class AIClient {
         systemInstruction: String,
         config: AIConfig = AIConfig.load(),
         featureTag: String = "screenshot_vision",
-        thinkingOverride: AIThinkingMode? = .off
+        thinkingOverride: AIThinkingMode? = .off,
+        routeOverride: AIRoute? = nil,
+        onRoute: ((AIRouteReport) -> Void)? = nil
+    ) -> AsyncThrowingStream<AIStreamChunk, Error> {
+        let resolution = AITaskRouter.resolve(config: config, task: .vision, preferDeep: false, override: routeOverride)
+        var routed = resolution.config
+        if let model = resolution.model { routed.visionModel = model }
+        return streamVisionEventsRouted(
+            imageData: imageData,
+            mimeType: mimeType,
+            prompt: prompt,
+            systemInstruction: systemInstruction,
+            config: routed,
+            featureTag: featureTag,
+            thinkingOverride: thinkingOverride,
+            onRoute: onRoute
+        )
+    }
+
+    private func streamVisionEventsRouted(
+        imageData: Data,
+        mimeType: String,
+        prompt: String,
+        systemInstruction: String,
+        config: AIConfig,
+        featureTag: String,
+        thinkingOverride: AIThinkingMode?,
+        onRoute: ((AIRouteReport) -> Void)?
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let startTime = Date()
                 var firstTokenAt: Date?
                 var answerChars = 0
+                var receivedOutput = false
                 var thoughtChars = 0
                 var reportedUsage = AITokenUsage()
                 let effectiveThinking = thinkingOverride ?? config.thinkingMode
@@ -1136,11 +1262,13 @@ final class AIClient {
                     if firstTokenAt == nil { firstTokenAt = Date() }
                     switch chunk {
                     case .thought(let t):
+                        if !t.isEmpty { receivedOutput = true }
                         let restored = shouldRestore ? thoughtRestorer.push(t) : t
                         guard !restored.isEmpty else { return }
                         thoughtChars += restored.count
                         continuation.yield(.thought(restored))
                     case .answer(let a):
+                        if !a.isEmpty { receivedOutput = true }
                         let restored = shouldRestore ? answerRestorer.push(a) : a
                         guard !restored.isEmpty else { return }
                         answerChars += restored.count
@@ -1156,6 +1284,8 @@ final class AIClient {
 
                 var activeProviderRaw = config.provider.rawValue
                 var activeModelUsed = chosenModel
+                var activeServiceID = config.activeProfileID
+                var activeServiceName = config.activeServiceName
 
                 func dispatchVision(cfg: AIConfig, model: String, sysPrompt: String) async throws {
                     switch cfg.provider {
@@ -1166,7 +1296,7 @@ final class AIClient {
                             prompt: shieldedPrompt,
                             systemInstruction: sysPrompt,
                             model: model,
-                            thinkingMode: effectiveThinking,
+                            thinkingMode: thinkingOverride ?? cfg.thinkingMode,
                             config: cfg,
                             onUsage: usageCollector,
                             yield: trackingYield
@@ -1178,7 +1308,7 @@ final class AIClient {
                             prompt: shieldedPrompt,
                             systemInstruction: sysPrompt,
                             model: model,
-                            thinkingMode: effectiveThinking,
+                            thinkingMode: thinkingOverride ?? cfg.thinkingMode,
                             config: cfg,
                             onUsage: usageCollector,
                             yield: trackingYield
@@ -1197,6 +1327,23 @@ final class AIClient {
                     }
                 }
 
+                func report(_ cfg: AIConfig, model: String, notice: String?) {
+                    onRoute?(AIRouteReport(serviceID: cfg.activeProfileID, serviceName: cfg.activeServiceName, model: model, notice: notice))
+                }
+
+                func dispatchVisionWithKeys(cfg: AIConfig, model: String, sysPrompt: String) async throws {
+                    let keys = AIKeyRotation.orderedKeys(for: cfg, featureTag: featureTag)
+                    for (index, key) in keys.enumerated() {
+                        do {
+                            try await dispatchVision(cfg: cfg.withAPIKey(key), model: model, sysPrompt: sysPrompt)
+                            return
+                        } catch {
+                            guard AIRequestRetryPolicy.canTryNextKey(error: error, receivedOutput: receivedOutput, attempt: index, keyCount: keys.count, featureTag: featureTag) else { throw error }
+                            report(cfg, model: model, notice: "已换用其他 Key")
+                        }
+                    }
+                }
+
                 do {
                     guard config.isConfigured else {
                         throw AIClientError.missingAPIKey
@@ -1206,18 +1353,22 @@ final class AIClient {
                         finalSystem += "\n【隐私占位符约束】输入文本中的 [PHONE_n]、[ID_n]、[EMAIL_n]、[CARD_n]、[SECRET_n]、[IP_n]、[PRIV_n] 为受保护占位符，请在输出中按原样保留这些占位符，不要篡改或省略方括号。"
                     }
 
+                    report(config, model: chosenModel, notice: nil)
                     do {
-                        try await dispatchVision(cfg: config, model: chosenModel, sysPrompt: finalSystem)
+                        try await dispatchVisionWithKeys(cfg: config, model: chosenModel, sysPrompt: finalSystem)
                     } catch {
                         // 多模态识图同样支持瞬时故障自动容灾切换（仅在备用通道支持视觉时切入）
-                        if answerChars == 0,
-                           Self.shouldTriggerFailover(for: error),
+                        if !receivedOutput,
+                           Self.shouldTriggerFailover(for: error, featureTag: featureTag),
                            let backup = config.resolvedFailoverConfig() {
                             let backupModel = backup.config.resolvedVisionModel()
                             if ScreenshotOCRService.modelLikelySupportsVision(modelID: backupModel, provider: backup.config.provider) {
                                 activeProviderRaw = backup.config.provider.rawValue
+                                activeServiceID = backup.config.activeProfileID
+                                activeServiceName = backup.config.activeServiceName
                                 activeModelUsed = backupModel
-                                try await dispatchVision(cfg: backup.config, model: backupModel, sysPrompt: finalSystem)
+                                report(backup.config, model: backupModel, notice: "已改用 \(backup.profileName)")
+                                try await dispatchVisionWithKeys(cfg: backup.config, model: backupModel, sysPrompt: finalSystem)
                             } else {
                                 throw error
                             }
@@ -1243,17 +1394,19 @@ final class AIClient {
                     let totalMs = max(10, Int(now.timeIntervalSince(startTime) * 1000))
                     let ttftMs = max(10, Int((firstTokenAt ?? now).timeIntervalSince(startTime) * 1000))
                     let settings = LingxiSettings.load()
-                    _ = TypingHabitTracker.shared.recordAIUsage(
-                        AIAPIUsagePayload(
-                            feature: featureTag,
-                            provider: activeProviderRaw,
-                            targetLang: settings.translateTargetLang,
-                            formalTone: settings.translateFormalTone,
-                            inputChars: prompt.count,
-                            outputChars: max(1, answerChars),
-                            latencyMs: totalMs
+                    if !settings.incognitoModeEnabled {
+                        _ = TypingHabitTracker.shared.recordAIUsage(
+                            AIAPIUsagePayload(
+                                feature: featureTag,
+                                provider: activeProviderRaw,
+                                targetLang: settings.translateTargetLang,
+                                formalTone: settings.translateFormalTone,
+                                inputChars: prompt.count,
+                                outputChars: max(1, answerChars),
+                                latencyMs: totalMs
+                            )
                         )
-                    )
+                    }
                     AIUsageLedgerStore.append(
                         AIUsageLedgerEntry(
                             provider: activeProviderRaw,
@@ -1267,7 +1420,9 @@ final class AIClient {
                             thoughtChars: thoughtChars,
                             promptTokens: reportedUsage.promptTokens,
                             completionTokens: reportedUsage.completionTokens,
-                            reasoningTokens: reportedUsage.reasoningTokens
+                            reasoningTokens: reportedUsage.reasoningTokens,
+                            serviceID: activeServiceID,
+                            serviceName: activeServiceName
                         )
                     )
                     continuation.finish()
@@ -1390,6 +1545,49 @@ final class AIClient {
         mode: VoiceTranslateMode,
         config: AIConfig = AIConfig.load()
     ) async throws -> (transcript: String, translated: String) {
+        let resolution = AITaskRouter.resolve(config: config, task: .speech, preferDeep: false, override: nil)
+        var routed = resolution.config
+        if let model = resolution.model { routed.sttModel = model }
+        let keys = AIKeyRotation.orderedKeys(for: routed, featureTag: "in_keyboard_voice_audio_translate")
+        guard !keys.isEmpty else { throw AIClientError.missingAPIKey }
+
+        var transcriptionResult: (transcript: String, translated: String?)?
+        for (index, key) in keys.enumerated() {
+            do {
+                transcriptionResult = try await transcribeAudioOnlyRouted(
+                    wavData: wavData,
+                    mode: mode,
+                    config: routed.withAPIKey(key)
+                )
+                break
+            } catch {
+                guard index < keys.count - 1, Self.isKeyLevelFailure(error) else { throw error }
+            }
+        }
+        guard let result = transcriptionResult else { throw AIClientError.missingAPIKey }
+        if let alreadyTranslated = result.translated {
+            return (result.transcript, alreadyTranslated)
+        }
+        // OpenAI 兼容通道在转写成功后才进入翻译，使用原始 config（按 .translate 任务路由，不再重传音频避免重复计费）
+        var translatedAcc = ""
+        for try await chunk in streamText(
+            prompt: result.transcript,
+            systemInstruction: mode.systemPrompt,
+            config: config,
+            featureTag: "in_keyboard_voice_translate",
+            preferFast: true
+        ) {
+            translatedAcc += chunk
+        }
+        return (result.transcript, AITextSanitizer.clean(translatedAcc, streaming: false))
+    }
+
+    /// 仅执行音频转写（Gemini 一步完成听写+翻译返回 non-nil translated；OpenAI Whisper 在翻译模式返回 nil translated 交由外层统一走翻译路由）。
+    private func transcribeAudioOnlyRouted(
+        wavData: Data,
+        mode: VoiceTranslateMode,
+        config: AIConfig
+    ) async throws -> (transcript: String, translated: String?) {
         guard config.isConfigured else {
             throw AIClientError.missingAPIKey
         }
@@ -1467,17 +1665,19 @@ final class AIClient {
             if src.isEmpty { src = dst }
             let elapsedMs = max(10, Int(Date().timeIntervalSince(audioStart) * 1000))
             let settings = LingxiSettings.load()
-            _ = TypingHabitTracker.shared.recordAIUsage(
-                AIAPIUsagePayload(
-                    feature: "voice_audio_translate",
-                    provider: config.provider.rawValue,
-                    targetLang: settings.translateTargetLang,
-                    formalTone: settings.translateFormalTone,
-                    inputChars: src.count,
-                    outputChars: max(1, dst.count),
-                    latencyMs: elapsedMs
+            if !settings.incognitoModeEnabled {
+                _ = TypingHabitTracker.shared.recordAIUsage(
+                    AIAPIUsagePayload(
+                        feature: "voice_audio_translate",
+                        provider: config.provider.rawValue,
+                        targetLang: settings.translateTargetLang,
+                        formalTone: settings.translateFormalTone,
+                        inputChars: src.count,
+                        outputChars: max(1, dst.count),
+                        latencyMs: elapsedMs
+                    )
                 )
-            )
+            }
             AIUsageLedgerStore.append(
                 AIUsageLedgerEntry(
                     provider: config.provider.rawValue,
@@ -1491,7 +1691,9 @@ final class AIClient {
                     thoughtChars: 0,
                     promptTokens: reportedUsage.promptTokens,
                     completionTokens: reportedUsage.completionTokens,
-                    reasoningTokens: reportedUsage.reasoningTokens
+                    reasoningTokens: reportedUsage.reasoningTokens,
+                    serviceID: config.activeProfileID,
+                    serviceName: config.activeServiceName
                 )
             )
             return (src, dst)
@@ -1546,20 +1748,41 @@ final class AIClient {
             let transcript = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !transcript.isEmpty else { throw AIClientError.emptyResponse }
 
+            let elapsedMs = max(10, Int(Date().timeIntervalSince(audioStart) * 1000))
+            let settings = LingxiSettings.load()
+            if !settings.incognitoModeEnabled {
+                _ = TypingHabitTracker.shared.recordAIUsage(
+                    AIAPIUsagePayload(
+                        feature: "voice_stt",
+                        provider: config.provider.rawValue,
+                        targetLang: settings.translateTargetLang,
+                        formalTone: settings.translateFormalTone,
+                        inputChars: max(1, wavData.count / 1024),
+                        outputChars: max(1, transcript.count),
+                        latencyMs: elapsedMs
+                    )
+                )
+            }
+            AIUsageLedgerStore.append(
+                AIUsageLedgerEntry(
+                    provider: config.provider.rawValue,
+                    model: whisperModel,
+                    feature: "voice_stt",
+                    thinkingMode: AIThinkingMode.off.rawValue,
+                    ttftMs: elapsedMs,
+                    totalMs: elapsedMs,
+                    inputChars: max(1, wavData.count / 1024),
+                    outputChars: transcript.count,
+                    thoughtChars: 0,
+                    serviceID: config.activeProfileID,
+                    serviceName: config.activeServiceName
+                )
+            )
+
             if !mode.isTranslationMode {
                 return (transcript, AITextSanitizer.clean(transcript, streaming: false))
             }
-            var translatedAcc = ""
-            for try await chunk in streamText(
-                prompt: transcript,
-                systemInstruction: mode.systemPrompt,
-                config: config,
-                featureTag: "in_keyboard_voice_audio_translate",
-                preferFast: true
-            ) {
-                translatedAcc += chunk
-            }
-            return (transcript, AITextSanitizer.clean(translatedAcc, streaming: false))
+            return (transcript, nil)
         }
     }
 
@@ -1796,7 +2019,9 @@ final class AIClient {
         let endpoint = (base.hasSuffix("/v1beta") || base.hasSuffix("/v1")) ? "\(base)/interactions" : "\(base)/v1beta/interactions"
         guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
         var request = makeRequest(url: url, method: "POST")
-        request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+        if !config.activeAPIKey.isEmpty {
+            request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (k, v) in config.customHeaders where !k.isEmpty {
             request.setValue(v, forHTTPHeaderField: k)
@@ -1892,7 +2117,9 @@ final class AIClient {
             throw AIClientError.invalidEndpoint
         }
         var request = makeRequest(url: url, method: "POST")
-        request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+        if !config.activeAPIKey.isEmpty {
+            request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
+        }
         if useQueryKeyAuth && !config.activeAPIKey.isEmpty {
             request.setValue("Bearer \(config.activeAPIKey)", forHTTPHeaderField: "Authorization")
         }
@@ -2402,7 +2629,9 @@ final class AIClient {
         guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
 
         var request = makeRequest(url: url, method: "POST")
-        request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-api-key")
+        if !config.activeAPIKey.isEmpty {
+            request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-api-key")
+        }
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (k, v) in config.customHeaders where !k.isEmpty {

@@ -78,7 +78,11 @@ enum ClipboardClassifier {
     /// 命中时自动屏蔽，不进键盘顶栏横幅、不落本地剪贴板历史。
     static func isSensitiveContent(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.contains(SideloadConfigBridge.tokenPrefix) || trimmed.contains(KeyboardConfigTransfer.receiptPrefix) { return true }
+        if trimmed.contains(SideloadConfigBridge.tokenPrefix)
+            || trimmed.contains(KeyboardConfigTransfer.receiptPrefix)
+            || trimmed.contains(KeyboardDataReceipt.prefix) {
+            return true
+        }
         guard !trimmed.isEmpty else { return false }
 
         // 1. 私钥或 PEM 块
@@ -258,6 +262,10 @@ final class ClipboardStore {
     /// 记录一条新的剪贴板内容（自动去重并保留置顶状态；若命中 L1 敏感证件号/银行卡/密码规则则自动屏蔽）。
     @discardableResult
     static func record(_ rawText: String, changeCount: Int? = nil) -> ClipboardItem? {
+        if LingxiSettings.load().incognitoModeEnabled {
+            if let count = changeCount { markChangeCountHandled(count) }
+            return nil
+        }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !ClipboardClassifier.isSensitiveContent(trimmed) else {
             if let count = changeCount {

@@ -8,6 +8,8 @@ final class QuickSettingsSheetView: UIView {
     var onImportConfiguration: ((String) -> Void)?
     var onConfirmConfiguration: (() -> Void)?
     var onCopyConfigurationReceipt: (() -> Void)?
+    /// 隔离沙盒：把统计和 AI 用量带回 App；共享目录：直接打开 App 的统计页
+    var onReturnStatistics: (() -> Void)?
     var onOpenEditPad: (() -> Void)?
     var onOpenPermissions: (() -> Void)?
     var onClose: (() -> Void)?
@@ -21,6 +23,8 @@ final class QuickSettingsSheetView: UIView {
     private var settings = LingxiSettings()
     private var customization = ThemeCustomization()
     private var isSystemDark: Bool = false
+    private var hasFullAccess = true
+    private var pendingScrollOffsetY: CGFloat?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -53,14 +57,32 @@ final class QuickSettingsSheetView: UIView {
             verticalFittingPriority: .fittingSizeLevel
         )
         stackView.frame = CGRect(x: pad, y: 8, width: w, height: fit.height)
-        scrollView.contentSize = CGSize(width: bounds.width, height: fit.height + 16)
+        let contentHeight = fit.height + 16
+        scrollView.contentSize = CGSize(width: bounds.width, height: contentHeight)
+        if let savedY = pendingScrollOffsetY {
+            pendingScrollOffsetY = nil
+            let maxY = max(0, contentHeight - scrollView.bounds.height)
+            scrollView.contentOffset = CGPoint(x: 0, y: min(max(0, savedY), maxY))
+        }
     }
 
-    func configure(theme: ResolvedTheme, settings: LingxiSettings, customization: ThemeCustomization, isSystemDark: Bool = false) {
+    private func commitSettingsChange(_ mutate: (inout LingxiSettings) -> Void) {
+        mutate(&settings)
+        if let onSettingsChanged {
+            onSettingsChanged(settings)
+        } else {
+            _ = settings.save()
+            rebuild()
+        }
+    }
+
+    func configure(theme: ResolvedTheme, settings: LingxiSettings, customization: ThemeCustomization,
+                   isSystemDark: Bool = false, hasFullAccess: Bool = true) {
         self.theme = theme
         self.settings = settings
         self.customization = customization
         self.isSystemDark = isSystemDark
+        self.hasFullAccess = hasFullAccess
         backgroundColor = theme.canvasTop.withAlphaComponent(0.97)
         rebuild()
     }
@@ -87,21 +109,40 @@ final class QuickSettingsSheetView: UIView {
     }
 
     private func rebuild() {
+        if pendingScrollOffsetY == nil, scrollView.contentOffset.y > 0 {
+            pendingScrollOffsetY = scrollView.contentOffset.y
+        }
         stackView.arrangedSubviews.forEach {
             stackView.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
         guard let theme else { return }
 
-        // 标题行
+        // 标题行 + 当前生效 AI 服务摘要
         let header = UIStackView()
         header.axis = .horizontal
         header.alignment = .center
+        header.spacing = 8
         let title = UILabel()
-        let todayChars = TypingStatsStore.shared.summary().todayChars
-        title.text = todayChars > 0 ? "快捷设置 · 今日 \(todayChars) 字" : "快捷设置"
+        title.text = "快捷设置"
         title.font = .systemFont(ofSize: 14.5, weight: .bold)
         title.textColor = theme.keyText
+        title.setContentHuggingPriority(.required, for: .horizontal)
+
+        let aiConfig = AIConfig.load()
+        let aiStatus = UILabel()
+        if aiConfig.isConfigured {
+            let serviceName = aiConfig.profiles.first(where: { $0.id == aiConfig.activeProfileID })?.name ?? aiConfig.provider.displayName
+            aiStatus.text = "AI: \(serviceName) · \(aiConfig.activeModelName)"
+            aiStatus.textColor = theme.candidateHighlight
+        } else {
+            aiStatus.text = "AI: 未配置"
+            aiStatus.textColor = theme.keyHintText
+        }
+        aiStatus.font = .systemFont(ofSize: 11.5, weight: .medium)
+        aiStatus.lineBreakMode = .byTruncatingTail
+        aiStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         let closeBtn = ActionClosureButton(type: .system)
         closeBtn.setTitle("完成", for: .normal)
         closeBtn.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
@@ -110,10 +151,13 @@ final class QuickSettingsSheetView: UIView {
         closeBtn.layer.cornerRadius = 8
         closeBtn.layer.cornerCurve = .continuous
         closeBtn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 12, bottom: 5, right: 12)
+        closeBtn.setContentHuggingPriority(.required, for: .horizontal)
         closeBtn.actionHandler = { [weak self] in self?.onClose?() }
         header.addArrangedSubview(title)
+        header.addArrangedSubview(aiStatus)
         header.addArrangedSubview(closeBtn)
         stackView.addArrangedSubview(header)
+        stackView.addArrangedSubview(makeStatisticsRow(theme: theme))
 
         // AI 全权托管快捷切换（键盘内 1 键切换全权 / 建议 / 手动，无需跳转 App）
         stackView.addArrangedSubview(makeSegmentedRow(
@@ -122,10 +166,7 @@ final class QuickSettingsSheetView: UIView {
             selectedIndex: AIAutopilotMode.allCases.firstIndex(of: settings.aiAutopilotMode) ?? 0,
             theme: theme
         ) { [weak self] idx in
-            guard let self else { return }
-            self.settings.aiAutopilotMode = AIAutopilotMode.allCases[idx]
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
+            self?.commitSettingsChange { $0.aiAutopilotMode = AIAutopilotMode.allCases[idx] }
         })
 
         let sizingInfo = UILabel()
@@ -256,14 +297,12 @@ final class QuickSettingsSheetView: UIView {
             selectedIndex: KeyboardLayoutMode.allCases.firstIndex(of: settings.layoutMode) ?? 0,
             theme: theme
         ) { [weak self] idx in
-            guard let self else { return }
-            self.settings.layoutMode = KeyboardLayoutMode.allCases[idx]
-            if self.settings.layoutMode == .t9Nine && self.settings.inputScheme.isWubi {
-                self.settings.inputScheme = .quanpin
+            self?.commitSettingsChange { s in
+                s.layoutMode = KeyboardLayoutMode.allCases[idx]
+                if s.layoutMode == .t9Nine && s.inputScheme.isWubi {
+                    s.inputScheme = .quanpin
+                }
             }
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
         })
 
         // 1. 输入方案（可横向滑动切换全拼 + 7 种双拼 + 五笔 86）
@@ -291,14 +330,12 @@ final class QuickSettingsSheetView: UIView {
             btn.layer.cornerRadius = 8
             btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
             btn.actionHandler = { [weak self] in
-                guard let self else { return }
-                self.settings.inputScheme = scheme
-                if scheme.isWubi && self.settings.layoutMode == .t9Nine {
-                    self.settings.layoutMode = .qwerty26
+                self?.commitSettingsChange { s in
+                    s.inputScheme = scheme
+                    if scheme.isWubi && s.layoutMode == .t9Nine {
+                        s.layoutMode = .qwerty26
+                    }
                 }
-                self.settings.save()
-                self.onSettingsChanged?(self.settings)
-                self.rebuild()
             }
             schemeRow.addArrangedSubview(btn)
         }
@@ -338,11 +375,7 @@ final class QuickSettingsSheetView: UIView {
             btn.layer.cornerRadius = 8
             btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
             btn.actionHandler = { [weak self] in
-                guard let self else { return }
-                pack.apply(to: &self.settings)
-                self.settings.save()
-                self.onSettingsChanged?(self.settings)
-                self.rebuild()
+                self?.commitSettingsChange { pack.apply(to: &$0) }
             }
             packRow.addArrangedSubview(btn)
         }
@@ -364,10 +397,7 @@ final class QuickSettingsSheetView: UIView {
             selectedIndex: HandednessMode.allCases.firstIndex(of: settings.handedness) ?? 0,
             theme: theme
         ) { [weak self] idx in
-            guard let self else { return }
-            self.settings.handedness = HandednessMode.allCases[idx]
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
+            self?.commitSettingsChange { $0.handedness = HandednessMode.allCases[idx] }
         })
 
         // 3. 键盘高度
@@ -377,10 +407,7 @@ final class QuickSettingsSheetView: UIView {
             selectedIndex: KeyboardHeightPreset.allCases.firstIndex(of: settings.heightPreset) ?? 1,
             theme: theme
         ) { [weak self] idx in
-            guard let self else { return }
-            self.settings.heightPreset = KeyboardHeightPreset.allCases[idx]
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
+            self?.commitSettingsChange { $0.heightPreset = KeyboardHeightPreset.allCases[idx] }
         })
 
         // 4. 外观模式（跟随系统 / 浅色 / 深色）与快速皮肤切换（与主 App「外观」页 100% 同源实时同步）
@@ -458,11 +485,7 @@ final class QuickSettingsSheetView: UIView {
         incognitoBtn.layer.cornerRadius = 9
         incognitoBtn.contentEdgeInsets = UIEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
         incognitoBtn.actionHandler = { [weak self] in
-            guard let self else { return }
-            self.settings.incognitoModeEnabled.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.incognitoModeEnabled.toggle() }
         }
         stackView.addArrangedSubview(incognitoBtn)
 
@@ -472,18 +495,10 @@ final class QuickSettingsSheetView: UIView {
         careRow.distribution = .fillEqually
         careRow.spacing = 6
         careRow.addArrangedSubview(makeToggleChip("👴 大字关怀", on: settings.elderCareModeEnabled, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.setElderCareMode(!self.settings.elderCareModeEnabled)
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.setElderCareMode(!$0.elderCareModeEnabled) }
         })
         careRow.addArrangedSubview(makeToggleChip("🔊 选词播报", on: settings.speakSelectedCandidateEnabled, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.speakSelectedCandidateEnabled.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.speakSelectedCandidateEnabled.toggle() }
         })
         stackView.addArrangedSubview(careRow)
 
@@ -494,29 +509,17 @@ final class QuickSettingsSheetView: UIView {
         row1.spacing = 6
 
         row1.addArrangedSubview(makeToggleChip("按键音", on: settings.keySoundEnabled, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.keySoundEnabled.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.keySoundEnabled.toggle() }
         })
         row1.addArrangedSubview(makeToggleChip("震动", on: settings.hapticStrength != .off, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.hapticStrength = (self.settings.hapticStrength == .off) ? .light : .off
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.hapticStrength = ($0.hapticStrength == .off) ? .light : .off }
         })
         row1.addArrangedSubview(makeToggleChip(
             settings.traditionalChineseEnabled ? "繁体·\(settings.traditionalVariant.shortBadge)" : "简体",
             on: settings.traditionalChineseEnabled,
             theme: theme
         ) { [weak self] in
-            guard let self else { return }
-            self.settings.traditionalChineseEnabled.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.traditionalChineseEnabled.toggle() }
         })
         stackView.addArrangedSubview(row1)
 
@@ -533,11 +536,7 @@ final class QuickSettingsSheetView: UIView {
                 selectedIndex: TraditionalChineseVariant.allCases.firstIndex(of: settings.traditionalVariant) ?? 1,
                 theme: theme
             ) { [weak self] idx in
-                guard let self else { return }
-                self.settings.traditionalVariant = TraditionalChineseVariant.allCases[idx]
-                self.settings.save()
-                self.onSettingsChanged?(self.settings)
-                self.rebuild()
+                self?.commitSettingsChange { $0.traditionalVariant = TraditionalChineseVariant.allCases[idx] }
             })
         }
 
@@ -547,27 +546,17 @@ final class QuickSettingsSheetView: UIView {
         row2.spacing = 6
 
         row2.addArrangedSubview(makeToggleChip("智能联想", on: settings.bigramPredictionEnabled, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.bigramPredictionEnabled.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.bigramPredictionEnabled.toggle() }
         })
         row2.addArrangedSubview(makeToggleChip("标点:\(settings.punctuationStyle.shortBadge)", on: settings.punctuationStyle != .halfwidth, theme: theme) { [weak self] in
-            guard let self else { return }
-            let modes = PunctuationStyle.allCases
-            let index = modes.firstIndex(of: self.settings.punctuationStyle) ?? 0
-            self.settings.punctuationStyle = modes[(index + 1) % modes.count]
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { s in
+                let modes = PunctuationStyle.allCases
+                let index = modes.firstIndex(of: s.punctuationStyle) ?? 0
+                s.punctuationStyle = modes[(index + 1) % modes.count]
+            }
         })
         row2.addArrangedSubview(makeToggleChip("顶部数字行", on: settings.showNumberRow, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.showNumberRow.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.showNumberRow.toggle() }
         })
         stackView.addArrangedSubview(row2)
 
@@ -577,18 +566,10 @@ final class QuickSettingsSheetView: UIView {
         row3.spacing = 6
 
         row3.addArrangedSubview(makeToggleChip("滑行输入", on: settings.glideTypingEnabled, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.glideTypingEnabled.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.glideTypingEnabled.toggle() }
         })
         row3.addArrangedSubview(makeToggleChip("截屏传后删", on: settings.autoDeleteUploadedScreenshot, theme: theme) { [weak self] in
-            guard let self else { return }
-            self.settings.autoDeleteUploadedScreenshot.toggle()
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
+            self?.commitSettingsChange { $0.autoDeleteUploadedScreenshot.toggle() }
         })
         row3.addArrangedSubview(makeToggleChip("🔐 一键权限", on: false, theme: theme) { [weak self] in
             self?.onOpenPermissions?()
@@ -601,16 +582,14 @@ final class QuickSettingsSheetView: UIView {
         row4.spacing = 6
 
         row4.addArrangedSubview(makeToggleChip("译:\(settings.translateTargetLang)", on: true, theme: theme) { [weak self] in
-            guard let self else { return }
-            let langs = TranslateTargetLanguage.allCases.map(\.rawValue)
-            if let idx = langs.firstIndex(of: self.settings.translateTargetLang) {
-                self.settings.translateTargetLang = langs[(idx + 1) % langs.count]
-            } else {
-                self.settings.translateTargetLang = langs.first ?? "英文"
+            self?.commitSettingsChange { s in
+                let langs = TranslateTargetLanguage.allCases.map(\.rawValue)
+                if let idx = langs.firstIndex(of: s.translateTargetLang) {
+                    s.translateTargetLang = langs[(idx + 1) % langs.count]
+                } else {
+                    s.translateTargetLang = langs.first ?? "英文"
+                }
             }
-            self.settings.save()
-            self.onSettingsChanged?(self.settings)
-            self.rebuild()
         })
         row4.addArrangedSubview(makeToggleChip("📐 编辑台", on: false, theme: theme) { [weak self] in
             self?.onOpenEditPad?()
@@ -656,6 +635,46 @@ final class QuickSettingsSheetView: UIView {
         row.addArrangedSubview(lbl)
         row.addArrangedSubview(seg)
         return row
+    }
+
+    /// 「今天 X 字 · 本周 Y 字 · 连续 Z 天」：隔离沙盒下点按带回 App，共享目录下打开统计页。
+    private func makeStatisticsRow(theme: ResolvedTheme) -> UIView {
+        let summary = TypingStatsStore.shared.summary()
+        let canReturn = AppGroup.isAvailable || hasFullAccess
+        let canTap = !settings.typingStatsEnabled || canReturn
+        let button = ActionClosureButton(type: .system)
+        button.contentHorizontalAlignment = .leading
+        button.titleLabel?.numberOfLines = 0
+        button.contentEdgeInsets = UIEdgeInsets(top: 9, left: 12, bottom: 9, right: 12)
+        button.layer.cornerRadius = 10
+        button.layer.cornerCurve = .continuous
+        button.backgroundColor = theme.keyFill
+        let headline = settings.typingStatsEnabled
+            ? "今天 \(summary.todayChars) 字 · 本周 \(summary.weekChars) 字 · 连续 \(summary.streakDays) 天"
+            : "打字统计已关闭"
+        let detail: String
+        if !settings.typingStatsEnabled {
+            detail = "点按前往灵犀 App 统计页重新开启"
+        } else if AppGroup.isAvailable {
+            detail = "点按在 App 查看完整统计"
+        } else if hasFullAccess {
+            detail = "点按带回 App · 只带字数、时长等数字，不含输入内容"
+        } else {
+            detail = "带回 App 需要在系统设置里允许完全访问"
+        }
+        let text = NSMutableAttributedString(string: headline, attributes: [
+            .font: UIFont.systemFont(ofSize: 13.5, weight: .semibold),
+            .foregroundColor: theme.keyText
+        ])
+        text.append(NSAttributedString(string: "\n" + detail, attributes: [
+            .font: UIFont.systemFont(ofSize: 11.5),
+            .foregroundColor: canTap ? theme.keyHintText : UIColor.systemOrange
+        ]))
+        button.setAttributedTitle(text, for: .normal)
+        button.accessibilityLabel = headline + "。" + detail
+        button.isEnabled = canTap
+        button.actionHandler = { [weak self] in self?.onReturnStatistics?() }
+        return button
     }
 
     private func makeToggleChip(_ title: String, on: Bool, theme: ResolvedTheme, action: @escaping () -> Void) -> UIButton {

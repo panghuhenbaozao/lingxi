@@ -26,6 +26,7 @@ struct CustomWordEntry: Codable, Identifiable, Equatable {
 /// 自定义编码词表存储（支持直接作为常用语列表展示与 TSV 导入导出）。
 final class CustomWordStore {
     private static let fileName = "lingxi_custom_words.json"
+    private static let cacheLock = NSLock()
     private static var cached: [CustomWordEntry]?
     private static var cachedMTime: Date?
     private static var lastStatCheckTime: CFAbsoluteTime = 0
@@ -38,18 +39,29 @@ final class CustomWordStore {
 
     static func load(force: Bool = false) -> [CustomWordEntry] {
         let now = CFAbsoluteTimeGetCurrent()
-        // 打字热路径 10 秒内纯内存直返，彻底杜绝逐键磁盘 stat 开销
+        cacheLock.lock()
+        // 打字热路径 10 秒内纯内存直返，彻底杜绝逐键磁盘 stat 开销与跨线程数据竞争
         if !force, let cached, now - lastStatCheckTime < 10.0 {
+            cacheLock.unlock()
             return cached
         }
-        lastStatCheckTime = now
+        let prevMTime = cachedMTime
+        let prevCached = cached
+        cacheLock.unlock()
+
         let mtime = AppGroup.modificationDate(of: fileName)
-        if !force, let cached, cachedMTime == mtime {
-            return cached
+        if !force, let prevCached, prevMTime == mtime {
+            cacheLock.lock()
+            lastStatCheckTime = now
+            cacheLock.unlock()
+            return prevCached
         }
         let loaded = AppGroup.readJSON([CustomWordEntry].self, from: fileName) ?? defaults
+        cacheLock.lock()
         cached = loaded
         cachedMTime = mtime
+        lastStatCheckTime = now
+        cacheLock.unlock()
         return loaded
     }
 
@@ -57,9 +69,12 @@ final class CustomWordStore {
     static func save(_ entries: [CustomWordEntry]) -> Bool {
         let ok = AppGroup.writeJSON(entries, to: fileName)
         if ok {
+            let mtime = AppGroup.modificationDate(of: fileName)
+            cacheLock.lock()
             cached = entries
-            cachedMTime = AppGroup.modificationDate(of: fileName)
+            cachedMTime = mtime
             lastStatCheckTime = CFAbsoluteTimeGetCurrent()
+            cacheLock.unlock()
         }
         return ok
     }

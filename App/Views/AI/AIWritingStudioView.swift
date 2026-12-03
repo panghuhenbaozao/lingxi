@@ -251,6 +251,7 @@ struct AIWritingStudioView: View {
     @State private var mode = 0 // 0 = 模板工坊, 1 = 长文拆解
     @State private var selectedCategory = "全部"
     @State private var activeTemplate: WritingTemplate?
+    @State private var pendingWorkbenchDraft: String?
 
     // 长文拆解状态
     @State private var digestInput = ""
@@ -273,6 +274,7 @@ struct AIWritingStudioView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                LXAINeedsSetupBanner(featureName: "模板写作与长文拆解")
                 Picker("模式", selection: $mode) {
                     Text("12 套场景模板").tag(0)
                     Text("长文 / 群聊拆解").tag(1)
@@ -289,14 +291,19 @@ struct AIWritingStudioView: View {
             .padding(16)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Color(.systemGroupedBackground))
+        .background(Color(Design.Palette.page))
         .navigationTitle("模板写作与长文拆解")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($feedback)
-        .sheet(item: $activeTemplate) { tpl in
-            WritingTemplateRunnerSheet(template: tpl, onSendToWorkbench: { draft in
-                activeTemplate = nil
+        .sheet(item: $activeTemplate, onDismiss: {
+            if let draft = pendingWorkbenchDraft {
+                pendingWorkbenchDraft = nil
                 onSendToWorkbench(draft)
+            }
+        }) { tpl in
+            WritingTemplateRunnerSheet(template: tpl, onSendToWorkbench: { draft in
+                pendingWorkbenchDraft = draft
+                activeTemplate = nil
             })
             .environmentObject(appState)
         }
@@ -640,7 +647,7 @@ struct WritingTemplateRunnerSheet: View {
                                     .textSelection(.enabled)
 
                                 if !isRunning {
-                                    HStack(spacing: 8) {
+                                    LXFlowLayout(spacing: 8, lineSpacing: 8) {
                                         Button {
                                             UIPasteboard.general.string = output
                                             feedback = "已复制成品"
@@ -657,8 +664,8 @@ struct WritingTemplateRunnerSheet: View {
                                         .buttonStyle(LXCapsuleButtonStyle(prominent: false))
 
                                         Button {
-                                            appState.addQuickPhrase(title: String(template.title.prefix(8)), content: output, category: "模板成稿")
-                                            feedback = "已存为快捷短语"
+                                            let saved = appState.addQuickPhrase(title: String(template.title.prefix(8)), content: output, category: "模板成稿")
+                                            feedback = saved ? "已存为快捷短语" : "保存失败，请重试"
                                         } label: {
                                             Label("存短语", systemImage: "text.badge.plus")
                                         }

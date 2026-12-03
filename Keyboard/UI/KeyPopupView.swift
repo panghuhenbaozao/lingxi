@@ -27,6 +27,9 @@ final class KeyPopupView: UIView {
 
         singleLabel.textAlignment = .center
         singleLabel.font = .systemFont(ofSize: 26, weight: .regular)
+        singleLabel.adjustsFontSizeToFitWidth = true
+        singleLabel.minimumScaleFactor = 0.55
+        singleLabel.lineBreakMode = .byTruncatingTail
         addSubview(singleLabel)
 
         alternativesStack.axis = .horizontal
@@ -60,14 +63,14 @@ final class KeyPopupView: UIView {
         singleLabel.isHidden = false
         singleLabel.text = text
 
-        let bubbleWidth = max(anchorRect.width + 16, 46)
+        let bubbleWidth = max(anchorRect.width + 16, text.count >= 2 ? 64 : 46)
         let bubbleHeight: CGFloat = 46
         let rawX = anchorRect.midX - bubbleWidth / 2
         let clampedX = min(max(4, rawX), max(4, hostBounds.width - bubbleWidth - 4))
         let y = max(-42, anchorRect.minY - bubbleHeight + 4)
 
         frame = CGRect(x: clampedX, y: y, width: bubbleWidth, height: bubbleHeight)
-        singleLabel.frame = CGRect(x: 0, y: 2, width: bubbleWidth, height: bubbleHeight - 6)
+        singleLabel.frame = CGRect(x: 4, y: 2, width: bubbleWidth - 8, height: bubbleHeight - 6)
         updateBubblePath(rect: bounds)
         isHidden = false
         alpha = 1.0

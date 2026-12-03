@@ -1,59 +1,107 @@
 import SwiftUI
 
-// MARK: - 打字统计、26 键触控热力图校准与进化周报
+// MARK: - 打字统计
 ///
-/// 结构（从「一眼看懂」到「深入了解」）：
-/// 1. 总览：今日 / 累计 / 速度 / 连续天数 + 一句话周报与建议
-/// 2. 近 30 天趋势（按日历补齐空白天，不再跳过没打字的日子）
-/// 3. 24 小时活跃时段（标出高峰时段）
-/// 4. 习惯标签 + 引擎调优建议（一键应用）
-/// 5. 易混音统计（达到阈值可直接开启对应模糊音）
-/// 6. 26 键触控热力图（带图例）
-/// 7. 词库领域分布
-/// 8. 隐私说明 + 清除数据（二次确认）
+/// 数据只由键盘记录。共享目录可用时 App 直接读；隔离沙盒下只来自键盘「带回 App」的回执。
+/// 结构：回顾卡片 → 时间范围与数据新鲜度 → 核心指标 → 趋势 → 年度热力图 → 时段 → 输入方案
+/// → AI → 个人记录 → 本周小结 → 习惯与校准（原有内容） → 数据管理。
 struct TypingStatsView: View {
     @EnvironmentObject private var appState: AppState
     @State private var toast: String?
-    @State private var touchProfile: TouchCalibrationProfile = TouchCalibrationProfile()  // 真实数据在 onAppear 读取
-    @State private var confirmClearAll = false
+    @State private var touchProfile: TouchCalibrationProfile = TouchCalibrationProfile()
     @State private var confirmResetCalibration = false
-    /// 以下统计需要读盘和遍历词库：只在进入页面 / 数据变化后计算，避免每次刷新界面（如弹出提示）都重算
     @State private var digest: WeeklyEvolutionDigest?
-    @State private var dayBars: [DayBar] = []
     @State private var domainAnalysis: LexiconDomainAffinity?
+
+    @State private var period: TypingStatsPeriod = .week
+    @State private var anchor = Date()
+    @State private var analytics = TypingStatsAnalytics(snapshot: TypingStatsSnapshot())
+    @State private var dismissedRecapKey = UserDefaults.standard.string(forKey: TypingStatsView.recapDefaultsKey)
+    @State private var csvDocument: TypingStatsCSVDocument?
+    @State private var showExporter = false
+    @State private var confirmClear = false
+    @State private var clearBeforeDay = Calendar.current.startOfDay(for: Date())
+    @State private var confirmClearBefore = false
+    @State private var showDataImportSheet = false
+
+    private static let recapDefaultsKey = "lingxi.stats.dismissedMonthRecap"
+
+    private var hasAnyData: Bool { !analytics.dailyRows.isEmpty }
+    private var periodSummary: TypingStatsPeriodSummary { analytics.summary(period: period, anchor: anchor) }
 
     var body: some View {
         Form {
-            overviewSection
-            trendSection
-            hourlyRhythmSection
+            if let recap = analytics.previousMonthRecap(), recap.monthKey != dismissedRecapKey {
+                Section {
+                    TypingMonthRecapCard(recap: recap, calendar: analytics.calendar) {
+                        dismissedRecapKey = recap.monthKey
+                        UserDefaults.standard.set(recap.monthKey, forKey: Self.recapDefaultsKey)
+                    }
+                }
+            }
+            rangeSection
+            if !appState.settings.typingStatsEnabled {
+                Section {
+                    LXToggleRow("记录每日打字量", subtitle: "关闭期间键盘不记录任何统计；已有数据仍可浏览",
+                                isOn: $appState.settings.typingStatsEnabled)
+                } footer: {
+                    Text("只记录字数、时长、时段等数字，不记录输入内容；密码框和无痕模式下不记录。")
+                }
+            }
+            if hasAnyData {
+                dashboardSections
+            } else {
+                emptySection
+            }
             habitAndTuningSection
             confusionMatrixSection
             touchCalibrationHeatmapSection
             lexiconDomainSection
-            privacySection
+            dataSection
         }
         .navigationTitle("打字统计")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($toast)
+        .sheet(isPresented: $showDataImportSheet, onDismiss: { reloadStatistics() }) {
+            KeyboardDataImportView()
+                .environmentObject(appState)
+        }
         .onAppear {
             appState.refreshAll()
+            reloadStatistics()
             reloadDerivedStats()
         }
-        .onChange(of: appState.settings.typingStatsEnabled) { _ in
-            reloadDerivedStats()
+        .onChange(of: appState.typingStatsSummary) { _ in reloadStatistics() }
+        .onChange(of: appState.keyboardDataImport) { _ in reloadStatistics() }
+        .onChange(of: period) { _ in anchor = Date() }
+        .fileExporter(isPresented: $showExporter, document: csvDocument, contentType: .commaSeparatedText,
+                      defaultFilename: "lingxi-typing-stats") { result in
+            switch result {
+            case .success: toast = "已导出统计表格"
+            case .failure(let error):
+                let ns = error as NSError
+                if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.userCancelled.rawValue { return }
+                toast = "导出没有完成"
+            }
         }
-        .confirmationDialog("清除全部打字数据？", isPresented: $confirmClearAll, titleVisibility: .visible) {
-            Button("清除", role: .destructive) {
-                TypingStatsStore.shared.clearAll()
-                TypingHabitTracker.shared.clearAllLocalHabits()
-                TouchOffsetCalibrator.shared.reset()
-                appState.refreshAll()
-                reloadDerivedStats()
-                toast = "已清除全部打字数据"
+        .confirmationDialog("清除打字统计？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("只清除字数统计", role: .destructive) { clearStatistics(alsoHabits: false) }
+            Button("同时清除习惯画像和按键校准", role: .destructive) { clearStatistics(alsoHabits: true) }
+        } message: {
+            Text("清除后无法恢复。App 和键盘不互通时，清除时刻会随下一次配置交接带给键盘，键盘里的旧统计也会删除。")
+        }
+        .confirmationDialog("清除这一天之前的统计？", isPresented: $confirmClearBefore, titleVisibility: .visible) {
+            Button("清除 " + TypingStatsFormat.formatter("M月d日", calendar: analytics.calendar).string(from: clearBeforeDay) + " 之前的统计",
+                   role: .destructive) {
+                if appState.clearTypingStatistics(before: analytics.calendar.startOfDay(for: clearBeforeDay)) {
+                    reloadStatistics()
+                    toast = "已清除所选日期之前的统计"
+                } else {
+                    toast = "没有清除，请检查可用空间后重试"
+                }
             }
         } message: {
-            Text("字数统计、每日趋势、时段分布、习惯画像和按键校准都会被清空，无法恢复。")
+            Text("所选日期当天及之后的数据保留。")
         }
         .confirmationDialog("重置按键校准？", isPresented: $confirmResetCalibration, titleVisibility: .visible) {
             Button("重置", role: .destructive) {
@@ -66,287 +114,234 @@ struct TypingStatsView: View {
         }
     }
 
-    // MARK: - 1. 总览
+    // MARK: - 时间范围与数据新鲜度
 
-    private var overviewSection: some View {
-        let summary = appState.typingStatsSummary
-        let profile = appState.habitProfile
-        let avgSpeed = max(summary.averageCharsPerMinute, profile.avgCPM)
-        let total = max(summary.totalChars, profile.totalChars)
-
+    private var rangeSection: some View {
+        let interval = analytics.interval(period: period, anchor: anchor)
+        let previous = analytics.shiftedAnchor(period: period, anchor: anchor, offset: -1)
+        let next = analytics.shiftedAnchor(period: period, anchor: anchor, offset: 1)
         return Section {
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    statTile("今日上屏", value: summary.todayChars.formatted(), unit: "字", icon: "keyboard")
-                    statTile("累计上屏", value: total.formatted(), unit: "字", icon: "text.alignleft")
-                }
-                HStack(spacing: 10) {
-                    statTile(
-                        "平均速度",
-                        value: avgSpeed > 0.5 ? String(format: "%.0f", avgSpeed) : "--",
-                        unit: avgSpeed > 0.5 ? "字/分" : "",
-                        icon: "speedometer",
-                        detail: profile.peakCPM > 0.5 ? String(format: "最快 %.0f 字/分", profile.peakCPM) : nil
-                    )
-                    statTile(
-                        "连续打字",
-                        value: "\(summary.streakDays)",
-                        unit: "天",
-                        icon: "flame",
-                        detail: summary.dayCount > 0 ? "共 \(summary.dayCount) 天有记录" : nil
-                    )
-                }
+            Picker("统计范围", selection: $period) {
+                ForEach(TypingStatsPeriod.allCases) { Text($0.title).tag($0) }
             }
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
-
-            if let digest {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(digest.headline)
+            .pickerStyle(.segmented)
+            HStack {
+                if period != .all {
+                    Button { if let previous { anchor = previous } } label: {
+                        Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 44)
+                    }
+                    .disabled(previous == nil)
+                    .accessibilityLabel("上一个" + period.title)
+                }
+                Spacer()
+                Text(TypingStatsFormat.rangeTitle(period: period, interval: interval, calendar: analytics.calendar))
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color(Design.Palette.ink))
-                    .fixedSize(horizontal: false, vertical: true)
-                LXFlowLayout(spacing: 6, lineSpacing: 6) {
-                    LXTag(text: "活跃 \(Self.formatActiveSeconds(summary.totalActiveSeconds))", icon: "clock")
-                    if digest.estimatedMinutesSavedByAI > 0 {
-                        LXTag(text: "AI 省时约 \(digest.estimatedMinutesSavedByAI) 分钟", icon: "sparkles", tint: Color(Design.Palette.accent), filled: true)
+                    .multilineTextAlignment(.center)
+                Spacer()
+                if period != .all {
+                    Button { if let next { anchor = next } } label: {
+                        Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 44)
                     }
-                    if profile.avgWordLength > 0 {
-                        LXTag(text: String(format: "平均每词 %.1f 字", profile.avgWordLength))
-                    }
-                }
-                if !digest.advice.isEmpty {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "lightbulb")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(Design.Palette.accent))
-                            .padding(.top, 1)
-                        Text(digest.advice)
-                            .font(.footnote)
-                            .foregroundStyle(Color(Design.Palette.charcoal))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(Design.Palette.accentSoft), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                if !digest.topLearnedWords.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("最近学会的常用词")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(Design.Palette.stone))
-                        LXFlowLayout(spacing: 6, lineSpacing: 6) {
-                            ForEach(digest.topLearnedWords, id: \.self) { w in
-                                LXTag(text: w, tint: Color(Design.Palette.accent), filled: true)
-                            }
-                        }
-                    }
+                    .disabled(next == nil)
+                    .accessibilityLabel("下一个" + period.title)
                 }
             }
-            .padding(.vertical, 6)
+            .buttonStyle(.borderless)
+            if !AppGroup.isAvailable { freshnessRow }
+        } footer: {
+            if period == .all {
+                Text("保留最近 3 年的数据。")
             }
-        } header: {
-            Text("总览")
         }
     }
 
-    private func statTile(_ title: String, value: String, unit: String, icon: String, detail: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(Design.Palette.accent))
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(Color(Design.Palette.stone))
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(value)
-                    .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Color(Design.Palette.ink))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                if !unit.isEmpty {
-                    Text(unit)
-                        .font(.caption)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                }
-            }
-            Text(detail ?? " ")
-                .font(.caption2)
-                .foregroundStyle(Color(Design.Palette.stone))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(Design.Palette.canvas), in: RoundedRectangle(cornerRadius: Design.Radius.cardSmall, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Design.Radius.cardSmall, style: .continuous)
-                .stroke(Color(Design.Palette.hairline), lineWidth: 0.5)
-        )
-        .accessibilityElement(children: .combine)
-    }
-
-    // MARK: - 2. 近 30 天趋势（按日历补齐 30 天）
-
-    private static let dayFormatter: DateFormatter = {
-        // 与 TypingStatsStore 的日期键格式保持一致
-        let fmt = DateFormatter()
-        fmt.calendar = Calendar(identifier: .gregorian)
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyy-MM-dd"
-        return fmt
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        return f
     }()
 
-    private struct DayBar: Identifiable {
-        let key: String
-        let date: Date
-        let chars: Int
-        var id: String { key }
+    /// 隔离沙盒下 App 看不到键盘的实时统计，必须写明数据截至何时、怎样更新
+    private var freshnessRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let at = appState.keyboardDataImport.keyboardDataAt {
+                Label("键盘数据更新于 " + Self.relativeFormatter.localizedString(for: at, relativeTo: Date()),
+                      systemImage: "arrow.triangle.2.circlepath")
+                    .font(.subheadline)
+            } else {
+                Label("还没有从键盘带回过统计", systemImage: "exclamationmark.circle")
+                    .font(.subheadline)
+            }
+            Text("App 和键盘的数据不互通。在键盘的快捷设置里点「今天 … 字」那一行即可带回；需要允许完全访问。")
+                .font(.footnote)
+                .foregroundStyle(Color(Design.Palette.stone))
+                .fixedSize(horizontal: false, vertical: true)
+            if let suggestion = appState.keyboardServiceSuggestion {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("键盘正在使用「\(suggestion.serviceName)」", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                    Text("App 当前使用的是「\(appState.aiConfig.activeServiceName)」。可以一键对齐，也可以各用各的。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button("App 也切换过去") {
+                            appState.acceptKeyboardServiceSuggestion(suggestion)
+                            toast = "已切换到「\(suggestion.serviceName)」"
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: true))
+                        Button("保持不变") {
+                            appState.keyboardServiceSuggestion = nil
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                    }
+                }
+                .padding(12)
+                .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: Design.Radius.cardSmall, style: .continuous))
+            }
+            HStack(spacing: 12) {
+                PasteButton(payloadType: String.self) { values in
+                    guard let text = values.first else { return }
+                    let result = appState.importKeyboardText(text)
+                    toast = result.message
+                    reloadStatistics()
+                }
+                .accessibilityLabel("粘贴键盘数据")
+                Button("查看带回步骤") {
+                    showDataImportSheet = true
+                }
+                .font(.footnote.weight(.medium))
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
-    private func last30Days() -> [DayBar] {
-        let recorded = Dictionary(
-            TypingStatsStore.shared.recentDays(limit: 30).map { ($0.day, $0.chars) },
-            uniquingKeysWith: { a, _ in a }
-        )
-        let cal = Calendar(identifier: .gregorian)
-        let today = cal.startOfDay(for: Date())
-        return (0..<30).reversed().compactMap { offset in
-            guard let date = cal.date(byAdding: .day, value: -offset, to: today) else { return nil }
-            let key = Self.dayFormatter.string(from: date)
-            return DayBar(key: key, date: date, chars: recorded[key] ?? 0)
+    private var emptySection: some View {
+        Section {
+            if AppGroup.isAvailable {
+                LXEmptyState(icon: "chart.bar", title: "还没有统计",
+                             message: "用灵犀键盘打字后，字数、时长和时段会记录在这里。只记录数字，不记录内容。")
+            } else {
+                LXEmptyState(icon: "arrow.down.doc", title: "等待键盘带回数据",
+                             message: "个人签名下 App 读不到键盘的统计。打开键盘快捷设置，点最上面「今天 … 字」那一行，再回到这里。")
+            }
         }
     }
+
+    // MARK: - 统计内容
 
     @ViewBuilder
-    private var trendSection: some View {
-        if appState.settings.typingStatsEnabled {
-            let bars = dayBars
-            let maxChars = max(bars.map(\.chars).max() ?? 0, 1)
-            let activeDays = bars.filter { $0.chars > 0 }.count
-            let total30 = bars.reduce(0) { $0 + $1.chars }
-            let todayKey = bars.last?.key
-            Section {
-                if activeDays == 0 {
-                    LXEmptyState(
-                        icon: "chart.bar",
-                        title: "还没有趋势数据",
-                        message: "用灵犀键盘打字后，每天的上屏字数会自动记录在这里。"
-                    )
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(total30.formatted())
-                                .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(Color(Design.Palette.ink))
-                            Text("字 · \(activeDays) 天有打字")
-                                .font(.caption)
-                                .foregroundStyle(Color(Design.Palette.stone))
-                            Spacer()
-                            Text("日均 \((total30 / max(activeDays, 1)).formatted())")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(Color(Design.Palette.stone))
-                        }
-                        HStack(alignment: .bottom, spacing: 2) {
-                            ForEach(bars) { bar in
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(barColor(chars: bar.chars, isToday: bar.key == todayKey))
-                                    .frame(height: bar.chars > 0 ? max(4, CGFloat(bar.chars) / CGFloat(maxChars) * 80) : 2)
-                                    .frame(maxWidth: .infinity)
-                            }
-                        }
-                        .frame(height: 80, alignment: .bottom)
-                        HStack {
-                            Text(bars.first.map { $0.date.formatted(.dateTime.month(.defaultDigits).day()) } ?? "")
-                            Spacer()
-                            Text("今天")
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                    }
-                    .padding(.vertical, 6)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("近 30 天共上屏 \(total30) 字，其中 \(activeDays) 天有打字")
-                }
-            } header: {
-                Text("近 30 天")
-            }
-        } else {
-            Section {
-                LXToggleRow(
-                    "记录每日打字量",
-                    subtitle: "开启后可以查看近 30 天趋势和连续打字天数",
-                    isOn: $appState.settings.typingStatsEnabled
-                )
-            } header: {
-                Text("近 30 天")
-            } footer: {
-                Text("只记录字数和时长，不记录任何输入内容；密码、邮箱、网址输入框自动跳过。")
-            }
+    private var dashboardSections: some View {
+        let summary = periodSummary
+        let interval = summary.interval
+        Section {
+            TypingStatsMetricGrid(summary: summary)
+                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        } header: {
+            Text("核心指标")
+        } footer: {
+            Text(summary.comparisonLabel + "。删除率是删除次数除以字数。")
         }
-    }
 
-    private func barColor(chars: Int, isToday: Bool) -> Color {
-        if chars == 0 { return Color(Design.Palette.hairline) }
-        return Color(Design.Palette.accent).opacity(isToday ? 1 : 0.55)
-    }
-
-    // MARK: - 3. 24 小时活跃时段
-
-    private var hourlyRhythmSection: some View {
-        let rhythm = appState.habitProfile.hourlyRhythm
-        let counts = (0..<24).map { rhythm[String($0)] ?? 0 }
-        let maxVal = max(counts.max() ?? 0, 1)
-        let hasData = counts.contains { $0 > 0 }
-        let peakHour = counts.firstIndex(of: counts.max() ?? 0) ?? 0
-
-        return Section {
-            if !hasData {
-                LXEmptyState(
-                    icon: "clock",
-                    title: "还没有时段数据",
-                    message: "多打几天字，就能看出你一天里什么时候打字最多。"
-                )
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
-                        Text("高峰时段")
-                            .font(.caption)
-                            .foregroundStyle(Color(Design.Palette.stone))
-                        Text(String(format: "%02d:00 – %02d:00", peakHour, (peakHour + 1) % 24))
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(Color(Design.Palette.ink))
-                    }
-                    HStack(alignment: .bottom, spacing: 2) {
-                        ForEach(0..<24, id: \.self) { hour in
-                            let count = counts[hour]
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(count == 0
-                                      ? Color(Design.Palette.hairline)
-                                      : Color(Design.Palette.accent).opacity(hour == peakHour ? 1 : 0.55))
-                                .frame(height: count > 0 ? max(4, CGFloat(count) / CGFloat(maxVal) * 60) : 2)
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                    .frame(height: 60, alignment: .bottom)
-                    HStack(spacing: 0) {
-                        ForEach([0, 6, 12, 18], id: \.self) { h in
-                            Text(String(format: "%02d", h))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        Text("24")
-                    }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Color(Design.Palette.stone))
-                }
-                .padding(.vertical, 6)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(String(format: "打字高峰在 %d 点到 %d 点", peakHour, (peakHour + 1) % 24))
+        Section {
+            TypingStatsTrendChart(points: analytics.trend(period: period, anchor: anchor), period: period)
+            NavigationLink {
+                TypingStatsDailyTableView(rows: analytics.rows(period: period, anchor: anchor),
+                                          calendar: analytics.calendar, title: "每日明细")
+            } label: {
+                Label("查看每日明细", systemImage: "tablecells")
             }
         } header: {
-            Text("一天中的打字时段")
+            Text("趋势")
         }
+
+        Section {
+            // 「全部」时显示今年，其余显示所选时间段所在的年份
+            TypingStatsHeatmap(analytics: analytics,
+                               year: analytics.calendar.component(.year, from: period == .all ? Date() : interval.start))
+        } header: {
+            Text("年度热力图")
+        }
+
+        let hourly = analytics.hourly(period: period, anchor: anchor)
+        if hourly.contains(where: { $0 > 0 }) {
+            Section {
+                TypingStatsHourlyChart(counts: hourly)
+            } header: {
+                Text("一天中的打字时段")
+            }
+        }
+
+        let schemes = analytics.schemes(period: period, anchor: anchor)
+        if !schemes.isEmpty {
+            Section {
+                TypingStatsSchemeList(shares: schemes)
+            } header: {
+                Text("输入方案")
+            }
+        }
+
+        Section {
+            TypingStatsAIUsageSummary(usage: appState.aiUsage, interval: interval, calendar: analytics.calendar)
+        } header: {
+            Text("AI")
+        } footer: {
+            if !AppGroup.isAvailable {
+                Text("键盘里的 AI 用量截至最近一次带回。")
+            }
+        }
+
+        Section {
+            TypingStatsRecordsView(records: analytics.records, calendar: analytics.calendar)
+            if !analytics.availableYears.isEmpty {
+                NavigationLink {
+                    TypingYearRecapView(analytics: analytics)
+                } label: {
+                    Label("年度回顾", systemImage: "sparkles.rectangle.stack")
+                }
+            }
+        } header: {
+            Text("个人记录")
+        }
+
+        if let digest {
+            Section {
+                weeklyDigest(digest)
+            } header: {
+                Text("本周小结")
+            }
+        }
+    }
+
+    private func weeklyDigest(_ digest: WeeklyEvolutionDigest) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(digest.headline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(Design.Palette.ink))
+                .fixedSize(horizontal: false, vertical: true)
+            if digest.estimatedMinutesSavedByAI > 0 {
+                LXTag(text: "AI 省时约 \(digest.estimatedMinutesSavedByAI) 分钟", icon: "sparkles",
+                      tint: Color(Design.Palette.accent), filled: true)
+            }
+            if !digest.advice.isEmpty {
+                Label(digest.advice, systemImage: "lightbulb")
+                    .font(.footnote)
+                    .foregroundStyle(Color(Design.Palette.charcoal))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !digest.topLearnedWords.isEmpty {
+                Text("最近学会的常用词")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(Design.Palette.stone))
+                LXFlowLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(digest.topLearnedWords, id: \.self) { word in
+                        LXTag(text: word, tint: Color(Design.Palette.accent), filled: true)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     // MARK: - 4. 习惯标签与调优建议
@@ -640,33 +635,64 @@ struct TypingStatsView: View {
         }
     }
 
-    // MARK: - 8. 隐私与清除
+    // MARK: - 8. 数据管理
 
-    private var privacySection: some View {
+    private var dataSection: some View {
         Section {
+            if appState.settings.typingStatsEnabled {
+                LXToggleRow("记录每日打字量", subtitle: "只记录数字，不记录输入内容",
+                            isOn: $appState.settings.typingStatsEnabled)
+            }
+            Button {
+                csvDocument = TypingStatsCSVDocument(text: analytics.csv())
+                showExporter = true
+            } label: {
+                Label("导出 CSV 表格", systemImage: "square.and.arrow.up")
+            }
+            .disabled(!hasAnyData)
+            DatePicker("清除这一天之前", selection: $clearBeforeDay,
+                       in: ...Date(), displayedComponents: .date)
+            Button(role: .destructive) { confirmClearBefore = true } label: {
+                Text("清除所选日期之前的统计")
+            }
+            .disabled(!hasAnyData)
+            Button(role: .destructive) { confirmClear = true } label: {
+                Text("清除全部打字统计")
+            }
             NavigationLink {
                 CloudAccountView()
             } label: {
-                LXNavRow(
-                    icon: "lock.icloud",
-                    title: "在多台设备间同步",
-                    subtitle: "以上统计离线可用；登录后可端到端加密同步"
-                )
-            }
-            Button(role: .destructive) {
-                confirmClearAll = true
-            } label: {
-                Text("清除全部打字数据")
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                LXNavRow(icon: "lock.icloud", title: "在多台设备间同步",
+                         subtitle: "统计离线可用；登录后可端到端加密同步")
             }
         } header: {
             Text("数据与隐私")
         } footer: {
-            Text("这里所有数据只在本机记录字数、时长和按键偏移等数字，永不记录任何输入内容。")
+            Text("表格每天一行，只有日期和计数。所有统计只在本机记录字数、时长、时段和按键偏移等数字，不记录任何输入内容。")
         }
     }
 
-    /// 重新计算周报、30 天柱状图和词库领域（读盘 + 遍历词库，只在需要时调用）
+    private func clearStatistics(alsoHabits: Bool) {
+        guard appState.clearTypingStatistics() else {
+            toast = "没有清除，请检查可用空间后重试"
+            return
+        }
+        if alsoHabits {
+            TypingHabitTracker.shared.clearAllLocalHabits()
+            TouchOffsetCalibrator.shared.reset()
+        }
+        appState.refreshAll()
+        reloadStatistics()
+        reloadDerivedStats()
+        toast = alsoHabits ? "已清除统计、习惯画像和按键校准" : "已清除打字统计"
+    }
+
+    private func reloadStatistics() {
+        analytics = TypingStatsAnalytics(snapshot: TypingStatsStore.shared.snapshot())
+        if anchor > Date() { anchor = Date() }
+    }
+
+    /// 周报和词库领域需要读盘和遍历词库：只在进入页面、清除数据后计算
     private func reloadDerivedStats() {
         touchProfile = TouchOffsetCalibrator.shared.currentProfile()
         digest = AIAutoInsightService.buildWeeklyEvolutionDigest(
@@ -675,13 +701,6 @@ struct TypingStatsView: View {
             userWords: appState.userWords,
             ledger: appState.aiUsageLedger
         )
-        dayBars = appState.settings.typingStatsEnabled ? last30Days() : []
         domainAnalysis = TypingHabitTracker.analyzeLexiconDomains(words: appState.userWords.map(\.word))
-    }
-
-    private static func formatActiveSeconds(_ seconds: TimeInterval) -> String {
-        if seconds >= 3600 { return String(format: "%.1f 小时", seconds / 3600) }
-        if seconds >= 60 { return String(format: "%.0f 分钟", seconds / 60) }
-        return String(format: "%.0f 秒", seconds)
     }
 }

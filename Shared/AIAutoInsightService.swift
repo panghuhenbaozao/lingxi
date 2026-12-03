@@ -1096,6 +1096,8 @@ struct InlineAICommandMatch: Equatable {
     var preferDeep: Bool = false
     var isThreeVariants: Bool = false
     var offlineMacro: InlineOfflineMacroKind? = nil
+    var route: AIRoute? = nil
+    var featureTag: String = "ai_direct"
 }
 
 enum InlineAICommandDetector {
@@ -1107,6 +1109,19 @@ enum InlineAICommandDetector {
         let preferDeep: Bool
         let isThreeVariants: Bool
         var offlineMacro: InlineOfflineMacroKind? = nil
+        var route: AIRoute? = nil
+    }
+
+    private static func featureTag(forToken token: String) -> String {
+        switch token.lowercased() {
+        case "/en": return AIPresetAction.translateEn.rawValue
+        case "/zh": return AIPresetAction.translateZh.rawValue
+        case "/eq": return AIPresetAction.eqReply.rawValue
+        case "/fix": return AIPresetAction.proofread.rawValue
+        case "/sum", "/list", "/xhs": return "custom_prompt"
+        case "/3v": return "ai_three_variants"
+        default: return "custom_prompt"
+        }
     }
 
     private static func builtInSlashMacros(translateTargetLang: String) -> [SlashMacroSpec] {
@@ -1169,7 +1184,8 @@ enum InlineAICommandDetector {
                         systemPrompt: tpl.effectiveSystemPrompt,
                         preferFast: !tpl.useDeepModel,
                         preferDeep: tpl.useDeepModel,
-                        isThreeVariants: false
+                        isThreeVariants: false,
+                        route: tpl.route
                     ))
                 }
             }
@@ -1209,7 +1225,9 @@ enum InlineAICommandDetector {
                         preferFast: spec.preferFast,
                         preferDeep: spec.preferDeep,
                         isThreeVariants: spec.isThreeVariants,
-                        offlineMacro: spec.offlineMacro
+                        offlineMacro: spec.offlineMacro,
+                        route: spec.route,
+                        featureTag: featureTag(forToken: spec.token)
                     )
                 }
             }
@@ -1231,7 +1249,9 @@ enum InlineAICommandDetector {
                         preferFast: spec.preferFast,
                         preferDeep: spec.preferDeep,
                         isThreeVariants: spec.isThreeVariants,
-                        offlineMacro: spec.offlineMacro
+                        offlineMacro: spec.offlineMacro,
+                        route: spec.route,
+                        featureTag: featureTag(forToken: spec.token)
                     )
                 }
             }

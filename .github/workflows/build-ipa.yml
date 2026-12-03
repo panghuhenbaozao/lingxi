@@ -2,7 +2,7 @@ name: Build & Test Lingxi iOS IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'feat/**' ]
   workflow_dispatch:
 
 permissions:
@@ -106,6 +106,7 @@ jobs:
           retention-days: 30
 
       - name: Publish Unsigned IPA to GitHub Release (latest)
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -15,6 +15,10 @@ struct WritingLibraryView: View {
     @State private var pendingDelete: WritingSearchEntry?
     @State private var projectName = ""
     @State private var showProjectAlert = false
+    @State private var renamingProject: WritingProject?
+    @State private var renameProjectText = ""
+    @State private var pendingDeleteProject: WritingProject?
+    @State private var detailToast: String?
     @State private var exportDocument: PromptsJSONDocument?
     @State private var showExporter = false
     @State private var showImporter = false
@@ -43,6 +47,20 @@ struct WritingLibraryView: View {
                     Text("项目：" + library.projects.map(\.title).joined(separator: "、"))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                if let currentProjID = selectedProject,
+                   let currentProj = library.projects.first(where: { $0.id == currentProjID }) {
+                    HStack(spacing: 10) {
+                        Button("重命名当前项目") {
+                            renameProjectText = currentProj.title
+                            renamingProject = currentProj
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                        Button("删除项目", role: .destructive) {
+                            pendingDeleteProject = currentProj
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false, tint: Color(Design.Palette.error)))
+                    }
+                }
             } footer: { Text("本地统一搜索，不读取保险箱，不上传搜索内容。") }
             if loadFailed {
                 Section { Button("重新读取资料") { reload() } }
@@ -60,7 +78,7 @@ struct WritingLibraryView: View {
                                         Text(String(entry.text.prefix(160))).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }.buttonStyle(.plain)
-                                .swipeActions {
+                                .swipeActions(allowsFullSwipe: false) {
                                     if [.draft, .material, .term].contains(entry.kind) {
                                         Button("删除", role: .destructive) { pendingDelete = entry }
                                     }
@@ -94,9 +112,40 @@ struct WritingLibraryView: View {
             TextField("项目名称", text: $projectName)
             Button("取消", role: .cancel) { projectName = "" }
             Button("创建") {
-                mutate { $0.projects.append(WritingProject(title: projectName.trimmingCharacters(in: .whitespacesAndNewlines))) }
+                let clean = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
                 projectName = ""
+                guard !clean.isEmpty else { message = "项目名称不能为空"; return }
+                mutate { $0.projects.append(WritingProject(title: clean)) }
             }
+        }
+        .alert("重命名项目", isPresented: Binding(get: { renamingProject != nil }, set: { if !$0 { renamingProject = nil } })) {
+            TextField("项目名称", text: $renameProjectText)
+            Button("取消", role: .cancel) { renamingProject = nil }
+            Button("保存") {
+                let clean = renameProjectText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let proj = renamingProject, !clean.isEmpty else { renamingProject = nil; return }
+                mutate { lib in
+                    if let idx = lib.projects.firstIndex(where: { $0.id == proj.id }) {
+                        lib.projects[idx].title = clean
+                    }
+                }
+                renamingProject = nil
+            }
+        }
+        .confirmationDialog("删除项目「\(pendingDeleteProject?.title ?? "")」？", isPresented: Binding(get: { pendingDeleteProject != nil }, set: { if !$0 { pendingDeleteProject = nil } }), titleVisibility: .visible) {
+            Button("仅删除项目（保留文稿）", role: .destructive) {
+                guard let proj = pendingDeleteProject else { return }
+                mutate { lib in
+                    lib.projects.removeAll { $0.id == proj.id }
+                    for i in lib.drafts.indices where lib.drafts[i].projectID == proj.id { lib.drafts[i].projectID = nil }
+                    for i in lib.terms.indices where lib.terms[i].projectID == proj.id { lib.terms[i].projectID = nil }
+                    lib.materials.removeAll { $0.projectID == proj.id }
+                }
+                if selectedProject == proj.id { selectedProject = nil }
+                pendingDeleteProject = nil
+            }
+        } message: {
+            Text("项目专属资料会随项目删除，文稿和术语将转为通用保留。")
         }
         .confirmationDialog("删除此条内容？", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible) {
             Button("删除", role: .destructive) {
@@ -121,14 +170,25 @@ struct WritingLibraryView: View {
                     Form {
                         Section(entry.kind.rawValue) { Text(entry.title).font(.headline); Text(entry.text).textSelection(.enabled) }
                         Section {
-                            Button("复制内容") { UIPasteboard.general.string = entry.text; message = "已复制" }
+                            Button("复制内容") { UIPasteboard.general.string = entry.text; detailToast = "已复制" }
                         }
-                    }.navigationTitle("内容详情").navigationBarTitleDisplayMode(.inline)
+                    }
+                    .navigationTitle("内容详情")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("关闭") { detailEntry = nil } }
+                    }
+                    .lxToast($detailToast)
                 }
             }
         }
         .fileExporter(isPresented: $showExporter, document: exportDocument, contentType: .json, defaultFilename: "lingxi-writing-library") {
-            if case .failure(let error) = $0 { message = error.localizedDescription }
+            if case .failure(let error) = $0 {
+                let ns = error as NSError
+                if !(ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) {
+                    message = error.localizedDescription
+                }
+            }
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
             do {
@@ -141,7 +201,12 @@ struct WritingLibraryView: View {
                 mergePreview = try current.merging(incoming)
                 previewGeneration = current.generation
                 incomingLibrary = incoming
-            } catch { message = error.localizedDescription }
+            } catch {
+                let ns = error as NSError
+                if !(ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) {
+                    message = error.localizedDescription
+                }
+            }
         }
         .alert("合并资料", isPresented: Binding(get: { incomingLibrary != nil }, set: { if !$0 { incomingLibrary = nil } })) {
             Button("取消", role: .cancel) { incomingLibrary = nil }

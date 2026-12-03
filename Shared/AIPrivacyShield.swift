@@ -394,7 +394,7 @@ enum AICostEstimator {
         let rate = pricing(forModel: entry.model, provider: entry.provider)
         if rate.isLocalFree { return 0 }
         let inTok = Double(entry.promptTokens ?? max(1, Int(Double(entry.inputChars) * 0.75)))
-        let outTok = Double(entry.completionTokens ?? max(1, Int(Double(entry.outputChars + entry.thoughtChars) * 0.75)))
+        let outTok = Double(entry.completionTokens ?? max(1, Int((Double(entry.outputChars) + Double(entry.thoughtChars)) * 0.75)))
         return (inTok / 1_000_000.0) * rate.inputPerMillionUSD + (outTok / 1_000_000.0) * rate.outputPerMillionUSD
     }
 

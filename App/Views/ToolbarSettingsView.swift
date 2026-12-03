@@ -48,12 +48,27 @@ struct ToolbarSettingsView: View {
         Form {
             Section {
                 toolbarLivePreview
-                Picker("预设方案", selection: presetBinding) {
-                    ForEach(ToolbarPreset.allCases) { p in
-                        Text(p.displayName).tag(p)
+                HStack(spacing: 8) {
+                    Button {
+                        applyPreset(.standard)
+                    } label: {
+                        Text("全部")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: currentPreset == .standard))
+
+                    Button {
+                        applyPreset(.minimal)
+                    } label: {
+                        Text("常用")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: currentPreset == .minimal))
+
+                    if currentPreset == .custom {
+                        LXTag(text: "已自定义", icon: "slider.horizontal.3", tint: Color(Design.Palette.accent), filled: true)
                     }
                 }
-                .pickerStyle(.segmented)
             } header: {
                 Text("预览")
             } footer: {
@@ -118,7 +133,7 @@ struct ToolbarSettingsView: View {
                         appState.settings.candidateBarHeight = LingxiSettings().candidateBarHeight
                         appState.settings.candidateFontSize = LingxiSettings().candidateFontSize
                     }
-                    .font(.system(size: 13))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(Color(Design.Palette.ink))
                     .accessibilityHint("将候选栏高度恢复为 50 pt，字号恢复为 16.5")
                 }
@@ -156,7 +171,7 @@ struct ToolbarSettingsView: View {
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("平时（与键盘里的排列完全一致）")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(Color(Design.Palette.stone))
                 // 与键盘 TopToolbarView 相同的分簇规则：AI / 译 / 截屏 / 语音在左，其余在右；
                 // 撤销只在刚删除内容时出现，右端固定一个「收起键盘」
@@ -194,7 +209,7 @@ struct ToolbarSettingsView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("收到验证码 / 复制新内容时")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(Color(Design.Palette.stone))
                 HStack(spacing: 6) {
                     HStack(spacing: 3) {

@@ -31,8 +31,10 @@ final class VoiceInputPanelView: UIView {
     private var captureSource: ActiveCaptureSource = .none
     private var isRecording: Bool { captureSource != .none }
     private var isStartingMic = false
+    private var recordingSessionID = 0
     private var hostEngineWarm = false
     private var isProbing = false
+    private var isPollingBridge = false
     private var transcriptText = ""
     private var translatedText = ""
     private var pendingReplaceCount = 0
@@ -237,9 +239,11 @@ final class VoiceInputPanelView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 10, bounds.height > 10 else { return }
+        let compact = bounds.height < 225
         let pad: CGFloat = 8
-        let topY: CGFloat = 7
-        let topH: CGFloat = 30
+        let topY: CGFloat = compact ? 4 : 7
+        let topH: CGFloat = compact ? 26 : 30
+        let vGap: CGFloat = compact ? 3 : 5
         let closeW: CGFloat = 44
         let flipW: CGFloat = 34
 
@@ -252,28 +256,31 @@ final class VoiceInputPanelView: UIView {
         modeStack.frame = CGRect(x: pad, y: 0, width: natW, height: topH)
         modeScroll.contentSize = CGSize(width: max(modeW, natW + pad * 2), height: topH)
 
-        let statusY = modeScroll.frame.maxY + 5
-        statusPillLabel.frame = CGRect(x: pad + 2, y: statusY, width: bounds.width - pad * 2 - 4, height: 16)
+        let statusY = modeScroll.frame.maxY + vGap
+        let statusH: CGFloat = compact ? 14 : 16
+        statusPillLabel.frame = CGRect(x: pad + 2, y: statusY, width: bounds.width - pad * 2 - 4, height: statusH)
 
-        let lvlY = statusPillLabel.frame.maxY + 3
+        let lvlY = statusPillLabel.frame.maxY + 2
+        let lvlH: CGFloat = compact ? 4 : 5
         let trackW = max(40, bounds.width - pad * 2)
-        levelBarTrack.frame = CGRect(x: pad, y: lvlY, width: trackW, height: 5)
+        levelBarTrack.frame = CGRect(x: pad, y: lvlY, width: trackW, height: lvlH)
         let fillW = isRecording ? max(8, trackW * min(1, max(0.06, currentAudioLevel))) : 0
-        levelBarFill.frame = CGRect(x: 0, y: 0, width: fillW, height: 5)
+        levelBarFill.frame = CGRect(x: 0, y: 0, width: fillW, height: lvlH)
 
-        let bottomH: CGFloat = 38
-        bottomBar.frame = CGRect(x: pad, y: bounds.height - bottomH - 7, width: bounds.width - pad * 2, height: bottomH)
+        let bottomH: CGFloat = compact ? 32 : 38
+        let bottomPad: CGFloat = compact ? 4 : 7
+        bottomBar.frame = CGRect(x: pad, y: bounds.height - bottomH - bottomPad, width: bounds.width - pad * 2, height: bottomH)
 
-        let utilH: CGFloat = 32
-        utilityBar.frame = CGRect(x: pad, y: bottomBar.frame.minY - utilH - 6, width: bounds.width - pad * 2, height: utilH)
+        let utilH: CGFloat = compact ? 26 : 32
+        utilityBar.frame = CGRect(x: pad, y: bottomBar.frame.minY - utilH - vGap, width: bounds.width - pad * 2, height: utilH)
 
-        let srcY = levelBarTrack.frame.maxY + 5
-        let srcH: CGFloat = 34
+        let srcY = levelBarTrack.frame.maxY + vGap
+        let srcH: CGFloat = compact ? 26 : 34
         sourceCard.frame = CGRect(x: pad, y: srcY, width: bounds.width - pad * 2, height: srcH)
-        sourceLabel.frame = sourceCard.bounds.insetBy(dx: 9, dy: 4)
+        sourceLabel.frame = sourceCard.bounds.insetBy(dx: 9, dy: compact ? 2 : 4)
 
-        let resY = sourceCard.frame.maxY + 5
-        let availH = max(24, utilityBar.frame.minY - resY - 5)
+        let resY = sourceCard.frame.maxY + vGap
+        let availH = max(20, utilityBar.frame.minY - resY - vGap)
         resultTextView.frame = CGRect(x: pad, y: resY, width: bounds.width - pad * 2, height: availH)
     }
 
@@ -285,7 +292,6 @@ final class VoiceInputPanelView: UIView {
         let sharedWarm = VoiceIPCBridge.readStateFromShared()?.isHeartbeatFresh == true
         self.hostEngineWarm = sharedWarm
         applyTheme(theme)
-        rebuildModePills()
         if !hasFullAccess {
             statusMessage = "⚠️ 请先开启「允许完全访问」权限，即可在键盘内直接录音并实时互译"
         } else if !isRecording {
@@ -294,10 +300,7 @@ final class VoiceInputPanelView: UIView {
         updateRecordButtonStyle()
         refreshDisplays()
         probeHostVoiceEngine()
-        // 提前在后台预热隐藏 WKWebView（几乎 0 内存），点「开始说话」0 延迟开麦
-        if hasFullAccess && !sharedWarm {
-            ensureWebCaptureEngine().prewarmIfNeeded()
-        }
+        // 按需懒加载 WKWebView：仅在点击录音且后台引擎未在线时创建，避免打开语音面板即常驻 10MB+ WebContent 内存
     }
 
     func refreshEngineStatus(hasFullAccess: Bool) {
@@ -346,10 +349,13 @@ final class VoiceInputPanelView: UIView {
         copyButton.setTitleColor(theme.keyText, for: .normal)
         insertButton.backgroundColor = theme.accentFill
         insertButton.setTitleColor(theme.accentText, for: .normal)
+        rebuildModePills()
     }
 
     func stopAllRecording(runFinalTranslate: Bool = false) {
+        recordingSessionID &+= 1
         isStartingMic = false
+        isPollingBridge = false
         bridgePollTimer?.invalidate()
         bridgePollTimer = nil
         liveTranslateDebounceTask?.cancel()
@@ -480,6 +486,8 @@ final class VoiceInputPanelView: UIView {
 
     private func startWebKitDirectInKeyboardRecording() {
         stopAllRecording(runFinalTranslate: false)
+        recordingSessionID &+= 1
+        let sessionID = recordingSessionID
         isStartingMic = true
         transcriptText = ""
         translatedText = ""
@@ -496,9 +504,9 @@ final class VoiceInputPanelView: UIView {
         // 启动 WKWebView getUserMedia 16kHz 麦克风采集
         ensureWebCaptureEngine().startCapture()
 
-        // 5 秒启动看门狗：如果 WebKit 既没回调 started 也没回调 err，绝不无限卡死，明确提示原因！
+        // 5 秒启动看门狗：绑定本次会话 ID，避免旧录音的定时器误杀新一轮录音！
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-            guard let self, self.isStartingMic else { return }
+            guard let self, self.isStartingMic, self.recordingSessionID == sessionID else { return }
             self.isStartingMic = false
             _ = self.webCaptureEngine?.stopCapture()
             self.stopSpeechRecognizer(finish: false)
@@ -653,7 +661,7 @@ final class VoiceInputPanelView: UIView {
         let cfg = AIConfig.load()
         guard cfg.isConfigured else {
             statusMessage = "⚠️ 已录到 \(String(format: "%.1f", durationSec))s 语音，请先授权「语音识别」或同步 AI 密钥"
-            resultTextView.text = "✓ 键盘内已成功录到 \(String(format: "%.1f", durationSec)) 秒语音！\n但尚未授权苹果「语音识别」权限，且未配置 AI 密钥。\n• 点下方「全屏同传」授权一次即可支持本机离线实时转写；\n• 或在灵犀「AI」页配置 Gemini / OpenAI 密钥直接云端语音转换。"
+            resultTextView.text = "✓ 键盘内已成功录到 \(String(format: "%.1f", durationSec)) 秒语音！\n但尚未授权苹果「语音识别」权限，且未配置 AI 密钥。\n• 点下方「全屏同传」授权一次即可支持本机离线实时转写；\n• 或在灵犀「助手」页配置 Gemini / OpenAI 密钥直接云端语音转换。"
             resultTextView.textColor = theme?.keyText ?? .label
             refreshDisplays()
             return
@@ -818,11 +826,19 @@ final class VoiceInputPanelView: UIView {
 
     private func startBridgePollTimer() {
         bridgePollTimer?.invalidate()
+        isPollingBridge = false
         let timer = Timer(timeInterval: 0.20, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, !self.isPollingBridge else { return }
+            self.isPollingBridge = true
             Task { [weak self] in
-                guard let st = await VoiceIPCBridge.fetchStateFromHost() else { return }
-                await MainActor.run { self?.applyHostState(st) }
+                let st = await VoiceIPCBridge.fetchStateFromHost()
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isPollingBridge = false
+                    if let st {
+                        self.applyHostState(st)
+                    }
+                }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -891,7 +907,7 @@ final class VoiceInputPanelView: UIView {
             transcriptText = source
             translatedText = ""
             pendingReplaceCount = 0
-            statusMessage = "⚠️ 尚未配置/同步 AI 密钥，请先在灵犀「AI」页填写或同步口令"
+            statusMessage = "⚠️ 尚未配置/同步 AI 密钥，请先在灵犀「助手」页填写或同步口令"
             refreshDisplays()
             return
         }
@@ -1018,8 +1034,15 @@ final class VoiceInputPanelView: UIView {
     private func handleCopy() {
         let out = preferredOutputText
         guard !out.isEmpty else { return }
+        guard hasFullAccess else {
+            copyButton.setTitle("需权限", for: .normal)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.copyButton.setTitle("复制", for: .normal)
+            }
+            return
+        }
         UIPasteboard.general.string = out
-        _ = ClipboardStore.record(out)
+        _ = ClipboardStore.record(out, sourceChangeCount: UIPasteboard.general.changeCount)
         copyButton.setTitle("✓已复", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.copyButton.setTitle("复制", for: .normal)

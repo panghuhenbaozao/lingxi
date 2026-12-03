@@ -1,1040 +1,399 @@
 import SwiftUI
-import UIKit
 import UniformTypeIdentifiers
 
-/// AI 智脑主屏（极简编辑风 4 区块布局）：
-/// ① 状态与对话 ② AI 全权托管与 Obsidian 自学习 ③ 模型连接 ④ 核心功能（零冗余噱头，一屏看清）
+/// 连接与切换常驻首屏；全部 AI 功能按用途分组，避免入口藏在多层折叠里。
 struct AISettingsView: View {
-    private enum StudioDestination: Hashable {
-        case autopilotHub
-        case obsidianVault
-        case promptsWorkshop
-        case styleAndContext
-        case privacyShield
-        case historyAndUsage
-        case translationStudio
-        case pipelineStudio
-        case writingStudio
-        case offlineLinter
-        case parameterizedRunner
-        case writingLibrary
+    private enum Destination: Hashable {
+        case taskRoutes, generation, library, translation, writing, tone, linter
+        case council, pipeline, parameters, prompts, memory, style, privacy, autopilot, insight, history, usage
     }
 
-    private enum ActiveSheet: Identifiable {
-        case modelPicker(AIModelAssignTarget)
-        case workbench(tab: Int, draft: String?)
-        case quickAction(AIPresetAction)
-        case benchmark
-        case profileManager
-        case customHeaders
-
+    private enum Sheet: Identifiable {
+        case editor(AIProviderProfile?), switcher, workbench(Int, String?), action(AIPresetAction), benchmark
         var id: String {
             switch self {
-            case .modelPicker(let t): return "modelPicker_\(t.title)"
-            case .workbench(let tab, _): return "workbench_\(tab)"
-            case .quickAction(let action): return "quick_\(action.rawValue)"
+            case .editor(let service): return "editor-" + (service?.id ?? "new")
+            case .switcher: return "switcher"
+            case .workbench(let tab, _): return "workbench-\(tab)"
+            case .action(let action): return action.rawValue
             case .benchmark: return "benchmark"
-            case .profileManager: return "profileManager"
-            case .customHeaders: return "customHeaders"
             }
         }
     }
 
     @EnvironmentObject private var appState: AppState
-
-    @State private var revealKey = false
-    @State private var isTesting = false
-    @State private var toastMessage: String?
-    @State private var toastIsError = false
-    @State private var lastLatencyMs: Int?
-    @State private var showAdvancedParams = false
-    @State private var showMoreTools = false
-    @State private var showConnection = false
-    @State private var showMemoryTools = false
-
-    @State private var activeSheet: ActiveSheet?
-    @State private var pushedDestination: StudioDestination?
-    @State private var showSaveProfileAlert = false
-    @State private var saveProfileAsNew = true
-    @State private var newProfileName = ""
-    @State private var brainExportDoc: PromptsJSONDocument?
-    @State private var showBrainExporter = false
-    @State private var showBrainImporter = false
-    @State private var modelFetchError: String?
-    @State private var cachedHistoryCount = 0
-
-    private let client = AIClient()
-
-    private var hasFreshModelsForCurrentSource: Bool {
-        !appState.aiConfig.fetchedModels.isEmpty
-            && (appState.aiConfig.fetchedModelsSourceKey.isEmpty
-                || appState.aiConfig.fetchedModelsSourceKey == appState.aiConfig.currentModelsSourceKey)
-    }
-
-    private var activeProfileName: String? {
-        guard let aid = appState.aiConfig.activeProfileID else { return nil }
-        return appState.aiConfig.profiles.first(where: { $0.id == aid })?.name
-    }
-
-    private struct ProviderPreset: Identifiable {
-        let id: String
-        let title: String
-        let provider: AIProvider
-        let baseURL: String
-        let model: String
-        var fastModel: String? = nil
-        var deepModel: String? = nil
-        var visionModel: String? = nil
-        var urlKeyword: String? = nil
-    }
-
-    private static let primaryPresets: [ProviderPreset] = [
-        ProviderPreset(id: "deepseek", title: "DeepSeek", provider: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat", fastModel: "deepseek-chat", deepModel: "deepseek-reasoner", urlKeyword: "deepseek.com"),
-        ProviderPreset(id: "gemini", title: "Gemini", provider: .gemini, baseURL: AIConfig.defaultGeminiBaseURL, model: GeminiModelOption.flash25.rawValue, deepModel: GeminiModelOption.pro25.rawValue, visionModel: GeminiModelOption.flash25.rawValue),
-        ProviderPreset(id: "openai", title: "OpenAI", provider: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", fastModel: "gpt-4o-mini", deepModel: "o3-mini", visionModel: "gpt-4o", urlKeyword: "api.openai.com"),
-        ProviderPreset(id: "claude", title: "Claude", provider: .anthropic, baseURL: AIConfig.defaultAnthropicBaseURL, model: AIConfig.defaultAnthropicModel, fastModel: "claude-3-5-haiku-20241022", deepModel: "claude-opus-4-20250514", visionModel: AIConfig.defaultAnthropicModel),
-        ProviderPreset(id: "qwen", title: "千问", provider: .openAICompatible, baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", fastModel: "qwen-turbo", deepModel: "qwq-plus", visionModel: "qwen-vl-max", urlKeyword: "dashscope"),
-    ]
-
-    private static let extraPresets: [ProviderPreset] = [
-        ProviderPreset(id: "siliconflow", title: "SiliconFlow", provider: .openAICompatible, baseURL: "https://api.siliconflow.cn/v1", model: "deepseek-ai/DeepSeek-V3", deepModel: "deepseek-ai/DeepSeek-R1", visionModel: "Qwen/Qwen2.5-VL-72B-Instruct", urlKeyword: "siliconflow"),
-        ProviderPreset(id: "openrouter", title: "OpenRouter", provider: .openAICompatible, baseURL: "https://openrouter.ai/api/v1", model: "google/gemini-2.5-flash", deepModel: "deepseek/deepseek-r1", visionModel: "google/gemini-2.5-flash", urlKeyword: "openrouter"),
-        ProviderPreset(id: "zhipu", title: "智谱 GLM", provider: .openAICompatible, baseURL: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash", deepModel: "glm-z1-flash", visionModel: "glm-4v-flash", urlKeyword: "bigmodel.cn"),
-        ProviderPreset(id: "doubao", title: "火山方舟", provider: .openAICompatible, baseURL: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-1-5-pro-32k-250115", visionModel: "doubao-1-5-vision-pro-32k-250115", urlKeyword: "volces.com"),
-        ProviderPreset(id: "groq", title: "Groq", provider: .openAICompatible, baseURL: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile", fastModel: "llama-3.1-8b-instant", urlKeyword: "groq.com"),
-        ProviderPreset(id: "ollama", title: "Ollama 本地", provider: .openAICompatible, baseURL: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b", urlKeyword: "11434"),
-    ]
+    @State private var sheet: Sheet?
+    @State private var destination: Destination?
+    @State private var deletingService: AIProviderProfile?
+    @State private var message: String?
+    @State private var exportDocument: PromptsJSONDocument?
+    @State private var showExporter = false
+    @State private var showImporter = false
+    @ObservedObject private var balances = AIServiceBalanceStore.shared
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    heroStatusCard
-                    everydayTasks
-                    ConfigurationDeliveryCard()
-                    DisclosureGroup("模型连接与参数", isExpanded: $showConnection) {
-                        connectionBlock.padding(.top, 12)
-                        Button {
-                            runConnectivityTest()
-                        } label: {
-                            Label(isTesting ? "正在检查连接…" : "检查模型连接", systemImage: "network")
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        currentAICard
+                        servicesSection.id("ai-services")
+                        ConfigurationDeliveryCard()
+                        LXGroupCard {
+                            destinationRow(.taskRoutes, icon: "arrow.triangle.branch", title: "按任务选模型",
+                                           value: "\(appState.aiConfig.taskRoutes.count) 项单独指定")
                         }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
-                        .disabled(isTesting || !appState.aiConfig.isConfigured)
-                        if let lastLatencyMs {
-                            Text("最近一次连接耗时 \(lastLatencyMs) 毫秒；不代表后续请求始终可用。")
-                                .font(.footnote)
-                                .foregroundStyle(Color(Design.Palette.stone))
-                        }
+                        writingSection
+                        conversationSection
+                        perceptionSection
+                        automationSection
+                        personalizationSection
+                        recordsSection
+                        configurationSection
                     }
-                    .font(.subheadline.weight(.semibold))
-                    coreCapabilitiesBlock
-                    DisclosureGroup("个人记忆与输入调优", isExpanded: $showMemoryTools) {
-                        obsidianAutopilotBlock.padding(.top, 12)
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    moreToolsBlock
+                    .lxReadableWidth()
+                    .padding(.horizontal, Design.Spacing.md)
+                    .padding(.top, 8)
+                    .padding(.bottom, 32)
                 }
-                .lxReadableWidth()
-                .padding(.horizontal, Design.Spacing.md)
-                .padding(.top, Design.Spacing.xs)
-                .padding(.bottom, Design.Spacing.xxl)
+                .onChange(of: appState.revealAIServices) { reveal in
+                    if reveal { proxy.scrollTo("ai-services", anchor: .top); appState.revealAIServices = false }
+                }
+                .onAppear {
+                    appState.reloadAIConfigFromDisk()
+                    appState.reloadAIUsage()
+                    balances.refreshAll(appState.aiConfig)
+                    if appState.revealAIServices {
+                        proxy.scrollTo("ai-services", anchor: .top)
+                        appState.revealAIServices = false
+                    }
+                }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Color(.systemGroupedBackground))
+            .background(Color(Design.Palette.page))
             .navigationTitle("助手")
-            .navigationBarTitleDisplayMode(.large)
-            .navigationDestination(
-                isPresented: Binding(
-                    get: { pushedDestination != nil },
-                    set: { if !$0 { pushedDestination = nil } }
-                )
-            ) {
-                destinationView(for: pushedDestination)
-            }
-            .onAppear {
-                cachedHistoryCount = AIRecentHistoryStore.load().count
-                appState.refreshCognitiveStats()
-                showConnection = !appState.aiConfig.isConfigured
-            }
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 14) {
-                        Button {
-                            activeSheet = .benchmark
-                        } label: {
-                            Image(systemName: "speedometer")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color(Design.Palette.ink))
-                        }
-                        .accessibilityLabel("全路由测速")
-
-                        Button {
-                            appState.showPermissionsCenter = true
-                        } label: {
-                            Image(systemName: appState.isKeyboardFullAccessConfirmed ? "checkmark.shield" : "exclamationmark.shield.fill")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(appState.isKeyboardFullAccessConfirmed ? Color(Design.Palette.ink) : Color(Design.Palette.warning))
-                        }
-                        .accessibilityLabel("权限")
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { appState.showPermissionsCenter = true } label: {
+                        Image(systemName: "checkmark.shield").frame(minWidth: 44, minHeight: 44)
+                    }.accessibilityLabel("权限与可用功能")
+                }
+                ToolbarItem(placement: .navigationBarTrailing) { AccountToolbarButton() }
+            }
+            .navigationDestination(isPresented: Binding(get: { destination != nil }, set: { if !$0 { destination = nil } })) {
+                destinationContent
+            }
+            .sheet(item: $sheet, onDismiss: {
+                appState.reloadAIUsage()
+            }) { item in
+                switch item {
+                case .editor(let service): AIServiceEditorView(initial: service)
+                case .switcher: AIServiceSwitcherSheet()
+                case .workbench(let tab, let draft): AIWorkbenchSheet(initialTab: tab, initialDraft: draft)
+                case .action(let action): AIWorkbenchSheet(initialAction: action)
+                case .benchmark: AIRouteBenchmarkSheet()
+                }
+            }
+            .confirmationDialog("删除「\(deletingService?.name ?? "")」？", isPresented: Binding(
+                get: { deletingService != nil }, set: { if !$0 { deletingService = nil } }
+            ), titleVisibility: .visible) {
+                Button("删除服务", role: .destructive) {
+                    if let service = deletingService { _ = appState.deleteAIService(id: service.id) }
+                    deletingService = nil
+                }
+            } message: {
+                Text("需要重新填写 Key 才能恢复。个人签名隔离时，重新交接后键盘的服务列表才会更新。")
+            }
+            .fileExporter(isPresented: $showExporter, document: exportDocument, contentType: .json,
+                          defaultFilename: "lingxi-ai-brain-nokey") { result in
+                switch result {
+                case .success: message = "已导出无密钥配置包"
+                case .failure(let error):
+                    let ns = error as NSError
+                    if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.userCancelled.rawValue { return }
+                    message = "导出未完成"
+                }
+            }
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
+                switch result {
+                case .failure(let error):
+                    let ns = error as NSError
+                    if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.userCancelled.rawValue { return }
+                    message = "导入未完成"
+                case .success(let url):
+                    let granted = url.startAccessingSecurityScopedResource()
+                    defer { if granted { url.stopAccessingSecurityScopedResource() } }
+                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                          size <= 8 * 1024 * 1024, let data = try? Data(contentsOf: url) else {
+                        message = "文件无法读取或超过 8 MB"; return
                     }
+                    var updated = appState.aiConfig
+                    guard let stats = updated.importBrainBundleJSON(data) else { message = "配置包无效"; return }
+                    if appState.commitAIConfig(updated) { message = "已导入 \(stats.prompts) 个技能、\(stats.cards) 张知识卡" }
                 }
             }
-            .lxToast($toastMessage, isError: toastIsError)
-            .alert(saveProfileAsNew ? "存为新档案" : "更新当前档案", isPresented: $showSaveProfileAlert) {
-                TextField("档案名称", text: $newProfileName)
-                Button("取消", role: .cancel) {}
-                Button("保存") {
-                    let chosenName = newProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    appState.aiConfig.saveCurrentAsProfile(name: chosenName, createNew: saveProfileAsNew)
-                    showToast("已保存档案")
-                    newProfileName = ""
-                }
-            }
-            .sheet(item: $activeSheet) { sheet in
-                switch sheet {
-                case .modelPicker(let target):
-                    AIModelPickerSheet(
-                        title: target.title,
-                        models: hasFreshModelsForCurrentSource ? appState.aiConfig.fetchedModels : [],
-                        currentModel: currentModelFor(target: target),
-                        provider: appState.aiConfig.provider,
-                        isFetching: appState.isFetchingAIModels,
-                        fetchError: modelFetchError,
-                        onRefresh: { await triggerFetchModels(openSheetOnSuccess: false, target: target) },
-                        onSelect: { chosenID in
-                            assignModel(chosenID, to: target)
-                            showToast("已选定 \(chosenID)")
-                        }
-                    )
-                case .workbench(let tab, let draft):
-                    AIWorkbenchSheet(initialTab: tab, initialDraft: draft)
-                        .environmentObject(appState)
-                case .quickAction(let action):
-                    AIWorkbenchSheet(initialAction: action)
-                        .environmentObject(appState)
-                case .benchmark:
-                    AIRouteBenchmarkSheet()
-                        .environmentObject(appState)
-                case .profileManager:
-                    AIProfileManagerSheet { msg in showToast(msg) }
-                        .environmentObject(appState)
-                case .customHeaders:
-                    AICustomHeadersSheet { msg in showToast(msg) }
-                        .environmentObject(appState)
-                }
-            }
+            .lxToast($message)
         }
     }
 
-    @ViewBuilder
-    private func destinationView(for dest: StudioDestination?) -> some View {
-        switch dest {
-        case .writingLibrary:
-            WritingLibraryView()
-        case .autopilotHub:
-            AIAutopilotHubView()
-        case .obsidianVault:
-            ObsidianVaultGraphView()
-        case .promptsWorkshop:
-            AIPromptsWorkshopView()
-        case .styleAndContext:
-            AIStyleAndContextView()
-        case .privacyShield:
-            AIPrivacyShieldView()
-        case .historyAndUsage:
-            AIHistoryAndUsageView { draft in activeSheet = .workbench(tab: 0, draft: draft) }
-        case .translationStudio:
-            AITranslationStudioView()
-        case .pipelineStudio:
-            AIPipelineStudioView { draft in activeSheet = .workbench(tab: 0, draft: draft) }
-        case .writingStudio:
-            AIWritingStudioView { draft in activeSheet = .workbench(tab: 0, draft: draft) }
-        case .offlineLinter:
-            AIOfflineLinterView { draft in activeSheet = .workbench(tab: 0, draft: draft) }
-        case .parameterizedRunner:
-            AIParameterizedRunnerView { draft in activeSheet = .workbench(tab: 0, draft: draft) }
-        case .none:
-            EmptyView()
-        }
-    }
-
-    // MARK: - 1. 顶部状态卡（极简、清晰、双按钮）
-
-    private var heroStatusCard: some View {
+    private var currentAICard: some View {
         LXCard {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("把想说的，表达清楚。")
-                    .font(.title2.weight(.bold))
-                Text("润色、翻译或斟酌一句回复。输入由你选择，生成后再决定是否采用。")
-                    .font(.subheadline)
-                    .foregroundStyle(Color(Design.Palette.stone))
-                    .fixedSize(horizontal: false, vertical: true)
-                if appState.aiConfig.isConfigured {
-                    Text("\(appState.aiConfig.provider.shortName) · \(appState.aiConfig.activeModelName)")
-                        .font(.footnote)
-                        .foregroundStyle(Color(Design.Palette.slate))
-                        .lineLimit(2)
-                    Button {
-                        activeSheet = .workbench(tab: 0, draft: nil)
-                    } label: {
-                        Label("开始对话", systemImage: "bubble.left.and.bubble.right")
+            VStack(alignment: .leading, spacing: 16) {
+                if let service = appState.aiConfig.activeService {
+                    HStack(spacing: 12) {
+                        AIServiceIconView(service: service, size: 44)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("当前 AI").font(.caption).foregroundStyle(.secondary)
+                            Text(service.name).font(.title2.weight(.bold))
+                            Text(service.displayName(forModel: appState.aiConfig.activeModelName))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Button { sheet = .editor(service) } label: {
+                            Image(systemName: "slider.horizontal.3").frame(minWidth: 44, minHeight: 44)
+                        }.accessibilityLabel("编辑当前 AI 服务")
                     }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                } else {
-                    Button("连接自己的模型") { showConnection = true }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                    Text("暂不连接也可以使用下方的离线文字检查。")
-                        .font(.footnote)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                }
-            }
-        }
-    }
-
-    private var everydayTasks: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            LXSectionLabel("这次想做什么")
-            LXGroupCard {
-                Button { pushedDestination = .writingLibrary } label: {
-                    LXCleanRow(icon: "doc.text.magnifyingglass", title: "文稿与项目资料", value: "编辑、审校、搜索")
-                }
-                Divider().padding(.leading, 58)
-                Button { activeSheet = .quickAction(.polish) } label: {
-                    LXCleanRow(icon: "pencil", title: "润色这段话", value: "保留原意")
-                }
-                Divider().padding(.leading, 58)
-                Button { activeSheet = .quickAction(.eqReply) } label: {
-                    LXCleanRow(icon: "bubble.left", title: "帮我想一句回复", value: "语气得体")
-                }
-                Divider().padding(.leading, 58)
-                Button { pushedDestination = .translationStudio } label: {
-                    LXCleanRow(icon: "character.bubble", title: "翻译与对照", value: "多种语言")
-                }
-                Divider().padding(.leading, 58)
-                Button { pushedDestination = .offlineLinter } label: {
-                    LXCleanRow(icon: "checkmark.shield", title: "离线文字检查", value: "无需模型")
-                }
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    // MARK: - 2. Obsidian 自学习与 AI 全权托管主卡
-
-    private var obsidianAutopilotBlock: some View {
-        let stats = appState.cognitiveStats
-        let mode = appState.settings.aiAutopilotMode
-        let busy = appState.isRunningObsidianLearn || appState.isRunningAutopilot
-
-        return VStack(alignment: .leading, spacing: 8) {
-            LXSectionLabel("自学习与托管")
-
-            LXGroupCard {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 8) {
-                        Text("打字托管")
-                            .font(.subheadline.weight(.semibold))
+                    healthLabel(for: service)
+                    if let balance = balances.summary(for: service) {
+                        Label(balance, systemImage: "creditcard")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let warning = budgetWarning(for: service) {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(Color(Design.Palette.ink))
-                        Spacer()
-                        Picker("托管模式", selection: $appState.settings.aiAutopilotMode) {
-                            ForEach(AIAutopilotMode.allCases) { m in
-                                Text(m.shortBadge).tag(m)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 186)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    // 极简 3 数指标条
-                    HStack(spacing: 0) {
-                        miniMetric(value: "\(stats.vaultNoteCount)", label: "记忆笔记")
-                        metricDivider
-                        miniMetric(value: "\(stats.vaultLinkCount)", label: "双链关联")
-                        metricDivider
-                        miniMetric(value: "\(stats.activeDecisionCount)", label: "托管生效")
-                    }
-                    .padding(.vertical, 10)
-                    .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: Design.Radius.cardSmall, style: .continuous))
-
-                    if !stats.personaDigest.isEmpty {
-                        Text(stats.personaDigest)
-                            .font(.footnote)
-                            .foregroundStyle(Color(Design.Palette.slate))
-                            .lineLimit(2)
-                    }
-
                     HStack(spacing: 10) {
-                        Button {
-                            Task {
-                                let res = await appState.runObsidianAPISelfLearning()
-                                showToast(res.summary)
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                if busy {
-                                    ProgressView().controlSize(.small).tint(Color.white)
-                                    Text("学习中…")
-                                } else {
-                                    Image(systemName: "sparkles")
-                                    Text("API 自学习")
-                                }
-                            }
-                        }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true, tint: Color(Design.Palette.accent)))
-                        .disabled(busy || mode == .off)
-
-                        Button {
-                            pushedDestination = .obsidianVault
-                        } label: {
-                            Label("双链图谱", systemImage: "circle.hexagongrid")
-                        }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true, tint: Color(Design.Palette.ink)))
+                        Button { sheet = .workbench(0, nil) } label: {
+                            Label("开始对话", systemImage: "bubble.left.and.bubble.right")
+                        }.buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                        Button { sheet = .switcher } label: {
+                            Label("切换", systemImage: "arrow.triangle.swap")
+                        }.buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
                     }
+                } else {
+                    Label("还没有连接 AI", systemImage: "sparkles").font(.title2.weight(.bold))
+                    Text("选一家服务商，粘贴 API Key，再选模型。配置只需做一次，之后可在 App 和键盘里切换。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button { sheet = .editor(nil) } label: {
+                        Label("添加 AI 服务 · 填写密钥", systemImage: "plus.circle.fill")
+                    }.buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                    Text("无需登录灵犀；离线文字检查不需要模型密钥。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                .padding(16)
-
-                Divider().padding(.leading, 16)
-
-                Button {
-                    pushedDestination = .autopilotHub
-                } label: {
-                    LXCleanRow(
-                        icon: "externaldrive",
-                        title: "数据库与托管记录",
-                        value: stats.formattedSize
-                    )
-                }
-                .buttonStyle(.plain)
             }
         }
     }
 
-    private func miniMetric(value: String, label: String) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
-                .foregroundStyle(Color(Design.Palette.ink))
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(Color(Design.Palette.stone))
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var metricDivider: some View {
-        Rectangle()
-            .fill(Color(Design.Palette.hairline))
-            .frame(width: 0.5, height: 24)
-    }
-
-    // MARK: - 3. 模型连接（清爽不拥挤）
-
-    private var connectionBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LXSectionLabel("模型连接")
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Self.primaryPresets) { preset in
-                        providerPill(preset)
-                    }
-                    Menu {
-                        ForEach(Self.extraPresets) { preset in
-                            Button(preset.title) {
-                                applyQuickProviderPreset(preset)
-                                showToast("已切至 \(preset.title)")
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("更多")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        .font(.footnote.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
-                        .foregroundStyle(Color(Design.Palette.slate))
-                        .background(Color(Design.Palette.canvas), in: Capsule())
-                        .overlay(Capsule().stroke(Color(Design.Palette.hairline), lineWidth: 0.6))
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-
+    private var servicesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("AI 服务与密钥")
             LXGroupCard {
-                VStack(spacing: 0) {
-                    Picker("协议", selection: Binding(
-                        get: { appState.aiConfig.provider },
-                        set: { newProvider in
-                            if appState.aiConfig.provider != newProvider {
-                                appState.aiConfig.provider = newProvider
-                                appState.aiConfig.activeProfileID = nil
-                                lastLatencyMs = nil
+                ForEach(appState.aiConfig.profiles) { service in
+                    Button { sheet = .editor(service) } label: {
+                        HStack(spacing: 12) {
+                            AIServiceIconView(service: service)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(service.name).font(.headline).foregroundStyle(Color(Design.Palette.ink))
+                                Text("\(service.apiKeys.count) 个 Key · \(service.selectableModels.count) 个模型")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                healthLabel(for: service)
                             }
-                        }
-                    )) {
-                        ForEach(AIProvider.allCases) { p in
-                            Text(p.shortName).tag(p)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(14)
-
-                    Divider().padding(.leading, 16)
-
-                    switch appState.aiConfig.provider {
-                    case .gemini:
-                        cleanFieldRow("地址", placeholder: AIConfig.defaultGeminiBaseURL, text: $appState.aiConfig.geminiBaseURL, isURL: true)
-                        Divider().padding(.leading, 72)
-                        apiKeyRow(placeholder: "AIza...", text: $appState.aiConfig.geminiAPIKey)
-                        Divider().padding(.leading, 72)
-                        modelRow(placeholder: GeminiModelOption.flash25.rawValue, text: $appState.aiConfig.geminiModel)
-                    case .openAICompatible:
-                        cleanFieldRow("地址", placeholder: "https://api.deepseek.com/v1", text: $appState.aiConfig.openAIBaseURL, isURL: true)
-                        Divider().padding(.leading, 72)
-                        apiKeyRow(placeholder: "sk-...", text: $appState.aiConfig.openAIAPIKey)
-                        Divider().padding(.leading, 72)
-                        modelRow(placeholder: "deepseek-chat", text: $appState.aiConfig.openAIModel)
-                    case .anthropic:
-                        cleanFieldRow("地址", placeholder: AIConfig.defaultAnthropicBaseURL, text: $appState.aiConfig.anthropicBaseURL, isURL: true)
-                        Divider().padding(.leading, 72)
-                        apiKeyRow(placeholder: "sk-ant-...", text: $appState.aiConfig.anthropicAPIKey)
-                        Divider().padding(.leading, 72)
-                        modelRow(placeholder: AIConfig.defaultAnthropicModel, text: $appState.aiConfig.anthropicModel)
-                    }
-
-                    Divider().padding(.leading, 16)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { showAdvancedParams.toggle() }
-                    } label: {
-                        HStack {
-                            Text("高级路由与档案")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(Color(Design.Palette.slate))
                             Spacer()
-                            Text(appState.aiConfig.profiles.isEmpty ? "展开" : "\(appState.aiConfig.profiles.count) 档案")
-                                .font(.caption)
-                                .foregroundStyle(Color(Design.Palette.stone))
-                            Image(systemName: showAdvancedParams ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color(Design.Palette.muted))
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if showAdvancedParams {
-                        Divider().padding(.leading, 16)
-                        advancedExpandedPanel
-                    }
-                }
-            }
-        }
-    }
-
-    private var advancedExpandedPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // 渠道档案
-            HStack {
-                Text("渠道档案")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(Design.Palette.stone))
-                Spacer()
-                Button("存为新档案") {
-                    saveProfileAsNew = true
-                    newProfileName = "\(appState.aiConfig.provider.shortName) 档案"
-                    showSaveProfileAlert = true
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color(Design.Palette.accent))
-                .buttonStyle(.plain)
-
-                if !appState.aiConfig.profiles.isEmpty {
-                    Button("管理") { activeSheet = .profileManager }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(Design.Palette.stone))
-                        .buttonStyle(.plain)
-                        .padding(.leading, 8)
-                }
-            }
-
-            if !appState.aiConfig.profiles.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(appState.aiConfig.profiles) { prof in
-                            let current = appState.aiConfig.activeProfileID == prof.id
-                            Button {
-                                appState.aiConfig.activateProfile(prof)
-                                lastLatencyMs = nil
-                                showToast("已切至「\(prof.name)」")
-                            } label: {
-                                Text(prof.name)
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 11)
-                                    .frame(height: 28)
-                                    .foregroundStyle(current ? Color.white : Color(Design.Palette.ink))
-                                    .background(current ? Color(Design.Palette.accent) : Color(Design.Palette.surface), in: Capsule())
+                            if service.id == appState.aiConfig.activeProfileID {
+                                Image(systemName: "checkmark.circle.fill").accessibilityLabel("当前服务")
                             }
-                            .buttonStyle(.plain)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                        }.padding(16)
+                    }
+                    .contextMenu {
+                        Button("设为当前") { _ = appState.switchAIService(to: AIRoute(serviceID: service.id, model: service.model)) }
+                        Button("编辑 Key 和模型") { sheet = .editor(service) }
+                        Button("删除服务", role: .destructive) { deletingService = service }
+                    }
+                    Divider().padding(.leading, 64)
+                }
+                Button { sheet = .editor(nil) } label: {
+                    LXCleanRow(icon: "plus.circle", title: "添加服务", value: "填写 Key")
+                }
+                if appState.aiConfig.profiles.count > 1 {
+                    Divider().padding(.leading, 58)
+                    Menu {
+                        Button("不使用备用服务") { appState.aiConfig.failoverProfileID = nil }
+                        ForEach(appState.aiConfig.profiles.filter { $0.id != appState.aiConfig.activeProfileID }) { service in
+                            Button(service.name) { appState.aiConfig.failoverProfileID = service.id }
                         }
+                    } label: {
+                        let failoverName = appState.aiConfig.profiles.first(where: {
+                            $0.id == appState.aiConfig.failoverProfileID && $0.id != appState.aiConfig.activeProfileID
+                        })?.name ?? "不使用"
+                        LXCleanRow(icon: "arrow.triangle.branch", title: "出错时改用", value: failoverName)
                     }
                 }
-            }
-
-            HStack {
-                Text("思考模式")
-                    .font(.footnote)
-                    .foregroundStyle(Color(Design.Palette.slate))
-                Spacer()
-                Picker("思考模式", selection: $appState.aiConfig.thinkingMode) {
-                    ForEach(AIThinkingMode.allCases) { m in
-                        Text(m.shortBadge).tag(m)
-                    }
-                }
-                .labelsHidden()
-            }
-
-            compactInlineField("快模型", placeholder: "可选", text: $appState.aiConfig.fastModel, target: .fast)
-            compactInlineField("深模型", placeholder: "可选", text: $appState.aiConfig.deepModel, target: .deep)
-            compactInlineField("视觉模型", placeholder: "可选", text: $appState.aiConfig.visionModel, target: .vision)
-            compactInlineField("唤起词", placeholder: "@ai", text: $appState.aiConfig.aiTriggerPrefix, target: nil)
-
-            HStack {
-                Text("温度 \(String(format: "%.1f", appState.aiConfig.temperature))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(Color(Design.Palette.stone))
-                    .frame(width: 64, alignment: .leading)
-                Slider(value: $appState.aiConfig.temperature, in: 0.0...1.5, step: 0.1)
-                    .tint(Color(Design.Palette.accent))
-            }
-
-            Button {
-                activeSheet = .customHeaders
-            } label: {
-                HStack {
-                    Text("自定义 HTTP Headers")
-                        .font(.footnote)
-                        .foregroundStyle(Color(Design.Palette.ink))
-                    Spacer()
-                    Text(appState.aiConfig.customHeaders.isEmpty ? "无" : "\(appState.aiConfig.customHeaders.count) 项")
-                        .font(.caption)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(Design.Palette.muted))
-                }
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(.plain)
+                Divider().padding(.leading, 58)
+                Button { sheet = .benchmark } label: {
+                    LXCleanRow(icon: "speedometer", title: "测试全部服务", value: "连接与速度")
+                }.disabled(appState.aiConfig.profiles.isEmpty)
+                Divider().padding(.leading, 58)
+                destinationRow(.generation, icon: "slider.horizontal.3", title: "生成设置", value: "温度与唤起词")
+            }.buttonStyle(.plain)
+            Text("点击服务可修改 Key、地址与模型；长按可设为当前或删除。切换只影响跟随当前 AI 的任务。")
+                .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 6)
         }
-        .padding(16)
     }
 
-    // MARK: - 4. 核心功能（仅 4 行干净单行入口，零冗余噱头）
+    /// 本服务或全部服务本月参考费用到 80%、100% 时提醒（参考估算，以服务商账单为准）
+    private func budgetWarning(for service: AIProviderProfile) -> String? {
+        let calendar = TypingStatsDayKey.calendar(.current)
+        let now = Date()
+        let serviceLevel = AIUsageBudget.level(
+            spentCNY: appState.aiUsage.monthCostCNY(serviceID: service.id, calendar: calendar, now: now),
+            budgetCNY: service.monthlyBudgetCNY)
+        let overallLevel = AIUsageBudget.level(
+            spentCNY: appState.aiUsage.monthCostCNY(calendar: calendar, now: now),
+            budgetCNY: appState.aiConfig.monthlyBudgetCNY)
+        if serviceLevel == .exceeded { return "这个服务本月参考费用已超出预算" }
+        if overallLevel == .exceeded { return "本月 AI 参考费用已超出总预算" }
+        if serviceLevel == .nearLimit { return "这个服务本月参考费用已到预算的 80%" }
+        if overallLevel == .nearLimit { return "本月 AI 参考费用已到总预算的 80%" }
+        return nil
+    }
 
-    private var coreCapabilitiesBlock: some View {
-        let skillCount = appState.aiConfig.resolvedKeyboardBuiltinActions.count + appState.aiConfig.customPrompts.count
-        return VStack(alignment: .leading, spacing: 8) {
-            LXSectionLabel("核心功能")
+    private func healthLabel(for service: AIProviderProfile) -> some View {
+        Group {
+            if let health = appState.aiServiceHealth[service.id],
+               health.connectionID == AIServiceHealthStore.connectionID(for: service) {
+                Label("上次测试：" + health.message + (health.ok ? " · \(health.latencyMs) ms" : ""),
+                      systemImage: health.ok ? "checkmark.circle" : "exclamationmark.circle")
+            } else { Label("未测试", systemImage: "circle.dashed") }
+        }.font(.caption).foregroundStyle(.secondary)
+    }
 
+    private var writingSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("写作与表达")
             LXGroupCard {
-                Button {
-                    pushedDestination = .obsidianVault
-                } label: {
-                    LXCleanRow(
-                        icon: "circle.hexagongrid",
-                        title: "Obsidian 双链记忆库",
-                        value: "\(appState.cognitiveStats.vaultNoteCount) 篇",
-                        tint: Color(Design.Palette.accent)
-                    )
-                }
-                .buttonStyle(.plain)
-
+                Button { sheet = .action(.polish) } label: { LXCleanRow(icon: "pencil", title: "润色这段话", value: "保留原意") }
                 Divider().padding(.leading, 58)
-
-                Button {
-                    pushedDestination = .privacyShield
-                } label: {
-                    LXCleanRow(
-                        icon: "checkmark.shield",
-                        title: "隐私脱敏护盾",
-                        value: appState.aiConfig.privacyShieldEnabled ? "已开启" : "已关闭",
-                        tint: appState.aiConfig.privacyShieldEnabled ? Color(Design.Palette.success) : Color(Design.Palette.ink)
-                    )
-                }
-                .buttonStyle(.plain)
-
+                Button { sheet = .action(.eqReply) } label: { LXCleanRow(icon: "bubble.left", title: "帮我想一句回复") }
                 Divider().padding(.leading, 58)
-
-                Button {
-                    pushedDestination = .promptsWorkshop
-                } label: {
-                    LXCleanRow(
-                        icon: "wand.and.stars",
-                        title: "键盘技能与指令",
-                        value: "\(skillCount) 项"
-                    )
-                }
-                .buttonStyle(.plain)
-
+                destinationRow(.translation, icon: "character.bubble", title: "翻译与对照")
                 Divider().padding(.leading, 58)
-
-                Button {
-                    pushedDestination = .styleAndContext
-                } label: {
-                    LXCleanRow(
-                        icon: "doc.text",
-                        title: "文风与知识卡",
-                        value: "\(appState.aiConfig.contextCards.count) 卡"
-                    )
-                }
-                .buttonStyle(.plain)
-
+                destinationRow(.library, icon: "doc.text.magnifyingglass", title: "文稿与项目资料")
                 Divider().padding(.leading, 58)
-
-                Button {
-                    pushedDestination = .historyAndUsage
-                } label: {
-                    LXCleanRow(
-                        icon: "chart.bar",
-                        title: "用量与历史",
-                        value: "\(cachedHistoryCount) 条"
-                    )
-                }
-                .buttonStyle(.plain)
-            }
+                destinationRow(.writing, icon: "doc.badge.plus", title: "场景模板写作")
+                Divider().padding(.leading, 58)
+                destinationRow(.tone, icon: "slider.horizontal.3", title: "语气微调与对比")
+                Divider().padding(.leading, 58)
+                destinationRow(.linter, icon: "checkmark.shield", title: "离线文字检查", value: "无需密钥")
+            }.buttonStyle(.plain)
         }
     }
 
-    // MARK: - 5. 静默折叠扩展区（不打扰主屏）
+    private var conversationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("对话与多模型")
+            LXGroupCard {
+                Button { sheet = .workbench(0, nil) } label: { LXCleanRow(icon: "bubble.left.and.bubble.right", title: "写作对话") }
+                Divider().padding(.leading, 58)
+                Button { sheet = .workbench(1, nil) } label: { LXCleanRow(icon: "brain.head.profile", title: "博弈军师") }
+                Divider().padding(.leading, 58)
+                Button { sheet = .workbench(2, nil) } label: { LXCleanRow(icon: "rectangle.split.2x1", title: "跨渠道 PK") }
+                Divider().padding(.leading, 58)
+                destinationRow(.council, icon: "person.3", title: "多模型圆桌", value: "多方回答再汇总")
+            }.buttonStyle(.plain)
+        }
+    }
 
-    private var moreToolsBlock: some View {
+    private var perceptionSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("看与听")
+            LXGroupCard {
+                Button { appState.showScreenshotVision = true } label: { LXCleanRow(icon: "viewfinder", title: "截屏识图") }
+                Divider().padding(.leading, 58)
+                Button { appState.showVoiceTranslator = true } label: { LXCleanRow(icon: "waveform", title: "实时语音同传") }
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private var automationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("技能与自动化")
+            LXGroupCard {
+                destinationRow(.prompts, icon: "wand.and.stars", title: "键盘技能与指令")
+                Divider().padding(.leading, 58)
+                destinationRow(.parameters, icon: "curlybraces", title: "参数化模板")
+                Divider().padding(.leading, 58)
+                destinationRow(.pipeline, icon: "arrow.triangle.branch", title: "链式流水线")
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private var personalizationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LXSectionLabel("个人记忆与输入调优")
+            LXGroupCard {
+                destinationRow(.memory, icon: "circle.hexagongrid", title: "双链记忆库")
+                Divider().padding(.leading, 58)
+                destinationRow(.style, icon: "doc.text", title: "文风与知识卡")
+                Divider().padding(.leading, 58)
+                destinationRow(.privacy, icon: "checkmark.shield", title: "隐私脱敏护盾")
+                Divider().padding(.leading, 58)
+                destinationRow(.autopilot, icon: "sparkles", title: "输入调优与托管")
+                Divider().padding(.leading, 58)
+                destinationRow(.insight, icon: "lightbulb", title: "智能画像诊断")
+            }.buttonStyle(.plain)
+        }
+    }
+
+    private var recordsSection: some View {
         LXGroupCard {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { showMoreTools.toggle() }
-            } label: {
-                HStack {
-                    Text("更多工具与配置包")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(Color(Design.Palette.stone))
-                    Spacer()
-                    Image(systemName: showMoreTools ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color(Design.Palette.muted))
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showMoreTools {
-                Divider().padding(.leading, 16)
-                Button { pushedDestination = .translationStudio } label: {
-                    LXCleanRow(icon: "globe", title: "多语专业翻译", value: appState.settings.translateTargetLang)
-                }.buttonStyle(.plain)
-                Divider().padding(.leading, 58)
-                Button { appState.showScreenshotVision = true } label: {
-                    LXCleanRow(icon: "viewfinder.rectangular", title: "截屏 AI 识图")
-                }.buttonStyle(.plain)
-                Divider().padding(.leading, 58)
-                Button { appState.showVoiceTranslator = true } label: {
-                    LXCleanRow(icon: "mic", title: "实时语音同传")
-                }.buttonStyle(.plain)
-                Divider().padding(.leading, 58)
-                Button { pushedDestination = .pipelineStudio } label: {
-                    LXCleanRow(icon: "arrow.triangle.branch", title: "链式流水线", value: "\(appState.aiConfig.aiPipelines.count) 条")
-                }.buttonStyle(.plain)
-                Divider().padding(.leading, 58)
-                HStack(spacing: 10) {
-                    Button {
-                        if let data = appState.aiConfig.exportBrainBundleJSON() {
-                            brainExportDoc = PromptsJSONDocument(data: data)
-                            showBrainExporter = true
-                        }
-                    } label: {
-                        Label("导出无密钥包", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true, tint: Color(Design.Palette.ink)))
-                    .background(
-                        Color.clear.fileExporter(
-                            isPresented: $showBrainExporter,
-                            document: brainExportDoc,
-                            contentType: .json,
-                            defaultFilename: "lingxi-ai-brain-nokey"
-                        ) { result in
-                            if case .success = result { showToast("已导出无密钥配置包") }
-                        }
-                    )
-
-                    Button {
-                        showBrainImporter = true
-                    } label: {
-                        Label("导入配置包", systemImage: "square.and.arrow.down")
-                    }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true, tint: Color(Design.Palette.ink)))
-                    .background(
-                        Color.clear.fileImporter(isPresented: $showBrainImporter, allowedContentTypes: [.json]) { result in
-                            if case .success(let url) = result {
-                                let granted = url.startAccessingSecurityScopedResource()
-                                defer { if granted { url.stopAccessingSecurityScopedResource() } }
-                                if let data = try? Data(contentsOf: url),
-                                   let stats = appState.aiConfig.importBrainBundleJSON(data) {
-                                    showToast("已导入 \(stats.prompts) 技能 · \(stats.cards) 知识卡")
-                                } else {
-                                    showToast("配置包无效", isError: true)
-                                }
-                            }
-                        }
-                    )
-                }
-                .padding(14)
-            }
-        }
-    }
-
-    // MARK: - Compact Field & Row Helpers
-
-    private func isPresetActive(_ preset: ProviderPreset) -> Bool {
-        guard appState.aiConfig.provider == preset.provider else { return false }
-        guard let keyword = preset.urlKeyword else { return true }
-        return appState.aiConfig.openAIBaseURL.lowercased().contains(keyword)
-    }
-
-    private func providerPill(_ preset: ProviderPreset) -> some View {
-        let active = isPresetActive(preset)
-        return Button {
-            applyQuickProviderPreset(preset)
-            showToast("已切换 \(preset.title)")
-        } label: {
-            Text(preset.title)
-                .font(.footnote.weight(active ? .semibold : .medium))
-                .padding(.horizontal, 14)
-                .frame(height: 34)
-                .foregroundStyle(active ? Color.white : Color(Design.Palette.ink))
-                .background(active ? Color(Design.Palette.ink) : Color(Design.Palette.canvas), in: Capsule())
-                .overlay(Capsule().stroke(active ? Color.clear : Color(Design.Palette.hairline), lineWidth: 0.6))
+            destinationRow(.usage, icon: "chart.pie", title: "用量、费用与余额", value: "预算提醒")
+            Divider().padding(.leading, 58)
+            destinationRow(.history, icon: "clock", title: "生成历史", value: "本机记录")
         }
         .buttonStyle(.plain)
     }
 
-    private func cleanFieldRow(_ label: String, placeholder: String, text: Binding<String>, isURL: Bool = false) -> some View {
-        HStack(spacing: 12) {
-            Text(label)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(Color(Design.Palette.stone))
-                .frame(width: 44, alignment: .leading)
-            TextField(placeholder, text: text)
-                .keyboardType(isURL ? .URL : .default)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.footnote.monospaced())
-                .foregroundStyle(Color(Design.Palette.ink))
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 46)
-    }
-
-    private func apiKeyRow(placeholder: String, text: Binding<String>) -> some View {
-        HStack(spacing: 10) {
-            Text("Key")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(Color(Design.Palette.stone))
-                .frame(width: 44, alignment: .leading)
-            Group {
-                if revealKey {
-                    TextField(placeholder, text: text)
-                } else {
-                    SecureField(placeholder, text: text)
-                }
-            }
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .font(.footnote.monospaced())
-
-            if text.wrappedValue.isEmpty {
-                Button("粘贴") {
-                    if let p = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
-                        text.wrappedValue = p
-                        showToast("已粘贴 API Key")
-                    }
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Color(Design.Palette.accent))
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    ConcealedPasteboard.copy(text.wrappedValue, expiresIn: 60)
-                    showToast("已安全复制 Key")
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.caption)
-                        .foregroundStyle(Color(Design.Palette.stone))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("复制 Key")
-            }
-
+    private var configurationSection: some View {
+        LXGroupCard {
             Button {
-                revealKey.toggle()
-            } label: {
-                Image(systemName: revealKey ? "eye.slash" : "eye")
-                    .font(.caption)
-                    .foregroundStyle(Color(Design.Palette.stone))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(revealKey ? "隐藏 Key" : "显示 Key")
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 46)
-    }
-
-    private func modelRow(placeholder: String, text: Binding<String>) -> some View {
-        HStack(spacing: 10) {
-            Text("模型")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(Color(Design.Palette.stone))
-                .frame(width: 44, alignment: .leading)
-            TextField(placeholder, text: text)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.footnote.monospaced())
-                .foregroundStyle(Color(Design.Palette.ink))
-
-            Button {
-                Task { await triggerFetchModels(openSheetOnSuccess: true, target: .primary) }
-            } label: {
-                if appState.isFetchingAIModels {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Text(hasFreshModelsForCurrentSource ? "选择" : "拉取")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .foregroundStyle(Color(Design.Palette.accent))
-                        .background(Color(Design.Palette.accentSoft), in: Capsule())
+                if let data = appState.aiConfig.exportBrainBundleJSON() {
+                    exportDocument = PromptsJSONDocument(data: data); showExporter = true
                 }
-            }
-            .buttonStyle(.plain)
-            .disabled(appState.isFetchingAIModels || !appState.aiConfig.isConfigured)
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 46)
+            } label: { LXCleanRow(icon: "square.and.arrow.up", title: "导出无密钥配置包") }
+            Divider().padding(.leading, 58)
+            Button { showImporter = true } label: { LXCleanRow(icon: "square.and.arrow.down", title: "导入配置包") }
+        }.buttonStyle(.plain)
     }
 
-    private func compactInlineField(_ title: String, placeholder: String, text: Binding<String>, target: AIModelAssignTarget?) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(Color(Design.Palette.stone))
-                .frame(width: 54, alignment: .leading)
-            TextField(placeholder, text: text)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.caption.monospaced())
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            if let target, hasFreshModelsForCurrentSource {
-                Button("选") { activeSheet = .modelPicker(target) }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(Design.Palette.accent))
-                    .buttonStyle(.plain)
-            }
-        }
+    private func destinationRow(_ target: Destination, icon: String, title: String, value: String? = nil) -> some View {
+        Button { destination = target } label: { LXCleanRow(icon: icon, title: title, value: value) }
     }
 
-    // MARK: - Actions
-
-    private func showToast(_ msg: String, isError: Bool = false) {
-        toastIsError = isError
-        toastMessage = msg
-    }
-
-    private func currentModelFor(target: AIModelAssignTarget) -> String {
-        switch target {
-        case .primary: return appState.aiConfig.activeModelName
-        case .fast: return appState.aiConfig.fastModel
-        case .deep: return appState.aiConfig.deepModel
-        case .vision: return appState.aiConfig.visionModel
-        }
-    }
-
-    private func assignModel(_ id: String, to target: AIModelAssignTarget) {
-        switch target {
-        case .primary: appState.aiConfig.setActiveModel(id)
-        case .fast: appState.aiConfig.fastModel = id
-        case .deep: appState.aiConfig.deepModel = id
-        case .vision: appState.aiConfig.visionModel = id
-        }
-    }
-
-    private func applyQuickProviderPreset(_ preset: ProviderPreset) {
-        let oldSourceKey = appState.aiConfig.currentModelsSourceKey
-        appState.aiConfig.activeProfileID = nil
-        appState.aiConfig.provider = preset.provider
-        switch preset.provider {
-        case .gemini:
-            appState.aiConfig.geminiBaseURL = preset.baseURL
-            appState.aiConfig.geminiModel = preset.model
-        case .openAICompatible:
-            appState.aiConfig.openAIBaseURL = preset.baseURL
-            appState.aiConfig.openAIModel = preset.model
-        case .anthropic:
-            appState.aiConfig.anthropicBaseURL = preset.baseURL
-            appState.aiConfig.anthropicModel = preset.model
-        }
-        if let fm = preset.fastModel { appState.aiConfig.fastModel = fm }
-        if let dm = preset.deepModel { appState.aiConfig.deepModel = dm }
-        if let vm = preset.visionModel { appState.aiConfig.visionModel = vm }
-        if appState.aiConfig.currentModelsSourceKey != oldSourceKey {
-            appState.aiConfig.fetchedModels = []
-            appState.aiConfig.fetchedModelsSourceKey = ""
-            modelFetchError = nil
-        }
-        lastLatencyMs = nil
-    }
-
-    private func triggerFetchModels(openSheetOnSuccess: Bool, target: AIModelAssignTarget = .primary) async {
-        modelFetchError = nil
-        do {
-            let models = try await appState.fetchAvailableAIModels()
-            showToast("已拉取 \(models.count) 个模型")
-            if openSheetOnSuccess { activeSheet = .modelPicker(target) }
-        } catch {
-            modelFetchError = error.localizedDescription
-            showToast("拉取失败：\(error.localizedDescription)", isError: true)
-        }
-    }
-
-    private func runConnectivityTest() {
-        isTesting = true
-        let snapshot = appState.aiConfig
-        Task {
-            do {
-                let start = Date()
-                let reply = try await client.testConnection(config: snapshot)
-                let ms = Int(Date().timeIntervalSince(start) * 1000)
-                await MainActor.run {
-                    isTesting = false
-                    lastLatencyMs = ms
-                    showToast("连通成功 · \(ms) ms：\(reply.prefix(20))")
-                    appState.refreshAll()
-                }
-            } catch {
-                await MainActor.run {
-                    isTesting = false
-                    lastLatencyMs = nil
-                    showToast("测速失败：\(error.localizedDescription)", isError: true)
-                }
-            }
+    @ViewBuilder private var destinationContent: some View {
+        switch destination {
+        case .taskRoutes: AITaskRoutingView()
+        case .generation: AIGenerationSettingsView()
+        case .library: WritingLibraryView()
+        case .translation: AITranslationStudioView()
+        case .writing: AIWritingStudioView { sheet = .workbench(0, $0) }
+        case .tone: AIToneAndDiffStudioView { sheet = .workbench(0, $0) }
+        case .linter: AIOfflineLinterView { sheet = .workbench(0, $0) }
+        case .council: AIMultiModelCouncilView(onOpenInWorkbench: { sheet = .workbench(0, $0) })
+        case .pipeline: AIPipelineStudioView { sheet = .workbench(0, $0) }
+        case .parameters: AIParameterizedRunnerView(onOpenInWorkbench: { sheet = .workbench(0, $0) })
+        case .prompts: AIPromptsWorkshopView()
+        case .memory: ObsidianVaultGraphView()
+        case .style: AIStyleAndContextView()
+        case .privacy: AIPrivacyShieldView()
+        case .autopilot: AIAutopilotHubView()
+        case .insight: AIAutoInsightView()
+        case .history: AIHistoryAndUsageView { sheet = .workbench(0, $0) }
+        case .usage: AIUsageDashboardView()
+        case nil: EmptyView()
         }
     }
 }

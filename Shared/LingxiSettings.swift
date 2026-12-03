@@ -324,6 +324,10 @@ struct LingxiSettings: Codable, Equatable {
     var doubleSpacePeriod: Bool = true
     var typingStatsEnabled: Bool = true
     var typingStatsDefaultMigratedV52: Bool = true
+    /// App 清除统计的时刻，随配置交接带给键盘，键盘也删掉这之前的数据
+    var typingStatsClearedBefore: Date? = nil
+    /// App 清除 AI 用量的时刻，作用同上
+    var aiUsageClearedBefore: Date? = nil
     var translateTargetLang: String = "英文"
     var translateFormalTone: Bool = false
     var stylishFontID: String = StylishFontStyle.normal.rawValue
@@ -428,6 +432,7 @@ struct LingxiSettings: Codable, Equatable {
         case wubiAutoCommitUnique4, wubiShowCodeHints
         case clipboardBannerEnabled, autoReadClipboardPreview, smartOTPExtraction
         case autoCapitalizeEnglish, doubleSpacePeriod, typingStatsEnabled, typingStatsDefaultMigratedV52
+        case typingStatsClearedBefore, aiUsageClearedBefore
         case translateTargetLang, translateFormalTone, stylishFontID
         case toolbarLayout, showComposingStrip, candidateBarHeight, candidateFontSize
         case selectionMagicEnabled, autoFuzzyPromptEnabled, geoLocationBoostEnabled, aiGeoContextEnabled, autoDeleteUploadedScreenshot, autoAnalyzeNewScreenshot, customSwipeUpMap, customSwipeDownMap, activeLayoutPackID, incognitoModeEnabled
@@ -490,6 +495,8 @@ struct LingxiSettings: Codable, Equatable {
             typingStatsEnabled = true
         }
         typingStatsDefaultMigratedV52 = true
+        typingStatsClearedBefore = try c.decodeIfPresent(Date.self, forKey: .typingStatsClearedBefore)
+        aiUsageClearedBefore = try c.decodeIfPresent(Date.self, forKey: .aiUsageClearedBefore)
         translateTargetLang = try c.decodeIfPresent(String.self, forKey: .translateTargetLang) ?? d.translateTargetLang
         translateFormalTone = try c.decodeIfPresent(Bool.self, forKey: .translateFormalTone) ?? d.translateFormalTone
         stylishFontID = try c.decodeIfPresent(String.self, forKey: .stylishFontID) ?? d.stylishFontID
@@ -532,24 +539,36 @@ struct LingxiSettings: Codable, Equatable {
 
     private static let fileName = "lingxi_settings.json"
     static let customKeymapSyncFileName = "lingxi_custom_keymap.json"
+    private static let cacheLock = NSLock()
     private static var cachedValue: LingxiSettings?
     private static var cachedStamp: String?
     private static var lastStampCheckTime: CFAbsoluteTime = 0
 
-    /// 读取最新设置；高频热路径 6.0s 内直接返回内存缓存（跨进程变更已由 Darwin 通知即时推送刷新）。
+    /// 读取最新设置；高频热路径 6.0s 内直接返回内存缓存（跨进程变更已由 Darwin 通知即时推送刷新；加锁防多线程竞争）。
     static func load(force: Bool = false) -> LingxiSettings {
         let now = CFAbsoluteTimeGetCurrent()
+        cacheLock.lock()
         if !force, let cached = cachedValue, now - lastStampCheckTime < 6.0 {
+            cacheLock.unlock()
             return cached
         }
-        lastStampCheckTime = now
+        let prevStamp = cachedStamp
+        let prevCached = cachedValue
+        cacheLock.unlock()
+
         let stamp = AppGroup.fileStamp(of: fileName)
-        if !force, let cached = cachedValue, let stamp, cachedStamp == stamp {
-            return cached
+        if !force, let prevCached, let stamp, prevStamp == stamp {
+            cacheLock.lock()
+            lastStampCheckTime = now
+            cacheLock.unlock()
+            return prevCached
         }
         let loaded = AppGroup.readJSON(LingxiSettings.self, from: fileName) ?? LingxiSettings()
+        cacheLock.lock()
         cachedValue = loaded
         cachedStamp = stamp
+        lastStampCheckTime = now
+        cacheLock.unlock()
         return loaded
     }
 
@@ -560,9 +579,12 @@ struct LingxiSettings: Codable, Equatable {
         }
         let ok = AppGroup.writeJSON(self, to: Self.fileName)
         if ok {
+            let stamp = AppGroup.fileStamp(of: Self.fileName)
+            Self.cacheLock.lock()
             Self.cachedValue = self
-            Self.cachedStamp = AppGroup.fileStamp(of: Self.fileName)
+            Self.cachedStamp = stamp
             Self.lastStampCheckTime = CFAbsoluteTimeGetCurrent()
+            Self.cacheLock.unlock()
             if notify { AppGroupNotifications.post(AppGroupNotifications.settingsChanged) }
         }
         return ok

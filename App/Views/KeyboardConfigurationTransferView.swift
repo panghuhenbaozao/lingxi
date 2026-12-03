@@ -92,13 +92,11 @@ struct KeyboardConfigurationTransferView: View {
                                     .accessibilityIdentifier("transfer.testField")
                                 transferStep("3", title: "返回确认", detail: "键盘显示接收成功后，点「返回 App 确认」。若系统未允许跳转，复制接收回执，再在下方粘贴。")
                                 PasteButton(payloadType: String.self) { values in
-                                    guard let text = values.first,
-                                          let receipt = KeyboardConfigTransfer.decodeReceipt(text),
-                                          appState.acceptKeyboardReceipt(receipt) else {
-                                        message = "没有收到有效回执，或回执不属于本批配置。请重新传递。"
-                                        return
-                                    }
-                                    message = "本批配置已由键盘确认接收。你可以回到试打框检查手感。"
+                                    guard let text = values.first else { return }
+                                    let result = appState.importKeyboardText(text)
+                                    message = result.ok
+                                        ? result.message + " 你可以回到试打框检查手感。"
+                                        : result.message
                                 }
                                 .accessibilityLabel("粘贴键盘接收回执")
                                 .accessibilityIdentifier("transfer.pasteReceipt")
@@ -117,7 +115,7 @@ struct KeyboardConfigurationTransferView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("传递范围与限制")
                             .font(.headline)
-                        Text("包含输入设置、外观和背景、AI 配置、自定义短语、常用语、速填名片与最多 512 条置顶专用读音；记忆笔记最多包含最近 40 篇。普通剪贴板历史和打字统计不通过此口令传递。资料采用合并导入，不会替你删除键盘本地已有资料。")
+                        Text("包含输入设置、外观和背景、全部 AI 服务及密钥、自定义短语、常用语、速填名片与最多 512 条置顶专用读音；记忆笔记最多包含最近 40 篇。普通剪贴板历史和打字统计不随口令传给键盘；键盘的打字统计和 AI 用量可以在键盘快捷设置里点「今天 … 字」那一行带回 App。清除统计或用量后，清除时刻会随下一次口令带给键盘。AI 服务以 App 为准，整体替换键盘里的服务列表；短语、名片、笔记等其他资料合并导入，不会删除键盘本地已有资料。")
                         Text("每次在 App 修改后需要重新传递。也可以直接在键盘快捷设置中调整方案、手感和外观，立即作用于当前键盘。")
                         Text("基础离线打字无需登录或 AI 密钥。跨沙盒粘贴配置需要开启完全访问；这不代表你必须开启照片、位置或麦克风。")
                         Text("个人证书的有效期由签名工具与系统管理。续签请保留原 Bundle ID；卸载前先备份，卸载可能清除 App 和键盘各自的数据。")
@@ -130,7 +128,7 @@ struct KeyboardConfigurationTransferView: View {
                 .padding(20)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Color(Design.Palette.surface))
+            .background(Color(Design.Palette.page))
             .navigationTitle("配置交接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

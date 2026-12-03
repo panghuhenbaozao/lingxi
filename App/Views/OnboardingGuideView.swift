@@ -76,7 +76,7 @@ struct OnboardingGuideView: View {
                 .lxReadableWidth()
                 .padding(20)
             }
-            .background(Color(Design.Palette.surface))
+            .background(Color(Design.Palette.page))
             .navigationTitle("启用键盘")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

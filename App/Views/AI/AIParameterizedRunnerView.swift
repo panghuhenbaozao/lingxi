@@ -38,7 +38,8 @@ struct AIParameterizedRunnerView: View {
                 summary: "来自你的自定义技能（含动态 {{变量}}）",
                 systemPrompt: "你是灵犀 AI 助手，请严格按下方已填参数的指令直接输出最终可用正文。",
                 userPromptTemplate: combined,
-                preferDeep: tpl.useDeepModel
+                preferDeep: tpl.useDeepModel,
+                route: tpl.route
             )
         }
     }
@@ -63,6 +64,7 @@ struct AIParameterizedRunnerView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                LXAINeedsSetupBanner(featureName: "参数化变量模板")
                 headerCard
                 categoryStrip
                 templateListSection
@@ -73,7 +75,7 @@ struct AIParameterizedRunnerView: View {
             .padding(16)
             .lxReadableWidth()
         }
-        .background(Color(Design.Palette.surface).ignoresSafeArea())
+        .background(Color(Design.Palette.page).ignoresSafeArea())
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("参数化变量模板")
         .navigationBarTitleDisplayMode(.inline)
@@ -392,7 +394,8 @@ struct AIParameterizedRunnerView: View {
                     featureTag: "ai_param_template",
                     preferFast: !tpl.preferDeep,
                     preferDeep: tpl.preferDeep,
-                    allowMarkdown: true
+                    allowMarkdown: true,
+                    routeOverride: tpl.route
                 ) {
                     guard !Task.isCancelled, generationGate.accepts(requestID) else { return }
                     acc += delta
@@ -429,7 +432,8 @@ struct AIParameterizedRunnerView: View {
             icon: tpl.icon,
             instruction: sys,
             isPinned: true,
-            useDeepModel: tpl.preferDeep
+            useDeepModel: tpl.preferDeep,
+            route: tpl.route
         )
         if let idx = appState.aiConfig.customPrompts.firstIndex(where: { $0.title == tpl.title }) {
             appState.aiConfig.customPrompts[idx].instruction = newPrompt.instruction

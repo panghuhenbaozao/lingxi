@@ -266,52 +266,59 @@ enum SecureSnippetVault {
         return status == errSecSuccess ? fresh : nil
     }
 
-    static func loadAll() -> [SecureVaultItem] {
+    private static func loadAllIfReadable() -> [SecureVaultItem]? {
         let url = AppGroup.fileURL(fileName)
-        guard let raw = try? Data(contentsOf: url), !raw.isEmpty else { return [] }
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard let raw = try? Data(contentsOf: url) else { return nil }
+        if raw.isEmpty { return [] }
         let key = loadOrCreateKeychainKey()
-        guard let items = try? openItems(raw, key: key) else { return [] }
-        // 若读取到的是旧版明文且当前设备 Keychain 可用，自动静默升级为 AES-256-GCM 密文落盘
+        guard let items = try? openItems(raw, key: key) else { return nil }
         if !raw.starts(with: magicHeader), key != nil {
             _ = saveAll(items)
         }
         return items
     }
 
+    static func loadAll() -> [SecureVaultItem] {
+        loadAllIfReadable() ?? []
+    }
+
     @discardableResult
     static func saveAll(_ items: [SecureVaultItem]) -> Bool {
         let url = AppGroup.fileURL(fileName)
-        if let key = loadOrCreateKeychainKey(),
-           let sealed = try? sealItems(items, key: key) {
-            do {
-                try sealed.write(to: url, options: [.atomic])
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                    ofItemAtPath: url.path
-                )
-                return true
-            } catch {
-                return false
-            }
+        guard let key = loadOrCreateKeychainKey(),
+              let sealed = try? sealItems(items, key: key) else {
+            // 严禁在 Keychain 不可用时降级明文落盘敏感保险箱数据
+            return false
         }
-        // 无签名测试环境 Keychain 不可用时的安全回退
-        return AppGroup.writeJSON(items, to: fileName, protected: true)
+        do {
+            try sealed.write(to: url, options: [.atomic])
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+            return true
+        } catch {
+            return false
+        }
     }
 
-    static func upsert(_ item: SecureVaultItem) {
-        var list = loadAll()
+    @discardableResult
+    static func upsert(_ item: SecureVaultItem) -> Bool {
+        guard var list = loadAllIfReadable() else { return false }
         if let idx = list.firstIndex(where: { $0.id == item.id }) {
             list[idx] = item
         } else {
             list.insert(item, at: 0)
         }
-        _ = saveAll(list)
+        return saveAll(list)
     }
 
-    static func delete(id: String) {
-        var list = loadAll()
+    @discardableResult
+    static func delete(id: String) -> Bool {
+        guard var list = loadAllIfReadable() else { return false }
         list.removeAll { $0.id == id }
-        _ = saveAll(list)
+        return saveAll(list)
     }
 }
 

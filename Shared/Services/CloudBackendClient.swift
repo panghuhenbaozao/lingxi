@@ -24,7 +24,6 @@ public struct CloudBackendConfig: Codable, Equatable {
     private static func shouldAutoMigrateToDefaultCloud(_ raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.isEmpty { return true }
-        if lower == "http://127.0.0.1:8787" || lower == "http://localhost:8787" { return true }
         if lower.contains("lingxi-cloud.1455952.workers.dev") { return true }
         return false
     }
@@ -1787,7 +1786,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return Self.e2eeLegacyMagicHeader + sealed
     }
 
-    private func openPayloadIfNeeded(_ payload: Data) -> Data {
+    private func openPayloadIfNeeded(_ payload: Data) -> Data? {
         if payload.starts(with: Self.e2eeZeroKnowledgeMagicHeader) {
             let body = Data(payload.dropFirst(Self.e2eeZeroKnowledgeMagicHeader.count))
             if let zkMaterial = zeroKnowledgeKeyMaterial() {
@@ -1796,7 +1795,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                     return plain
                 }
             }
-            return payload
+            return nil
         }
         if payload.starts(with: Self.e2eeLegacyMagicHeader) {
             let body = Data(payload.dropFirst(Self.e2eeLegacyMagicHeader.count))
@@ -1806,7 +1805,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                     return plain
                 }
             }
-            return payload
+            return nil
         }
         return payload
     }
@@ -1828,10 +1827,17 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                   let rawData = Data(base64Encoded: b64) else {
                 return nil
             }
-            let openedData = openPayloadIfNeeded(rawData)
+            let tomb = (item["tombstone"] as? Bool) ?? false
+            let openedData: Data
+            if tomb {
+                openedData = rawData
+            } else if let plain = openPayloadIfNeeded(rawData) {
+                openedData = plain
+            } else {
+                return nil
+            }
             let ts = (item["lamportTS"] as? NSNumber)?.uint64Value ?? 0
             let dev = (item["deviceID"] as? String) ?? ""
-            let tomb = (item["tombstone"] as? Bool) ?? false
             let ver = (item["schemaVersion"] as? NSNumber)?.intValue ?? 1
             return SyncChange(
                 namespace: SyncNamespace(rawValue: ns),
@@ -1875,21 +1881,41 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                   let rawData = Data(base64Encoded: b64) else {
                 return nil
             }
-            let openedData = openPayloadIfNeeded(rawData)
+            let tomb = (srv["tombstone"] as? Bool) ?? false
+            let openedData: Data
+            if tomb {
+                openedData = rawData
+            } else if let plain = openPayloadIfNeeded(rawData) {
+                openedData = plain
+            } else {
+                return nil
+            }
             let record = SyncChange(
                 namespace: SyncNamespace(rawValue: ns),
                 key: key,
                 ciphertext: openedData,
                 lamportTS: (srv["lamportTS"] as? NSNumber)?.uint64Value ?? 0,
                 deviceID: (srv["deviceID"] as? String) ?? "",
-                tombstone: (srv["tombstone"] as? Bool) ?? false,
+                tombstone: tomb,
                 schemaVersion: (srv["schemaVersion"] as? NSNumber)?.intValue ?? 1
             )
             return SyncConflict(namespace: SyncNamespace(rawValue: ns), key: key, serverRecord: record)
         }
     }
 
-    /// 执行全量重要数据（设置/皮肤/自定义短语/个人词库）云同步 + 打字习惯实时分析同步。
+    /// 更新云端账号昵称（PATCH /api/v1/me）
+    public func updateProfile(username: String) async throws {
+        let clean = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, isRealCloudAuthenticated else { return }
+        _ = try await requestJSON(
+            method: "PATCH",
+            path: "/api/v1/me",
+            body: ["username": clean],
+            requireAuth: true
+        )
+    }
+
+    /// 执行全量重要数据（设置/皮肤/自定义短语/个人词库）云同步；仅在用户显式授权且非无痕时同步脱敏统计画像。
     @discardableResult
     public func syncAllImportantDataAndHabits() async throws -> SyncRunReport {
         guard isRealCloudAuthenticated else {
@@ -1900,7 +1926,9 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             source: SyncEngine.makeFullSyncSource()
         )
         let report = try await engine.syncNow()
-        _ = try? await syncTypingHabitsWithServer()
+        if isAuthorized && !LingxiSettings.load().incognitoModeEnabled {
+            _ = try? await syncTypingHabitsWithServer()
+        }
 
         var cfg = CloudBackendConfig.load()
         cfg.lastSyncedAt = Date()
@@ -1940,10 +1968,10 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         _ = try await syncTypingHabitsWithServer()
     }
 
-    /// 将本地待上报的打字习惯事件流与 AI API 调用日志实时推送到后端分析引擎，并拉取服务器最新画像。
+    /// 将本地待上报的打字习惯事件流与 AI API 调用日志推送到后端分析引擎（严格要求用户显式授权且非无痕，绝不上传明文词条）。
     @discardableResult
     public func syncTypingHabitsWithServer() async throws -> UserTypingHabitProfile {
-        guard isRealCloudAuthenticated else {
+        guard isAuthorized && !LingxiSettings.load().incognitoModeEnabled else {
             return TypingHabitTracker.shared.currentProfile()
         }
 
@@ -1980,14 +2008,22 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             TypingHabitTracker.shared.clearPendingAILogs()
         }
 
-        // 同步分析个人词库与高频短语的领域偏好 (科技/商务/日常/学术)
-        let lexiconWords = UserLexicon().allEntries(limit: 40).map(\.word) + CustomWordStore.load().map(\.word)
-        if !lexiconWords.isEmpty {
-            let tone = LingxiSettings.load().translateFormalTone ? "正式专业" : "自然口语"
+        // 零知识防线：严禁向云端上传任何明文个人词库或自定义短语，仅在端侧计算聚合领域统计后同步计数与语气偏好
+        let localWords = UserLexicon().allEntries(limit: 40).map(\.word) + CustomWordStore.load().map(\.word)
+        let tone = LingxiSettings.load().translateFormalTone ? "正式专业" : "自然口语"
+        let affinity = TypingHabitTracker.analyzeLexiconDomains(words: localWords, preferredTone: tone)
+        if affinity.analyzedWordCount > 0 {
             _ = try? await requestJSON(
                 method: "POST",
                 path: "/api/v1/analytics/lexicon-habits",
-                body: ["words": lexiconWords, "preferredTone": tone],
+                body: [
+                    "words": [String](),
+                    "domainScores": affinity.domainScores,
+                    "primaryDomain": affinity.primaryDomain,
+                    "analyzedWordCount": affinity.analyzedWordCount,
+                    "avgLexiconWordLength": affinity.avgLexiconWordLength,
+                    "preferredTone": tone
+                ],
                 requireAuth: true
             )
         }
@@ -2026,10 +2062,10 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         let dict = try await requestJSON(
             method: "POST",
             path: "/api/v1/auth/password/change",
-            body: ["newPassword": newPassword],
+            body: ["newPassword": newPassword, "rotateE2EESalt": true],
             requireAuth: true
         )
-        let newSalt = dict["newE2eeSalt"] as? String ?? ""
+        let newSalt = (dict["newE2eeSalt"] as? String) ?? (dict["e2eeSalt"] as? String) ?? ""
         if !newSalt.isEmpty {
             var cfg = CloudBackendConfig.load()
             cfg.e2eeSalt = newSalt
@@ -2039,7 +2075,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             }
             // 清空同步账本游标，触发用新密码+新盐派生的零知识密钥全量重加密推送
             SyncLedgerStore().save(SyncLedger())
-            _ = try? await syncAllImportantDataAndHabits()
+            _ = try await syncAllImportantDataAndHabits()
         }
         return newSalt
     }

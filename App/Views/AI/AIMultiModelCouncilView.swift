@@ -90,6 +90,7 @@ struct AIMultiModelCouncilView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                LXAINeedsSetupBanner(featureName: "多模型圆桌会诊")
                 headerCard
                 seatPickerCard
                 promptInputCard
@@ -511,8 +512,8 @@ struct AIMultiModelCouncilView: View {
                             .buttonStyle(LXCapsuleButtonStyle(prominent: true))
 
                             Button {
-                                appState.addQuickPhrase(title: "圆桌终版", content: chairmanVerdict, category: "AI圆桌")
-                                showToast("已存为快捷短语")
+                                let saved = appState.addQuickPhrase(title: "圆桌终版", content: chairmanVerdict, category: "AI圆桌")
+                                showToast(saved ? "已存为快捷短语" : "保存失败，请重试", isError: !saved)
                             } label: {
                                 Label("存短语", systemImage: "text.badge.plus")
                             }

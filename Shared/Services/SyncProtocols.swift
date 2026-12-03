@@ -57,6 +57,9 @@ public struct SyncNamespace: RawRepresentable, Equatable, Hashable, Codable {
     public static let aiPrompts = SyncNamespace(rawValue: "ai_prompts")
     public static let keymap = SyncNamespace(rawValue: "keymap")
     public static let styleDNA = SyncNamespace(rawValue: "style_dna")
+    public static let aiUsage = SyncNamespace(rawValue: "ai_usage")
+    public static let writingLibrary = SyncNamespace(rawValue: "writing_library")
+    public static let fillCards = SyncNamespace(rawValue: "fill_cards")
 }
 
 /// 单条同步变更。value 由调用方加密（E2EE 层负责），协议层不感知加密细节。

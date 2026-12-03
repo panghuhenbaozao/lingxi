@@ -215,21 +215,36 @@ final class ClipboardPanelView: UIView {
         pasteNowControl = control
     }
 
+    private static let draftTimeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt
+    }()
+
+    private static let quickDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "yyyy年M月d日 EEEE"
+        return fmt
+    }()
+
     private func rebuildHeader() {
         headerStack.arrangedSubviews.forEach {
             headerStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
         guard let theme else { return }
-        // 聚焦高频实用 4 栏（精简冗余话术标签，保持剪贴板/名片/草稿/短语清爽高效）
-        let visibleTabs: [Tab] = [.history, .cards, .drafts, .phrases]
+        // 5 栏全覆盖：剪贴板 / 名片 / 草稿 / 话术 / 短语
+        let visibleTabs: [Tab] = [.history, .cards, .drafts, .scripts, .phrases]
         if !visibleTabs.contains(currentTab) {
             currentTab = .history
         }
         for tab in visibleTabs {
             let btn = ActionClosureButton(type: .system)
             btn.setTitle(tab.title, for: .normal)
-            btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+            btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+            btn.titleLabel?.adjustsFontSizeToFitWidth = true
+            btn.titleLabel?.minimumScaleFactor = 0.8
             let active = (tab == currentTab)
             btn.backgroundColor = active ? theme.accentFill : theme.specialKeyFill
             btn.setTitleColor(active ? theme.accentText : theme.keyText, for: .normal)
@@ -285,7 +300,7 @@ final class ClipboardPanelView: UIView {
         case .cards:
             let cards = PersonalFillCardStore.load()
             if cards.isEmpty {
-                listStack.addArrangedSubview(makeEmptyLabel("还没有常用速填名片\n在主 App「剪贴板 → 个人速填名片夹」新建，或在剪贴板里点「+存名片」一键收藏\n收藏后在任意输入框敲 vdz / vkp 也能秒调", theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("还没有常用速填名片\n在主 App「常用 → 名片」新建，或在剪贴板里点「+存名片」一键收藏\n收藏后在任意输入框敲 vdz / vkp 也能秒调", theme: theme))
             } else {
                 for card in cards {
                     listStack.addArrangedSubview(makePersonalCardRow(card: card, theme: theme))
@@ -405,18 +420,37 @@ final class ClipboardPanelView: UIView {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         metaStack.addArrangedSubview(spacer)
 
+        let actionsScroll = LingxiScrollView()
+        actionsScroll.showsHorizontalScrollIndicator = false
+        actionsScroll.showsVerticalScrollIndicator = false
+        actionsScroll.heightAnchor.constraint(equalToConstant: 26).isActive = true
+
+        let actionsStack = UIStackView()
+        actionsStack.axis = .horizontal
+        actionsStack.alignment = .center
+        actionsStack.spacing = 6
+        actionsStack.translatesAutoresizingMaskIntoConstraints = false
+        actionsScroll.addSubview(actionsStack)
+        NSLayoutConstraint.activate([
+            actionsStack.topAnchor.constraint(equalTo: actionsScroll.contentLayoutGuide.topAnchor),
+            actionsStack.bottomAnchor.constraint(equalTo: actionsScroll.contentLayoutGuide.bottomAnchor),
+            actionsStack.leadingAnchor.constraint(equalTo: actionsScroll.contentLayoutGuide.leadingAnchor),
+            actionsStack.trailingAnchor.constraint(equalTo: actionsScroll.contentLayoutGuide.trailingAnchor),
+            actionsStack.heightAnchor.constraint(equalTo: actionsScroll.frameLayoutGuide.heightAnchor),
+        ])
+
         if let code = item.extractedCode {
             let otpBtn = makeMiniPill("填入 \(code)", bg: theme.accentFill, fg: theme.accentText) { [weak self] in
                 self?.onInsertText?(code)
             }
-            metaStack.addArrangedSubview(otpBtn)
+            actionsStack.addArrangedSubview(otpBtn)
         }
 
         if linkReport.hasChanges, let cleanTarget = linkReport.extractedCleanURL ?? (linkReport.cleanedText.isEmpty ? nil : linkReport.cleanedText) {
             let cleanBtn = makeMiniPill("🧼净链", bg: theme.accentFill.withAlphaComponent(0.18), fg: theme.candidateHighlight) { [weak self] in
                 self?.onInsertText?(cleanTarget)
             }
-            metaStack.addArrangedSubview(cleanBtn)
+            actionsStack.addArrangedSubview(cleanBtn)
         }
 
         let aiBtn = makeMiniPill("AI回复", bg: theme.accentFill.withAlphaComponent(0.16), fg: theme.candidateHighlight) { [weak self] in
@@ -436,8 +470,9 @@ final class ClipboardPanelView: UIView {
             self?.selectedMergeIDs.removeAll { $0 == item.id }
             self?.reloadContent()
         }
-        [aiBtn, bangBtn, pinBtn, delBtn].forEach { metaStack.addArrangedSubview($0) }
+        [aiBtn, bangBtn, pinBtn, delBtn].forEach { actionsStack.addArrangedSubview($0) }
         rowStack.addArrangedSubview(metaStack)
+        rowStack.addArrangedSubview(actionsScroll)
 
         // 万能结构化拆解单字段速填条 + 一键存名片
         if let parsedInfo, !parsedInfo.fields.isEmpty {
@@ -617,10 +652,8 @@ final class ClipboardPanelView: UIView {
         meta.spacing = 6
         meta.alignment = .center
 
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
         let infoLbl = UILabel()
-        infoLbl.text = "🛟 \(record.charCount)字 · \(fmt.string(from: record.updatedAt))"
+        infoLbl.text = "🛟 \(record.charCount)字 · \(Self.draftTimeFormatter.string(from: record.updatedAt))"
         infoLbl.font = .systemFont(ofSize: 11, weight: .semibold)
         infoLbl.textColor = theme.candidateHighlight
         meta.addArrangedSubview(infoLbl)
@@ -734,26 +767,35 @@ final class ClipboardPanelView: UIView {
         row.spacing = 6
 
         let dateBtn = makeMiniPill("📅 今天日期", bg: theme.accentFill.withAlphaComponent(0.14), fg: theme.candidateHighlight) { [weak self] in
-            let fmt = DateFormatter()
-            fmt.locale = Locale(identifier: "zh_CN")
-            fmt.dateFormat = "yyyy年M月d日 EEEE"
-            self?.onInsertText?(fmt.string(from: Date()))
+            self?.onInsertText?(Self.quickDateFormatter.string(from: Date()))
         }
         dateBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
         let timeBtn = makeMiniPill("⏰ 当前时间", bg: theme.accentFill.withAlphaComponent(0.14), fg: theme.candidateHighlight) { [weak self] in
-            let fmt = DateFormatter()
-            fmt.dateFormat = "HH:mm"
-            self?.onInsertText?(fmt.string(from: Date()))
+            self?.onInsertText?(Self.draftTimeFormatter.string(from: Date()))
         }
         timeBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
         let geo = GeoLocationContext.load()
-        let locText = geo.isPopulated ? geo.compactLocationLabel : "我的位置"
-        let locTitle = geo.isPopulated ? "📍 \(geo.shortCityName)" : "📍 位置"
-        let locBtn = makeMiniPill(locTitle, bg: theme.accentFill.withAlphaComponent(0.14), fg: theme.candidateHighlight) { [weak self] in
-            self?.onInsertText?(locText)
+        let locTitle = geo.isPopulated ? "📍 \(geo.shortCityName)" : "📍 未定位"
+        var locBtnRef: ActionClosureButton?
+        let locBtn = makeMiniPill(
+            locTitle,
+            bg: geo.isPopulated ? theme.accentFill.withAlphaComponent(0.14) : theme.specialKeyFill,
+            fg: geo.isPopulated ? theme.candidateHighlight : theme.keyHintText
+        ) { [weak self] in
+            let latestGeo = GeoLocationContext.load()
+            if latestGeo.isPopulated {
+                self?.onInsertText?(latestGeo.compactLocationLabel)
+            } else {
+                locBtnRef?.setTitle("需在App定位", for: .normal)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                    locBtnRef?.setTitle("📍 未定位", for: .normal)
+                }
+            }
         }
+        locBtnRef = locBtn
+        locBtn.accessibilityHint = geo.isPopulated ? "点按插入当前位置" : "请先在灵犀 App 设置中更新位置"
         locBtn.heightAnchor.constraint(equalToConstant: 32).isActive = true
 
         [dateBtn, timeBtn, locBtn].forEach { row.addArrangedSubview($0) }

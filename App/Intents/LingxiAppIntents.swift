@@ -91,7 +91,7 @@ struct LingxiAIRunTextIntent: AppIntent {
         }
         let cfg = AIConfig.load()
         guard cfg.isConfigured else {
-            return .result(value: source, dialog: "请先在灵犀输入法 App 的「AI 智脑」中填写 API Key。")
+            return .result(value: source, dialog: "请先在灵犀输入法 App 的「助手」页添加 AI 服务并填写 Key。")
         }
 
         let custom = (customInstruction ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,7 +104,7 @@ struct LingxiAIRunTextIntent: AppIntent {
             prompt: source,
             systemInstruction: sys,
             config: cfg,
-            featureTag: "app_intent_ai",
+            featureTag: custom.isEmpty ? action.presetAction.rawValue : "app_intent_ai",
             preferFast: !action.presetAction.prefersDeepModel,
             preferDeep: action.presetAction.prefersDeepModel
         ) {
@@ -244,6 +244,28 @@ struct LingxiToggleIncognitoIntent: AppIntent {
     }
 }
 
+/// 切换 App 的当前 AI；共享目录不可用时，提醒用户再交接给键盘。
+struct LingxiSwitchAIServiceIntent: AppIntent {
+    static var title: LocalizedStringResource = "切换灵犀 AI 服务"
+    static var description = IntentDescription("按名称切换到已经配置的 AI 服务。个人签名隔离时，需要在 App 重新交接配置给键盘。")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "服务名称")
+    var serviceName: String
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        var config = AIConfig.load()
+        guard let target = config.service(matchingName: serviceName) else {
+            return .result(value: "", dialog: "没有找到这个服务，请先在助手页添加。")
+        }
+        config.syncActiveServiceFromWorkingCopy()
+        config.activateService(id: target.id)
+        guard config.save() else { return .result(value: "", dialog: "保存失败，服务没有切换。") }
+        let note = AppGroup.isAvailable ? "" : "。请在 App 重新交接给键盘"
+        return .result(value: target.name, dialog: IntentDialog("已切换到 \(target.name)\(note)"))
+    }
+}
+
 /// 系统级 Siri 与快捷指令提供器（自动出现在 iOS 快捷指令 App 与聚焦搜索中）
 struct LingxiAppShortcuts: AppShortcutsProvider {
     static var shortcutTileColor: ShortcutTileColor = .navy
@@ -294,6 +316,12 @@ struct LingxiAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "开关无痕模式",
             systemImageName: "eye.slash.fill"
+        )
+        AppShortcut(
+            intent: LingxiSwitchAIServiceIntent(),
+            phrases: ["切换\(.applicationName)AI服务"],
+            shortTitle: "切换 AI 服务",
+            systemImageName: "arrow.triangle.swap"
         )
         AppShortcut(
             intent: LingxiAddQuickPhraseIntent(),

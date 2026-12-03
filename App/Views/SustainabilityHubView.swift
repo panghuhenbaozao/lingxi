@@ -38,12 +38,15 @@ struct SustainabilityHubView: View {
     // 局域网互传
     @State private var isLANListening: Bool = false
     @State private var isLANSyncing: Bool = false
+    @State private var localWiFiIP: String? = nil
+    @State private var discoveredPeers: [DiscoveredLANPeer] = []
     @FocusState private var lanFieldFocused: Bool
 
     // 社区词包（需要读文件，出现时加载）
     @State private var packCount = 0
     @State private var subscribedCount = 0
     @State private var isSyncingPacks = false
+    @State private var isUpdatingSubscribed = false
 
     // 自定义词包表单
     @State private var showAddCustomPackSheet = false
@@ -91,6 +94,20 @@ struct SustainabilityHubView: View {
         }
         .onAppear {
             reload()
+            if relayConfig.syncTransportMode == .lan || isLANListening {
+                startLANPeerDiscovery()
+            }
+        }
+        .onDisappear {
+            LANSyncService.shared.stopBrowsingPeers()
+        }
+        .onChange(of: relayConfig.syncTransportMode) { mode in
+            if mode == .lan || isLANListening {
+                startLANPeerDiscovery()
+            } else {
+                LANSyncService.shared.stopBrowsingPeers()
+                discoveredPeers = []
+            }
         }
         .sheet(isPresented: $showAddCustomPackSheet) {
             addCustomCommunityPackSheet
@@ -114,9 +131,17 @@ struct SustainabilityHubView: View {
         relayConfig = ClipboardRelayConfig.load()
         healthReport = EngineHealthAndSustainabilityService.shared.diagnose()
         isLANListening = LANSyncService.shared.isListening
+        localWiFiIP = LANSyncService.currentLocalWiFiIPv4()
         packCount = CommunityLexiconService.shared.allAvailablePacks().count
         subscribedCount = CommunityLexiconService.shared.subscribedPackIDs().count
         hasLoaded = true
+    }
+
+    private func startLANPeerDiscovery() {
+        localWiFiIP = LANSyncService.currentLocalWiFiIPv4()
+        LANSyncService.shared.startBrowsingPeers { peers in
+            discoveredPeers = peers
+        }
     }
 
     // MARK: - 1. 词库健康
@@ -135,10 +160,10 @@ struct SustainabilityHubView: View {
                         .rotationEffect(.degrees(-90))
                     VStack(spacing: 0) {
                         Text(hasLoaded ? "\(score)" : "--")
-                            .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                            .font(.system(.title3, design: .rounded).weight(.bold).monospacedDigit())
                             .foregroundStyle(Color(Design.Palette.ink))
                         Text("健康分")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(Color(Design.Palette.stone))
                     }
                 }
@@ -182,18 +207,28 @@ struct SustainabilityHubView: View {
 
     private func metricBox(label: String, value: Int, highlight: Bool = false) -> some View {
         VStack(spacing: 3) {
-            Text(hasLoaded ? value.formatted() : "--")
-                .font(.system(size: 17, weight: .bold, design: .rounded).monospacedDigit())
-                .foregroundStyle(highlight ? Color(Design.Palette.warning) : Color(Design.Palette.ink))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            Text(label)
+            HStack(spacing: 3) {
+                if highlight && hasLoaded {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(Color(Design.Palette.warning))
+                        .accessibilityHidden(true)
+                }
+                Text(hasLoaded ? value.formatted() : "--")
+                    .font(.system(.headline, design: .rounded).weight(.bold).monospacedDigit())
+                    .foregroundStyle(highlight ? Color(Design.Palette.warning) : Color(Design.Palette.ink))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            Text(highlight && hasLoaded ? "\(label) · 偏高" : label)
                 .font(.caption2)
-                .foregroundStyle(Color(Design.Palette.stone))
+                .foregroundStyle(highlight && hasLoaded ? Color(Design.Palette.warning) : Color(Design.Palette.stone))
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, minHeight: 52)
         .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: Design.Radius.input, style: .continuous))
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label) \(hasLoaded ? "\(value)" : "加载中")\(highlight && hasLoaded ? "，建议清理" : "")")
     }
 
     // MARK: - 2. 同步方式
@@ -272,6 +307,50 @@ struct SustainabilityHubView: View {
 
     private var lanSection: some View {
         Section {
+            if let ip = localWiFiIP {
+                HStack(spacing: 10) {
+                    Text("本机地址")
+                        .font(.subheadline)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .frame(width: 72, alignment: .leading)
+                    Text("\(ip):\(relayConfig.lanPort)")
+                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.ink))
+                    Spacer(minLength: 4)
+                    Button("复制") {
+                        UIPasteboard.general.string = ip
+                        toast = "已复制本机局域网地址 \(ip)"
+                    }
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                }
+                .frame(minHeight: 36)
+            }
+
+            if !discoveredPeers.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("同一 Wi-Fi 下发现的灵犀设备")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.stone))
+                    ForEach(discoveredPeers) { peer in
+                        HStack(spacing: 8) {
+                            Image(systemName: "iphone.radiowaves.left.and.right")
+                                .foregroundStyle(Color(Design.Palette.accent))
+                            Text(peer.name)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color(Design.Palette.ink))
+                            Spacer()
+                            Button("一键互传") {
+                                runPeerSync(discoveredPeer: peer)
+                            }
+                            .buttonStyle(LXCapsuleButtonStyle(prominent: true))
+                            .disabled(isLANSyncing || !isPairCodeValid)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
             HStack(spacing: 10) {
                 Text("对方地址")
                     .font(.subheadline)
@@ -390,12 +469,40 @@ struct SustainabilityHubView: View {
                 await MainActor.run {
                     isLANSyncing = false
                     appState.refreshAll()
+                    appState.refreshConfigurationDeliveryStatus()
                     toast = "互传完成：发送 \(report.pushed) 项，合并 \(report.applied) 项"
                 }
             } catch {
                 await MainActor.run {
                     isLANSyncing = false
                     errorToast = "互传失败：\(error.localizedDescription)。请确认两台设备在同一 Wi-Fi，且对方已点「允许对方连接」"
+                }
+            }
+        }
+    }
+
+    private func runPeerSync(discoveredPeer: DiscoveredLANPeer) {
+        guard !isLANSyncing else { return }
+        lanFieldFocused = false
+        isLANSyncing = true
+        let code = relayConfig.pairCode
+        Task {
+            do {
+                let report = try await LANSyncService.shared.performPeerSync(
+                    to: discoveredPeer.endpoint,
+                    displayLabel: discoveredPeer.name,
+                    pairCode: code
+                )
+                await MainActor.run {
+                    isLANSyncing = false
+                    appState.refreshAll()
+                    appState.refreshConfigurationDeliveryStatus()
+                    toast = "与「\(discoveredPeer.name)」互传完成：发送 \(report.pushed) 项，合并 \(report.applied) 项"
+                }
+            } catch {
+                await MainActor.run {
+                    isLANSyncing = false
+                    errorToast = "与「\(discoveredPeer.name)」互传失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -420,15 +527,19 @@ struct SustainabilityHubView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    let count = CommunityLexiconService.shared.updateAllSubscribedPacks()
-                    appState.refreshAll()
-                    subscribedCount = CommunityLexiconService.shared.subscribedPackIDs().count
-                    toast = subscribedCount == 0 ? "还没有订阅任何词包" : "已更新 \(subscribedCount) 个词包，共 \(count) 个词"
+                    updateSubscribedPacksOnline()
                 } label: {
-                    Label("更新已订阅", systemImage: "arrow.triangle.2.circlepath")
+                    HStack(spacing: 6) {
+                        if isUpdatingSubscribed {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text(isUpdatingSubscribed ? "更新中…" : "更新已订阅")
+                    }
                 }
                 .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
-                .disabled(subscribedCount == 0)
+                .disabled(subscribedCount == 0 || isUpdatingSubscribed)
 
                 Button {
                     syncRemotePacks()
@@ -458,7 +569,28 @@ struct SustainabilityHubView: View {
         } header: {
             Text("社区词包")
         } footer: {
-            Text("在「设置 → 词库与实时地标 → 词库管理」里可以浏览和订阅每一个词包。")
+            Text("在「设置 → 个人词库与地名 → 词库管理与社区词包」里可以浏览和订阅每一个词包。")
+        }
+    }
+
+    private func updateSubscribedPacksOnline() {
+        guard !isUpdatingSubscribed else { return }
+        isUpdatingSubscribed = true
+        Task {
+            let outcome = await CommunityLexiconService.shared.updateAllSubscribedPacksOnline()
+            await MainActor.run {
+                isUpdatingSubscribed = false
+                appState.refreshAll()
+                appState.refreshConfigurationDeliveryStatus()
+                subscribedCount = CommunityLexiconService.shared.subscribedPackIDs().count
+                if subscribedCount == 0 {
+                    toast = "还没有订阅任何词包"
+                } else if outcome.refreshedFromURL > 0 {
+                    toast = "已在线拉取 \(outcome.refreshedFromURL) 个订阅源，更新 \(subscribedCount) 个词包（共 \(outcome.imported) 词）"
+                } else {
+                    toast = "已更新 \(subscribedCount) 个词包，共 \(outcome.imported) 个词"
+                }
+            }
         }
     }
 
@@ -542,7 +674,7 @@ struct SustainabilityHubView: View {
                 }
                 Section {
                     TextEditor(text: $customPackTSV)
-                        .font(.system(size: 13, design: .monospaced))
+                        .font(.system(.footnote, design: .monospaced))
                         .frame(minHeight: 160)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -585,6 +717,7 @@ struct SustainabilityHubView: View {
                             sourceURL: url.isEmpty ? nil : url
                         )
                         appState.refreshAll()
+                        appState.refreshConfigurationDeliveryStatus()
                         showAddCustomPackSheet = false
                         packCount = CommunityLexiconService.shared.allAvailablePacks().count
                         subscribedCount = CommunityLexiconService.shared.subscribedPackIDs().count

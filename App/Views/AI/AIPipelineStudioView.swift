@@ -7,6 +7,7 @@ struct AIPipelineStudioView: View {
     let onSendToWorkbench: (String) -> Void
 
     @State private var runningPipeline: AIPromptPipeline?
+    @State private var pendingWorkbenchDraft: String?
     @State private var editingPipeline: AIPromptPipeline?
     @State private var showNewEditor = false
     @State private var confirmResetDefaults = false
@@ -14,6 +15,13 @@ struct AIPipelineStudioView: View {
 
     var body: some View {
         List {
+            if !appState.aiConfig.isConfigured {
+                Section {
+                    LXAINeedsSetupBanner(featureName: "AI 链式流水线")
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+            }
             Section {
                 Button {
                     showNewEditor = true
@@ -59,10 +67,15 @@ struct AIPipelineStudioView: View {
         .navigationTitle("AI 链式流水线")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($feedback)
-        .sheet(item: $runningPipeline) { pipe in
-            PipelineRunnerSheet(pipeline: pipe) { draft in
-                runningPipeline = nil
+        .sheet(item: $runningPipeline, onDismiss: {
+            if let draft = pendingWorkbenchDraft {
+                pendingWorkbenchDraft = nil
                 onSendToWorkbench(draft)
+            }
+        }) { pipe in
+            PipelineRunnerSheet(pipeline: pipe) { draft in
+                pendingWorkbenchDraft = draft
+                runningPipeline = nil
             }
             .environmentObject(appState)
         }
@@ -335,8 +348,8 @@ struct PipelineRunnerSheet: View {
                         .buttonStyle(LXCapsuleButtonStyle(prominent: true))
 
                         Button {
-                            appState.addQuickPhrase(title: String(pipeline.title.prefix(8)), content: finalOutput, category: "流水线")
-                            feedback = "已存为快捷短语"
+                            let saved = appState.addQuickPhrase(title: String(pipeline.title.prefix(8)), content: finalOutput, category: "流水线")
+                            feedback = saved ? "已存为快捷短语" : "保存失败，请重试"
                         } label: {
                             Label("存短语", systemImage: "text.badge.plus")
                         }
@@ -475,28 +488,24 @@ struct PipelineEditorSheet: View {
                     }
                 }
 
-                ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
-                    Section("第 \(idx + 1) 步") {
-                        TextField("步骤名（如：去口水词）", text: Binding(
-                            get: { steps[idx].name },
-                            set: { steps[idx].name = $0 }
-                        ))
-                        TextField("本步执行指令…", text: Binding(
-                            get: { steps[idx].instruction },
-                            set: { steps[idx].instruction = $0 }
-                        ), axis: .vertical)
-                        .lineLimit(2...5)
+                ForEach($steps) { $step in
+                    let stepNumber = (steps.firstIndex(where: { $0.id == step.id }) ?? 0) + 1
+                    Section("第 \(stepNumber) 步") {
+                        TextField("步骤名（如：去口水词）", text: $step.name)
+                        TextField("本步执行指令…", text: $step.instruction, axis: .vertical)
+                            .lineLimit(2...5)
                         Toggle("本步使用深度模型", isOn: Binding(
-                            get: { steps[idx].preferDeep },
+                            get: { step.preferDeep },
                             set: {
-                                steps[idx].preferDeep = $0
-                                if $0 { steps[idx].preferFast = false }
+                                step.preferDeep = $0
+                                if $0 { step.preferFast = false }
                             }
                         ))
                         .tint(Color(Design.Palette.accent))
                         if steps.count > 2 {
                             Button("删除此步骤", role: .destructive) {
-                                steps.remove(at: idx)
+                                let targetID = step.id
+                                steps.removeAll { $0.id == targetID }
                             }
                         }
                     }

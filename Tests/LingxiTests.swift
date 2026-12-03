@@ -515,10 +515,12 @@ final class LingxiTests: XCTestCase {
         XCTAssertFalse(optedOut?.typingStatsEnabled ?? true)
 
         // 统计逻辑：字数累加、活跃时长仅在间隔 ≤30s 时计入、另一实例可热重载最新落盘数据
-        let store = TypingStatsStore()
-        let observerStore = TypingStatsStore()
+        // 隔离文件：清除水位使用真实时间，不能先清除共享文件再写入过去日期
+        let statsFile = "test_legacy_stats_" + UUID().uuidString + ".json"
+        defer { try? FileManager.default.removeItem(at: AppGroup.fileURL(statsFile)) }
+        let store = TypingStatsStore(fileName: statsFile)
+        let observerStore = TypingStatsStore(fileName: statsFile)
         let base = Date(timeIntervalSince1970: 1_750_000_000)
-        store.clearAll()
         store.recordCommit(text: "你好", at: base)
         store.recordCommit(text: "世界", at: base.addingTimeInterval(10))
         // 间隔 120s > 30s 阈值，不计入活跃时长
@@ -682,8 +684,9 @@ final class LingxiTests: XCTestCase {
 
     func testTypingStatsRecentDaysWindow() {
         // 测试使用独立实例（不与 shared 单例串状态）；先清空再构造确定性数据
-        let store = TypingStatsStore()
-        store.clearAll()
+        let statsFile = "test_recent_stats_" + UUID().uuidString + ".json"
+        defer { try? FileManager.default.removeItem(at: AppGroup.fileURL(statsFile)) }
+        let store = TypingStatsStore(fileName: statsFile)
         let now = Date()
         let day: TimeInterval = 86400
         store.recordCommit(text: "三天前写的", at: now.addingTimeInterval(-3 * day))
@@ -695,8 +698,6 @@ final class LingxiTests: XCTestCase {
         XCTAssertEqual(entries.first?.chars, 5)
         XCTAssertEqual(entries.last?.chars, 4)
         XCTAssertLessThan(entries[0].day, entries[1].day, "趋势数据必须按日期升序")
-
-        store.clearAll()
     }
 
     // MARK: - M2 同步地基（Lamport / LWW / E2EE）
@@ -4113,5 +4114,50 @@ final class LingxiTests: XCTestCase {
         XCTAssertTrue(PersonalFillCardStore.load().contains(where: { $0.id == cardID }), "速填名片应通过侧载桥接无损还原")
         XCTAssertNotNil(AICognitiveMemoryDB.shared.fetchVaultNote(slug: "侧载桥接测试节点"), "Obsidian 记忆笔记应通过侧载桥接无损还原")
         XCTAssertTrue(CustomWordStore.load(force: true).contains(where: { $0.code == "v7test" && $0.word == "灵犀七代桥接" }))
+    }
+
+    func testSnapshotSyncSourceRefusesRawCiphertextEnvelope() throws {
+        let tempFile = "test_snapshot_e2ee_guard_\(UUID().uuidString).json"
+        let url = AppGroup.fileURL(tempFile)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let initial = Data(#"{"safe":true}"#.utf8)
+        try initial.write(to: url, options: .atomic)
+        let source = SnapshotSyncSource(namespace: .settings, fileName: tempFile, key: "snapshot")
+        let fakeLXE1 = SyncChange(
+            namespace: .settings,
+            key: "snapshot",
+            payload: Data("LXE1".utf8) + Data(repeating: 0xAB, count: 40),
+            lamportTS: 99,
+            deviceID: "remote",
+            updatedAt: Int(Date().timeIntervalSince1970)
+        )
+        let fakeLXE2 = SyncChange(
+            namespace: .settings,
+            key: "snapshot",
+            payload: Data("LXE2".utf8) + Data(repeating: 0xCD, count: 40),
+            lamportTS: 100,
+            deviceID: "remote",
+            updatedAt: Int(Date().timeIntervalSince1970)
+        )
+        XCTAssertEqual(source.apply([fakeLXE1, fakeLXE2]), 0, "原始 LXE1/LXE2 密文绝不能直接覆写本地明文配置")
+        XCTAssertEqual(try Data(contentsOf: url), initial)
+    }
+
+    func testLANSyncFramingRoundTripAndRejectsTruncated() {
+        let payload = Data("{\"hello\":\"lingxi\"}".utf8)
+        let framed = LANSyncService.wrapFramed(payload)
+        XCTAssertEqual(framed.count, 4 + payload.count)
+        XCTAssertEqual(LANSyncService.unwrapFramed(framed), payload)
+        XCTAssertNil(LANSyncService.unwrapFramed(Data(framed.dropLast(1))))
+        XCTAssertNil(LANSyncService.unwrapFramed(Data([0, 0, 0, 0])))
+    }
+
+    func testHexColorEnsuredReadableLiftsLowContrastAccent() {
+        let lightToolbar = HexColor("#F8F9FA")
+        let paleYellow = HexColor("#FFF59D")
+        XCTAssertLessThan(paleYellow.contrastRatio(with: lightToolbar), 1.5)
+        let boosted = paleYellow.ensuredReadable(on: lightToolbar, minimumRatio: 3.5, fallback: HexColor("#111214"))
+        XCTAssertGreaterThanOrEqual(boosted.contrastRatio(with: lightToolbar), 3.5)
     }
 }

@@ -77,6 +77,7 @@ struct AITranslationStudioView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                LXAINeedsSetupBanner(featureName: "双语互译与反译核验")
                 // 语种双向栏
                 LXCard {
                     VStack(spacing: 10) {
@@ -326,7 +327,7 @@ struct AITranslationStudioView: View {
             .padding(16)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Color(.systemGroupedBackground))
+        .background(Color(Design.Palette.page))
         .navigationTitle("专业多语翻译台")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($feedback)

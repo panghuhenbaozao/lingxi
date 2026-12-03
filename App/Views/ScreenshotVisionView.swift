@@ -76,6 +76,7 @@ struct ScreenshotVisionView: View {
     @State private var streamTask: Task<Void, Never>?
     @State private var toast: String?
     @State private var showTips = false
+    @State private var showLocalPermissions = false
     @FocusState private var questionFocused: Bool
 
     private let aiClient = AIClient(timeout: 45)
@@ -115,14 +116,18 @@ struct ScreenshotVisionView: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        appState.showPermissionsCenter = true
+                        showLocalPermissions = true
                     } label: {
                         Image(systemName: hasPhotoReadWrite ? "checkmark.shield" : "exclamationmark.shield")
                     }
                     .accessibilityLabel("权限中心")
                 }
+            }
+            .sheet(isPresented: $showLocalPermissions) {
+                PermissionsCenterSheet()
+                    .environmentObject(appState)
             }
             .onAppear {
                 handleOnAppear()
@@ -554,14 +559,12 @@ struct ScreenshotVisionView: View {
         await MainActor.run { self.isLoadingImage = true }
         defer { Task { @MainActor in self.isLoadingImage = false } }
 
-        // 1. 优先检查剪贴板最新图片
-        if UIPasteboard.general.hasImages, let img = UIPasteboard.general.image {
+        // 1. 仅在从键盘一键识图跳入时自动读取剪贴板图片，避免常规进入页面触发 iOS 16 系统「允许粘贴」弹窗
+        if autoRun, UIPasteboard.general.hasImages, let img = UIPasteboard.general.image {
             await MainActor.run {
                 self.setPreview(img, assetID: nil, fromPasteboard: true, badge: "剪贴板截屏")
             }
-            if autoRun {
-                await MainActor.run { self.startVisionAnalysis() }
-            }
+            await MainActor.run { self.startVisionAnalysis() }
             return
         }
 
@@ -638,9 +641,12 @@ struct ScreenshotVisionView: View {
         resultText = ""
         statusIsError = false
         let kb = max(1, jpeg.count / 1024)
+        let visionRoute = AITaskRouter.resolve(config: cfg, task: .vision, preferDeep: false, override: nil)
+        let visionConfig = visionRoute.config
+        let visionModel = visionRoute.model ?? visionConfig.resolvedVisionModel()
         statusBanner = isPureExtractText
             ? "正在本机识别文字…"
-            : "正在识别（\(kb) KB · \(cfg.resolvedVisionModel())）…"
+            : "正在识别（\(kb) KB · \(visionModel)）…"
 
         let prompt = custom.isEmpty ? selectedPreset.promptText : custom
         let sys = custom.isEmpty ? selectedPreset.systemInstruction : "你是视觉 AI 助手，请结合截屏内容直接给出清晰实用的纯文本回答。"
@@ -667,10 +673,13 @@ struct ScreenshotVisionView: View {
                         ? "本机识别完成，已复制结果（剪贴板里的原截屏已被替换）"
                         : "本机识别完成，已复制结果"
                 }
+                if autoDelete && !clearPasteboard, let assetID = assetIDToDelete, !assetID.isEmpty {
+                    await deleteAssetByID(assetID)
+                }
                 return
             }
 
-            guard cfg.isConfigured else {
+            guard visionConfig.isConfigured || cfg.isConfigured else {
                 await MainActor.run {
                     self.isAnalyzing = false
                     self.statusIsError = true
@@ -678,7 +687,7 @@ struct ScreenshotVisionView: View {
                         self.resultText = ocrText
                         self.statusBanner = "已先在本机提取出文字；填写 AI 密钥后可以回复、翻译和总结"
                     } else {
-                        self.statusBanner = "还没有填写 AI 密钥，请先到「AI」页填写"
+                        self.statusBanner = "还没有填写 AI 密钥，请先到「助手」页填写"
                     }
                 }
                 return
@@ -686,7 +695,8 @@ struct ScreenshotVisionView: View {
 
             var acc = ""
             var lastFlush = CACurrentMediaTime()
-            let supportsNativeVision = ScreenshotOCRService.modelLikelySupportsVision(modelID: cfg.resolvedVisionModel(), provider: cfg.provider)
+            let supportsNativeVision = visionConfig.isConfigured
+                && ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: visionConfig.provider)
             var needsOCRFallback = !supportsNativeVision
 
             if supportsNativeVision {

@@ -28,6 +28,7 @@ struct ParameterizedProTemplate: Identifiable, Equatable, Hashable {
     let systemPrompt: String
     let userPromptTemplate: String
     let preferDeep: Bool
+    var route: AIRoute? = nil
 }
 
 /// 动态变量提示词解析与渲染引擎（纯 Foundation、零第三方依赖、App 与键盘共享）

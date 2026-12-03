@@ -15,10 +15,20 @@ struct HomeTestView: View {
         appState.theme.activePreset(isSystemDark: colorScheme == .dark).name
     }
 
+    /// 隔离沙盒下这是最近一次带回的数据，不能写成实时数字
+    private var weeklyStatsValue: String {
+        let chars = appState.typingStatsSummary.weekChars
+        if chars == 0 { return AppGroup.isAvailable ? "本周还没打字" : "等待键盘带回" }
+        return "本周 \(chars.formatted()) 字"
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if let voiceNotice = appState.voiceEngineBannerMessage, !voiceNotice.isEmpty {
+                        voiceWarmupBanner(voiceNotice)
+                    }
                     introduction
                     if !appState.isKeyboardEnabled { setupCard }
                     sandboxCard
@@ -33,10 +43,10 @@ struct HomeTestView: View {
                 .padding(.bottom, 32)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Color(Design.Palette.surface))
+            .background(Color(Design.Palette.page))
             .navigationTitle("灵犀")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button {
                         appState.showPermissionsCenter = true
                     } label: {
@@ -45,9 +55,40 @@ struct HomeTestView: View {
                     }
                     .accessibilityLabel("权限与可用功能")
                 }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    AccountToolbarButton()
+                }
             }
             .sheet(isPresented: $showGuide) { OnboardingGuideView() }
             .onAppear { appState.reloadSharedThemeAndSettingsIfNeeded() }
+        }
+    }
+
+    private func voiceWarmupBanner(_ message: String) -> some View {
+        LXCard {
+            HStack(alignment: .top, spacing: 12) {
+                LXIconTile(icon: "waveform.circle.fill", tint: Color(Design.Palette.success), size: 32)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("后台语音引擎状态")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.ink))
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    appState.voiceEngineBannerMessage = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .frame(minWidth: 36, minHeight: 36)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭语音引擎状态提示")
+            }
         }
     }
 
@@ -137,10 +178,33 @@ struct HomeTestView: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(
                     isTestingFocused ? Color(Design.Palette.accent) : Color.clear, lineWidth: 1
                 ))
-                Text("试试「今天下班一起吃饭」或中英文混输，再体验退格和空格移光标。试打内容不由此页面保存。")
-                    .font(.footnote)
-                    .foregroundStyle(Color(Design.Palette.stone))
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("点一条试打场景，或体验长按空格移光标、左滑退格清整句：")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach([
+                                ("中英混输", "今天下班去 Apple Store 看看 MacBook，顺便喝杯咖啡"),
+                                ("AI 润色试炼", "老板这个方案我明天发你一下哈"),
+                                ("中译英例句", "麻烦帮我把这份报价单发到我邮箱，谢谢！"),
+                                ("标点与数字", "2026年Q4预算：￥12,800（含税）")
+                            ], id: \.0) { label, sample in
+                                Button(label) {
+                                    sandboxText = sample
+                                    isTestingFocused = true
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color(Design.Palette.accent))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color(Design.Palette.accentSoft), in: Capsule())
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -186,7 +250,7 @@ struct HomeTestView: View {
                 }
                 Divider().padding(.leading, 58)
                 NavigationLink { TypingStatsView() } label: {
-                    LXCleanRow(icon: "chart.bar", title: "打字统计")
+                    LXCleanRow(icon: "chart.bar", title: "打字统计", value: weeklyStatsValue)
                 }
             }
             .buttonStyle(.plain)

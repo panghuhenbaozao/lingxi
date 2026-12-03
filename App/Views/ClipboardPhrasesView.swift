@@ -19,13 +19,10 @@ struct ClipboardPhrasesView: View {
     @State private var showClearConfirm = false
     @State private var relaySSETask: Task<Void, Never>?
 
-    // BigBang 炸词提取 Sheet
+    // BigBang 炸词提取 Sheet（按索引有序记录，避免同词重复时无法独立多选）
     @State private var bigBangSourceText: String?
-    @State private var selectedBigBangTokens: [String] = []
+    @State private var selectedBigBangIndices: [Int] = []
     @State private var bigBangCustomCode: String = ""
-
-    // 语音输入与 AI 口语整编工作室
-    @State private var showVoiceStudio = false
 
     var body: some View {
         NavigationStack {
@@ -48,7 +45,7 @@ struct ClipboardPhrasesView: View {
                     toolsList
                 }
             }
-            .background(Color(.systemGroupedBackground))
+            .background(Color(Design.Palette.page))
             .navigationTitle("常用")
             .lxToast($toolboxToast)
             .onAppear {
@@ -68,7 +65,7 @@ struct ClipboardPhrasesView: View {
                 relaySSETask = nil
             }
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
                     NavigationLink {
                         WritingLibraryView()
                     } label: {
@@ -105,6 +102,7 @@ struct ClipboardPhrasesView: View {
                         }
                         .accessibilityLabel("新建快捷短语")
                     }
+                    AccountToolbarButton()
                 }
             }
             .confirmationDialog("清空未置顶的剪贴板记录？", isPresented: $showClearConfirm, titleVisibility: .visible) {
@@ -118,14 +116,10 @@ struct ClipboardPhrasesView: View {
             .sheet(isPresented: $showAddPhrase) {
                 addPhraseSheet
             }
-            .sheet(isPresented: $showVoiceStudio) {
-                VoiceLiveTranslatorView()
-                    .environmentObject(appState)
-            }
             .sheet(
                 isPresented: Binding(
                     get: { bigBangSourceText != nil },
-                    set: { if !$0 { bigBangSourceText = nil; selectedBigBangTokens = [] } }
+                    set: { if !$0 { bigBangSourceText = nil; selectedBigBangIndices = [] } }
                 )
             ) {
                 bigBangSheet
@@ -149,7 +143,7 @@ struct ClipboardPhrasesView: View {
     }
 
     private func openBigBang(_ text: String) {
-        selectedBigBangTokens = []
+        selectedBigBangIndices = []
         bigBangCustomCode = ""
         bigBangSourceText = text
     }
@@ -336,6 +330,7 @@ struct ClipboardPhrasesView: View {
                         Button {
                             if let card = PersonalFillCardStore.buildCardFromRawText(item.text) {
                                 PersonalFillCardStore.upsert(card)
+                                appState.refreshConfigurationDeliveryStatus()
                                 toolboxToast = "已存入个人速填名片夹「\(card.title)」"
                             }
                         } label: {
@@ -576,7 +571,7 @@ struct ClipboardPhrasesView: View {
                 Text("快捷短语 · \(appState.quickPhrases.count)")
             } footer: {
                 if !appState.quickPhrases.isEmpty {
-                    Text("点按复制（动态模板会先替换成实时内容）；左滑删除。")
+                    Text("点按复制（动态模板会先替换成实时内容）；左滑编辑或删除。")
                 }
             }
         }
@@ -627,12 +622,22 @@ struct ClipboardPhrasesView: View {
             appState.addClipboardEntry(rendered)
             toolboxToast = "已复制「\(rendered.prefix(20))」"
         }
-        .swipeActions {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 deletePhrase(phrase)
             } label: {
                 Label("删除", systemImage: "trash")
             }
+            Button {
+                editingPhraseID = phrase.id
+                newPhraseTitle = phrase.title
+                newPhraseContent = phrase.content
+                newPhraseCategory = phrase.category
+                showAddPhrase = true
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            .tint(Color(Design.Palette.accent))
         }
         .contextMenu {
             Button {
@@ -707,7 +712,9 @@ struct ClipboardPhrasesView: View {
     private var bigBangSheet: some View {
         let source = bigBangSourceText ?? ""
         let tokens = BigBangTokenizer.tokenize(source)
-        let combined = selectedBigBangTokens.joined()
+        let combined = selectedBigBangIndices.compactMap { tokens.indices.contains($0) ? tokens[$0] : nil }.joined()
+        let trimmedCode = bigBangCustomCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isCodeValid = LexiconTSVParser.isValidCode(trimmedCode)
 
         return NavigationStack {
             ScrollView {
@@ -717,13 +724,13 @@ struct ClipboardPhrasesView: View {
                         .foregroundStyle(.secondary)
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 8)], spacing: 8) {
-                        ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
-                            let isChosen = selectedBigBangTokens.contains(token)
+                        ForEach(Array(tokens.enumerated()), id: \.offset) { offset, token in
+                            let isChosen = selectedBigBangIndices.contains(offset)
                             Button {
-                                if let idx = selectedBigBangTokens.firstIndex(of: token) {
-                                    selectedBigBangTokens.remove(at: idx)
+                                if let pos = selectedBigBangIndices.firstIndex(of: offset) {
+                                    selectedBigBangIndices.remove(at: pos)
                                 } else {
-                                    selectedBigBangTokens.append(token)
+                                    selectedBigBangIndices.append(offset)
                                 }
                             } label: {
                                 Text(token)
@@ -736,6 +743,7 @@ struct ClipboardPhrasesView: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(isChosen ? .isSelected : [])
                         }
                     }
 
@@ -757,7 +765,7 @@ struct ClipboardPhrasesView: View {
                                 }
                                 .buttonStyle(.plain)
 
-                                Button("重选") { selectedBigBangTokens = [] }
+                                Button("重选") { selectedBigBangIndices = [] }
                                     .font(.caption.bold())
                                     .padding(.horizontal, 14)
                                     .frame(minHeight: 36)
@@ -767,27 +775,34 @@ struct ClipboardPhrasesView: View {
                                     .buttonStyle(.plain)
                             }
 
-                            HStack(spacing: 8) {
-                                TextField("输入快捷编码 (如 dz)", text: $bigBangCustomCode)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                    .padding(8)
-                                    .background(Color(Design.Palette.surface))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    TextField("输入纯英文字母编码 (如 dz)", text: $bigBangCustomCode)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .padding(8)
+                                        .background(Color(Design.Palette.surface))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                                Button("存入短语") {
-                                    let code = bigBangCustomCode.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !code.isEmpty {
-                                        appState.addCustomWord(code: code, word: combined)
-                                        bigBangSourceText = nil
+                                    Button("存入短语") {
+                                        if isCodeValid {
+                                            appState.addCustomWord(code: trimmedCode, word: combined)
+                                            toolboxToast = "已存入自定义编码「\(trimmedCode)」"
+                                            bigBangSourceText = nil
+                                        }
                                     }
+                                    .font(.caption.bold())
+                                    .disabled(!isCodeValid)
                                 }
-                                .font(.caption.bold())
-                                .disabled(bigBangCustomCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                if !trimmedCode.isEmpty && !isCodeValid {
+                                    Text("快捷编码仅支持纯英文字母（如 dz、kp）")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color(Design.Palette.error))
+                                }
                             }
                         }
                         .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground))
+                        .background(Color(Design.Palette.canvas))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
@@ -1344,7 +1359,7 @@ struct SecureVaultSubView: View {
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($toast)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 if isVaultUnlocked {
                     Button {
                         lock()
@@ -2031,6 +2046,7 @@ private struct VaultItemEditorSheet: View {
 // MARK: - L2 工具子页 4：个人速填名片夹（家/公司收件地址、企业开票、车牌联系）
 
 struct PersonalFillCardsSubView: View {
+    @EnvironmentObject private var appState: AppState
     @State private var cards: [PersonalFillCard] = []
     @State private var showCreateSheet = false
     @State private var editingCard: PersonalFillCard?
@@ -2039,6 +2055,7 @@ struct PersonalFillCardsSubView: View {
     var body: some View {
         List {
             Section {
+                ConfigurationDeliveryCard()
                 LXFlowLayout(spacing: 8, lineSpacing: 8) {
                     Button {
                         showCreateSheet = true
@@ -2119,10 +2136,11 @@ struct PersonalFillCardsSubView: View {
                             .padding(.top, 2)
                         }
                         .padding(.vertical, 4)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 PersonalFillCardStore.delete(id: card.id)
                                 cards = PersonalFillCardStore.load()
+                                appState.refreshConfigurationDeliveryStatus()
                                 toast = "已删除名片"
                             } label: {
                                 Label("删除", systemImage: "trash")
@@ -2143,6 +2161,7 @@ struct PersonalFillCardsSubView: View {
             PersonalFillCardEditorSheet(initial: nil) { saved in
                 PersonalFillCardStore.upsert(saved)
                 cards = PersonalFillCardStore.load()
+                appState.refreshConfigurationDeliveryStatus()
                 toast = "已保存「\(saved.title)」"
             }
         }
@@ -2150,6 +2169,7 @@ struct PersonalFillCardsSubView: View {
             PersonalFillCardEditorSheet(initial: card) { saved in
                 PersonalFillCardStore.upsert(saved)
                 cards = PersonalFillCardStore.load()
+                appState.refreshConfigurationDeliveryStatus()
                 toast = "已更新「\(saved.title)」"
             }
         }
@@ -2166,6 +2186,7 @@ struct PersonalFillCardsSubView: View {
         }
         PersonalFillCardStore.upsert(card)
         cards = PersonalFillCardStore.load()
+        appState.refreshConfigurationDeliveryStatus()
         toast = "已智能建卡「\(card.title)」（\(card.fields.count) 项）"
     }
 }
@@ -2205,8 +2226,14 @@ private struct PersonalFillCardEditorSheet: View {
                     }
                     .onChange(of: kind) { newKind in
                         if initial == nil {
-                            title = newKind.displayTitle
-                            fields = newKind.defaultFieldLabels.map { PersonalCardField(label: $0, value: "") }
+                            let hasTypedValues = fields.contains { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                            let isDefaultTitle = PersonalCardKind.allCases.contains { $0.displayTitle == title }
+                            if isDefaultTitle || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                title = newKind.displayTitle
+                            }
+                            if !hasTypedValues {
+                                fields = newKind.defaultFieldLabels.map { PersonalCardField(label: $0, value: "") }
+                            }
                         }
                     }
                 }
@@ -2308,7 +2335,7 @@ struct DraftRecoverySubView: View {
                             }
                         }
                         .padding(.vertical, 4)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 DraftRecoveryStore.delete(id: rec.id)
                                 drafts = DraftRecoveryStore.load()

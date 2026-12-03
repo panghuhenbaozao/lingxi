@@ -137,7 +137,7 @@ struct AIPromptsWorkshopView: View {
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($feedback)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
                     Button {
                         if let data = appState.aiConfig.exportCustomPromptsJSON() {
@@ -198,7 +198,13 @@ struct AIPromptsWorkshopView: View {
                 existingTitles: Set(appState.aiConfig.customPrompts.map(\.title)),
                 onInstall: { templates in
                     let added = appState.importSuggestedPrompts(templates)
-                    feedback = added > 0 ? "已装入 \(added) 条技能并同步键盘" : "所选技能已存在"
+                    if added > 0 {
+                        feedback = AppGroup.isAvailable
+                            ? "已装入 \(added) 条技能并同步键盘"
+                            : "已装入 \(added) 条技能（请通过配置交接传给键盘）"
+                    } else {
+                        feedback = "所选技能已存在"
+                    }
                 }
             )
         }
@@ -312,7 +318,7 @@ struct AIPromptsWorkshopView: View {
             .accessibilityLabel(tpl.isPinned ? "取消置顶" : "置顶")
         }
         .padding(.vertical, 4)
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 delete(tpl)
             } label: {
@@ -423,6 +429,7 @@ struct KeyboardAISkillsLayoutSheet: View {
                             ))
                             .labelsHidden()
                             .tint(Color(Design.Palette.accent))
+                            .accessibilityLabel("在键盘显示「\(act.title)」")
                         }
                         .padding(.vertical, 2)
                     }
@@ -608,6 +615,8 @@ struct CustomPromptEditorSheet: View {
     @State private var instruction: String
     @State private var isPinned: Bool
     @State private var useDeepModel: Bool
+    @State private var route: AIRoute?
+    @State private var showRoutePicker = false
 
     // AI 帮写技能
     @State private var aiGoalText = ""
@@ -640,6 +649,7 @@ struct CustomPromptEditorSheet: View {
         _instruction = State(initialValue: initial?.instruction ?? "")
         _isPinned = State(initialValue: initial?.isPinned ?? true)
         _useDeepModel = State(initialValue: initial?.useDeepModel ?? false)
+        _route = State(initialValue: initial?.route)
     }
 
     private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -722,6 +732,15 @@ struct CustomPromptEditorSheet: View {
                     .tint(Color(Design.Palette.accent))
                 }
 
+                Section("使用的 AI") {
+                    Button { showRoutePicker = true } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("这条技能的模型")
+                            Text(AITaskRouter.summary(for: route, in: appState.aiConfig)).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 Section("图标") {
                     let rowCount = (icons.count + 4) / 5
                     VStack(spacing: 10) {
@@ -746,6 +765,7 @@ struct CustomPromptEditorSheet: View {
                                                 .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel("选择图标 \(sym)")
                                         .accessibilityAddTraits(selected ? .isSelected : [])
                                     } else {
                                         Color.clear.frame(maxWidth: .infinity, minHeight: 44)
@@ -812,6 +832,16 @@ struct CustomPromptEditorSheet: View {
                     }
                 }
             }
+            .sheet(isPresented: $showRoutePicker) {
+                NavigationStack {
+                    AIRoutePickerList(config: appState.aiConfig, selection: route) { selected in
+                        route = selected
+                        showRoutePicker = false
+                    }
+                    .navigationTitle("技能使用的模型")
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { showRoutePicker = false } } }
+                }
+            }
             .navigationTitle(initial == nil ? "新建技能" : "编辑技能")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -827,7 +857,8 @@ struct CustomPromptEditorSheet: View {
                             category: category,
                             isAIGenerated: initial?.isAIGenerated ?? !aiGoalText.isEmpty,
                             isPinned: isPinned,
-                            useDeepModel: useDeepModel
+                            useDeepModel: useDeepModel,
+                            route: route
                         )
                         onSave(tpl)
                         dismiss()
@@ -876,7 +907,7 @@ struct CustomPromptEditorSheet: View {
         Task {
             var acc = ""
             do {
-                for try await delta in client.streamText(prompt: input, systemInstruction: sys, config: cfg, featureTag: "custom_prompt", preferDeep: useDeepModel) {
+                for try await delta in client.streamText(prompt: input, systemInstruction: sys, config: cfg, featureTag: "custom_prompt", preferDeep: useDeepModel, routeOverride: route) {
                     acc += delta
                     let snap = AITextSanitizer.clean(acc, streaming: true)
                     await MainActor.run { dryRunOutput = snap }

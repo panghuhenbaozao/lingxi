@@ -377,7 +377,7 @@ struct VoiceLiveTranslatorView: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if hasContent {
                         Button("清空") {
                             confirmClear = true
@@ -532,6 +532,12 @@ struct VoiceLiveTranslatorView: View {
                         .scrollContentBackground(.hidden)
                         // 录音时由语音识别实时写入，禁止手动编辑以免被识别结果覆盖
                         .disabled(controller.isRecording)
+                        .onChange(of: controller.transcript) { newValue in
+                            if !lastOfflineCleanedOriginal.isEmpty && newValue != lastOfflineCleanedOriginal {
+                                lastOfflineCleanedOriginal = ""
+                                showOfflineCleanDiff = false
+                            }
+                        }
                     if controller.transcript.isEmpty {
                         Text(controller.mode.sourceLocaleID == "en-US"
                              ? "Tap the mic and speak English, or paste text here."
@@ -548,6 +554,8 @@ struct VoiceLiveTranslatorView: View {
                     HStack(spacing: 8) {
                         Button {
                             editorFocused = false
+                            lastOfflineCleanedOriginal = ""
+                            showOfflineCleanDiff = false
                             controller.translateCurrentTranscript(aiConfig: appState.aiConfig)
                         } label: {
                             Label(controller.mode.isTranslationMode ? "翻译这段文字" : "AI 精修整理", systemImage: "arrow.down")
@@ -702,6 +710,8 @@ struct VoiceLiveTranslatorView: View {
 
             Button {
                 editorFocused = false
+                lastOfflineCleanedOriginal = ""
+                showOfflineCleanDiff = false
                 controller.toggleRecording(aiConfig: appState.aiConfig)
             } label: {
                 HStack(spacing: 10) {
@@ -713,12 +723,12 @@ struct VoiceLiveTranslatorView: View {
                                 .animation(.easeOut(duration: 0.12), value: controller.audioLevel)
                         }
                         Image(systemName: controller.isRecording ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 18, weight: .bold))
+                            .font(.title3.weight(.bold))
                     }
                     .frame(width: 40, height: 40)
 
                     Text(controller.isRecording ? "说完了" : "开始说话")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.headline)
                 }
                 .frame(maxWidth: .infinity, minHeight: 56)
                 .foregroundStyle(Color.white)

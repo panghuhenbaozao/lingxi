@@ -22,6 +22,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
 
     private let aiClient = AIClient(timeout: 40)
     private var streamTask: Task<Void, Never>?
+    private var generationGate = AIGenerationGate()
 
     private var theme: ResolvedTheme?
     private var settings = LingxiSettings()
@@ -38,12 +39,11 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     private var needsAIConfigNotice = false
     private(set) var isExpandedReadingHeight = false
 
-    // Row 1: 缩略图 + 来源状态 + 自动截屏 + 刷新 + 剪贴板秒清开关 + 返回
+    // Row 1: 缩略图 + 来源状态 + 读最新屏 + 剪贴板秒清开关 + 返回
     private let thumbImageView = UIImageView()
     private let sourceTitleLabel = UILabel()
     private let sourceSubLabel = UILabel()
     private let autoShotButton = ActionClosureButton(type: .system)
-    private let refreshButton = ActionClosureButton(type: .system)
     private let autoDeleteToggleButton = ActionClosureButton(type: .system)
     private let closeButton = ActionClosureButton(type: .system)
 
@@ -104,25 +104,15 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         sourceSubLabel.lineBreakMode = .byTruncatingTail
         addSubview(sourceSubLabel)
 
-        autoShotButton.setTitle("📷读图", for: .normal)
+        autoShotButton.setTitle("📷 读图", for: .normal)
         autoShotButton.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .bold)
         autoShotButton.layer.cornerRadius = 9
         autoShotButton.layer.cornerCurve = .continuous
-        autoShotButton.accessibilityLabel = "立即抓取最新截屏并在键盘内识别"
+        autoShotButton.accessibilityLabel = "刷新并读取最新截屏"
         autoShotButton.actionHandler = { [weak self] in
             self?.scanLatestScreenshot(autoAnalyze: true)
         }
         addSubview(autoShotButton)
-
-        let refImg = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
-        refreshButton.setImage(refImg, for: .normal)
-        refreshButton.layer.cornerRadius = 9
-        refreshButton.layer.cornerCurve = .continuous
-        refreshButton.accessibilityLabel = "刷新抓取最新截屏"
-        refreshButton.actionHandler = { [weak self] in
-            self?.scanLatestScreenshot(autoAnalyze: true)
-        }
-        addSubview(refreshButton)
 
         autoDeleteToggleButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .semibold)
         autoDeleteToggleButton.layer.cornerRadius = 9
@@ -142,6 +132,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         closeButton.layer.cornerRadius = 9
         closeButton.layer.cornerCurve = .continuous
         closeButton.actionHandler = { [weak self] in
+            self?.generationGate.invalidate()
             self?.streamTask?.cancel()
             self?.setExpandedReadingHeight(false)
             self?.onClose?()
@@ -232,35 +223,41 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     private func setExpandedReadingHeight(_ expanded: Bool) {
         guard isExpandedReadingHeight != expanded else { return }
         isExpandedReadingHeight = expanded
+        let iconName = expanded
+            ? "arrow.down.right.and.arrow.up.left"
+            : "arrow.up.left.and.arrow.down.right"
+        let img = UIImage(systemName: iconName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        heightToggleButton.setImage(img, for: .normal)
+        heightToggleButton.accessibilityLabel = expanded ? "还原阅读高度" : "拉高阅读高度"
         onReadingHeightChanged?(expanded)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 10, bounds.height > 10 else { return }
+        let compact = bounds.height < 215
         let pad: CGFloat = 8
-        let topY: CGFloat = 7
-        let row1H: CGFloat = 36
+        let topY: CGFloat = compact ? 5 : 7
+        let row1H: CGFloat = compact ? 30 : 36
+        let vGap: CGFloat = compact ? 4 : 6
 
         let closeW: CGFloat = 42
         let delW: CGFloat = 54
-        let refW: CGFloat = 30
-        let shotW: CGFloat = 50
+        let shotW: CGFloat = 56
 
         closeButton.frame = CGRect(x: bounds.width - pad - closeW, y: topY, width: closeW, height: row1H)
         autoDeleteToggleButton.frame = CGRect(x: closeButton.frame.minX - 4 - delW, y: topY, width: delW, height: row1H)
-        refreshButton.frame = CGRect(x: autoDeleteToggleButton.frame.minX - 4 - refW, y: topY, width: refW, height: row1H)
-        autoShotButton.frame = CGRect(x: refreshButton.frame.minX - 4 - shotW, y: topY, width: shotW, height: row1H)
+        autoShotButton.frame = CGRect(x: autoDeleteToggleButton.frame.minX - 4 - shotW, y: topY, width: shotW, height: row1H)
 
         thumbImageView.frame = CGRect(x: pad, y: topY, width: row1H, height: row1H)
         let titleX = thumbImageView.frame.maxX + 7
         let titleW = max(50, autoShotButton.frame.minX - 6 - titleX)
-        sourceTitleLabel.frame = CGRect(x: titleX, y: topY + 2, width: titleW, height: 17)
-        sourceSubLabel.frame = CGRect(x: titleX, y: topY + 19, width: titleW, height: 14)
+        sourceTitleLabel.frame = CGRect(x: titleX, y: topY + (compact ? 0 : 2), width: titleW, height: compact ? 15 : 17)
+        sourceSubLabel.frame = CGRect(x: titleX, y: sourceTitleLabel.frame.maxY, width: titleW, height: compact ? 13 : 14)
 
-        let row2Y = thumbImageView.frame.maxY + 6
-        let row2H: CGFloat = 30
-        let hBtnW: CGFloat = 30
+        let row2Y = thumbImageView.frame.maxY + vGap
+        let row2H: CGFloat = compact ? 26 : 30
+        let hBtnW: CGFloat = compact ? 28 : 30
         heightToggleButton.frame = CGRect(x: bounds.width - pad - hBtnW, y: row2Y, width: hBtnW, height: row2H)
         let scrollW = max(80, heightToggleButton.frame.minX - 6)
         presetsScroll.frame = CGRect(x: 0, y: row2Y, width: scrollW, height: row2H)
@@ -268,18 +265,20 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         presetsStack.frame = CGRect(x: pad, y: 0, width: natW, height: row2H)
         presetsScroll.contentSize = CGSize(width: max(scrollW, natW + pad * 2), height: row2H)
 
-        let bottomH: CGFloat = 36
-        bottomBar.frame = CGRect(x: pad, y: bounds.height - bottomH - 7, width: bounds.width - pad * 2, height: bottomH)
+        let bottomH: CGFloat = compact ? 32 : 36
+        let bottomPad: CGFloat = compact ? 5 : 7
+        bottomBar.frame = CGRect(x: pad, y: bounds.height - bottomH - bottomPad, width: bounds.width - pad * 2, height: bottomH)
 
         var contentBottom = bottomBar.frame.minY
         if !actionNoticeBar.isHidden {
-            let noticeH: CGFloat = 32
-            actionNoticeBar.frame = CGRect(x: pad, y: contentBottom - noticeH - 6, width: bounds.width - pad * 2, height: noticeH)
+            let noticeH: CGFloat = compact ? 26 : 32
+            actionNoticeBar.frame = CGRect(x: pad, y: contentBottom - noticeH - vGap, width: bounds.width - pad * 2, height: noticeH)
             contentBottom = actionNoticeBar.frame.minY
         }
 
-        let outY = presetsScroll.frame.maxY + 6
-        outputTextView.frame = CGRect(x: pad, y: outY, width: bounds.width - pad * 2, height: max(54, contentBottom - outY - 6))
+        let outY = presetsScroll.frame.maxY + vGap
+        let availH = max(24, contentBottom - outY - vGap)
+        outputTextView.frame = CGRect(x: pad, y: outY, width: bounds.width - pad * 2, height: availH)
     }
 
     // MARK: - 外部入口
@@ -347,8 +346,6 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
 
         autoShotButton.backgroundColor = theme.accentFill.withAlphaComponent(0.16)
         autoShotButton.setTitleColor(theme.candidateHighlight, for: .normal)
-        refreshButton.backgroundColor = theme.specialKeyFill
-        refreshButton.tintColor = theme.keyText
         closeButton.backgroundColor = theme.specialKeyFill
         closeButton.setTitleColor(theme.keyText, for: .normal)
 
@@ -374,6 +371,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         insertButton.setTitleColor(theme.accentText, for: .normal)
 
         updateAutoDeleteBadge()
+        rebuildPresetPills()
     }
 
     private func updateAutoDeleteBadge() {
@@ -441,26 +439,49 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     // MARK: - 键盘内实时抓取最新截屏（低内存 768px 缩放，杜绝键盘 Jetsam 闪退）
 
     func scanLatestScreenshot(autoAnalyze: Bool) {
+        generationGate.invalidate()
+        streamTask?.cancel()
         deletionStatusNotice = nil
         needsAIConfigNotice = false
 
-        // 1. 优先读取剪贴板中的截屏（例如快捷指令「截屏→拷贝至剪贴板」或系统截屏点「拷贝并删除」，上传后 0 弹窗自动清空）
+        // 1. 优先读取剪贴板中的截屏（后台线程 768px 缩放并仅保留低内存缩略图，避免 14MB RGBA 原图常驻内存）
         if hasFullAccess,
            UIPasteboard.general.hasImages,
-           let img = UIPasteboard.general.image,
-           let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68) {
-            capturedImage = img
-            capturedJPEGData = jpeg
-            capturedAssetID = nil
-            capturedFromPasteboard = true
-            sourceDescription = "剪贴板截屏 · 传完静默清空"
-            updateThumbnailUI()
-            refreshNoticeBar()
-            if autoAnalyze {
-                startVisionRecognition()
-            } else {
-                outputTextView.text = "✓ 已读取剪贴板截屏（\(max(1, jpeg.count / 1024)) KB）。点上方模式开始识别。"
-                updateButtonsEnabled()
+           let rawImg = UIPasteboard.general.image {
+            let scanGen = generationGate.begin()
+            outputTextView.text = "📷 正在压缩并读取剪贴板截屏…"
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let processed: (UIImage, Data)? = autoreleasepool {
+                    guard let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
+                          let lowMemImg = UIImage(data: jpeg) else {
+                        return nil
+                    }
+                    return (lowMemImg, jpeg)
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.generationGate.accepts(scanGen) else { return }
+                    guard let (img, jpeg) = processed else {
+                        self.sourceDescription = "剪贴板图片解码失败"
+                        self.outputTextView.text = "⚠️ 剪贴板图片格式暂不可读，请重新截屏后再点右上「📷 读图」。"
+                        self.updateThumbnailUI()
+                        self.refreshNoticeBar()
+                        self.updateButtonsEnabled()
+                        return
+                    }
+                    self.capturedImage = img
+                    self.capturedJPEGData = jpeg
+                    self.capturedAssetID = nil
+                    self.capturedFromPasteboard = true
+                    self.sourceDescription = "剪贴板截屏 · 传完静默清空"
+                    self.updateThumbnailUI()
+                    self.refreshNoticeBar()
+                    if autoAnalyze {
+                        self.startVisionRecognition()
+                    } else {
+                        self.outputTextView.text = "✓ 已读取剪贴板截屏（\(max(1, jpeg.count / 1024)) KB）。点上方模式开始识别。"
+                        self.updateButtonsEnabled()
+                    }
+                }
             }
             return
         }
@@ -506,6 +527,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 req.isSynchronous = false
                 req.isNetworkAccessAllowed = true
                 req.resizeMode = .exact
+                let scanGen = generationGate.begin()
                 outputTextView.text = "📷 正在读取\(kindLabel)（\(ageText)）…"
                 PHImageManager.default().requestImage(
                     for: latest,
@@ -515,32 +537,41 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 ) { [weak self] img, info in
                     let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
                     guard !degraded else { return }
-                    let jpeg = img.flatMap { ScreenshotImageHelper.prepareJPEGData(from: $0, maxDimension: 768, quality: 0.68) }
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        guard let img, let jpeg else {
-                            self.capturedImage = nil
-                            self.capturedJPEGData = nil
-                            self.capturedAssetID = nil
-                            self.sourceDescription = "图片读取失败"
-                            self.outputTextView.text = "⚠️ 该图片位于 iCloud 或暂不可读，请点右上「📷读图」重试，或截图后点左下「拷贝并删除」直接免相册识图。"
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        let processed: (UIImage, Data)? = autoreleasepool {
+                            guard let img,
+                                  let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68),
+                                  let lowMemImg = UIImage(data: jpeg) else {
+                                return nil
+                            }
+                            return (lowMemImg, jpeg)
+                        }
+                        DispatchQueue.main.async {
+                            guard let self, self.generationGate.accepts(scanGen) else { return }
+                            guard let (lowMemImg, jpeg) = processed else {
+                                self.capturedImage = nil
+                                self.capturedJPEGData = nil
+                                self.capturedAssetID = nil
+                                self.sourceDescription = "图片读取失败"
+                                self.outputTextView.text = "⚠️ 该图片位于 iCloud 或暂不可读，请点右上「📷 读图」重试，或截图后点左下「拷贝并删除」直接免相册识图。"
+                                self.updateThumbnailUI()
+                                self.refreshNoticeBar()
+                                self.updateButtonsEnabled()
+                                return
+                            }
+                            self.capturedImage = lowMemImg
+                            self.capturedJPEGData = jpeg
+                            self.capturedAssetID = assetID
+                            self.capturedFromPasteboard = false
+                            self.sourceDescription = "\(kindLabel) · \(ageText)"
                             self.updateThumbnailUI()
                             self.refreshNoticeBar()
-                            self.updateButtonsEnabled()
-                            return
-                        }
-                        self.capturedImage = img
-                        self.capturedJPEGData = jpeg
-                        self.capturedAssetID = assetID
-                        self.capturedFromPasteboard = false
-                        self.sourceDescription = "\(kindLabel) · \(ageText)"
-                        self.updateThumbnailUI()
-                        self.refreshNoticeBar()
-                        if autoAnalyze {
-                            self.startVisionRecognition()
-                        } else {
-                            self.outputTextView.text = "✓ 已读取\(kindLabel)（\(ageText)）。点上方功能即可在键盘内识图回复。"
-                            self.updateButtonsEnabled()
+                            if autoAnalyze {
+                                self.startVisionRecognition()
+                            } else {
+                                self.outputTextView.text = "✓ 已读取\(kindLabel)（\(ageText)）。点上方功能即可在键盘内识图回复。"
+                                self.updateButtonsEnabled()
+                            }
                         }
                     }
                 }
@@ -574,6 +605,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             return
         }
 
+        let genID = generationGate.begin()
         generatedText = ""
         deletionStatusNotice = nil
         needsAIConfigNotice = false
@@ -582,6 +614,8 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         let autoDel = settings.autoDeleteUploadedScreenshot
         let fromPB = capturedFromPasteboard
         let cfg = AIConfig.load()
+        let visionResolution = AITaskRouter.resolve(config: cfg, task: .vision, preferDeep: false, override: nil)
+        let visionCfg = visionResolution.config
         let fullAccessSnap = hasFullAccess
 
         outputTextView.text = presetSnap == .extractText
@@ -595,6 +629,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             func silentlyClearPasteboardIfNeeded() async {
                 guard autoDel, fromPB else { return }
                 await MainActor.run {
+                    guard self.generationGate.accepts(genID) else { return }
                     UIPasteboard.general.items = []
                     self.capturedFromPasteboard = false
                     self.deletionStatusNotice = "✓ 剪贴板原截屏已静默清空（零弹窗零残留）"
@@ -611,6 +646,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 await silentlyClearPasteboardIfNeeded()
                 let finalClean = AITextSanitizer.clean(ocrText, streaming: false)
                 await MainActor.run {
+                    guard self.generationGate.accepts(genID) else { return }
                     self.generatedText = finalClean
                     let note = self.deletionStatusNotice ?? "✓ 本机端侧极速提字完成（无需联网 · 零消耗）"
                     self.sourceSubLabel.text = note
@@ -624,9 +660,10 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             }
 
             // 2. 若尚未开启完全访问或尚未配置 AI Key：依然给出端侧 OCR 提取到的正文 + 一键修复按钮，绝不空手报错！
-            if !fullAccessSnap || !cfg.isConfigured {
+            if !fullAccessSnap || (!visionCfg.isConfigured && !cfg.isConfigured) {
                 await MainActor.run {
-                    self.needsAIConfigNotice = !cfg.isConfigured
+                    guard self.generationGate.accepts(genID) else { return }
+                    self.needsAIConfigNotice = !visionCfg.isConfigured && !cfg.isConfigured
                     if !ocrText.isEmpty {
                         self.generatedText = ocrText
                         let reason = !fullAccessSnap ? "开启「完全访问」" : "配置/同步 AI 密钥"
@@ -634,7 +671,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                     } else {
                         self.outputTextView.text = !fullAccessSnap
                             ? "⚠️ 请先开启键盘「允许完全访问」才可联网执行「\(presetSnap.title)」。"
-                            : "⚠️ 请先在灵犀 App「AI」页配置或同步 API Key，再执行「\(presetSnap.title)」。"
+                            : "⚠️ 请先在灵犀 App「助手」页配置或同步 API Key，再执行「\(presetSnap.title)」。"
                     }
                     self.retryButton.setTitle("重试", for: .normal)
                     self.refreshNoticeBar()
@@ -643,8 +680,9 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 return
             }
 
-            let chosenModel = cfg.resolvedVisionModel()
-            let supportsNativeVision = ScreenshotOCRService.modelLikelySupportsVision(modelID: chosenModel, provider: cfg.provider)
+            let chosenModel = visionResolution.model?.id ?? visionCfg.resolvedVisionModel()
+            let supportsNativeVision = visionCfg.isConfigured
+                && ScreenshotOCRService.modelLikelySupportsVision(modelID: chosenModel, provider: visionCfg.provider)
             var acc = ""
             var lastFlush = CACurrentMediaTime()
             var usedFallbackOCR = false
@@ -668,6 +706,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                                 lastFlush = now
                                 let clean = AITextSanitizer.clean(acc, streaming: true)
                                 await MainActor.run {
+                                    guard self.generationGate.accepts(genID) else { return }
                                     self.generatedText = clean
                                     self.outputTextView.text = clean
                                     let end = NSRange(location: max(0, clean.utf16.count - 1), length: 0)
@@ -680,6 +719,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                     if Task.isCancelled { return }
                     if ocrText.isEmpty {
                         await MainActor.run {
+                            guard self.generationGate.accepts(genID) else { return }
                             self.outputTextView.text = "⚠️ 视觉识图失败：\(error.localizedDescription)"
                             self.retryButton.setTitle("重试", for: .normal)
                             self.refreshNoticeBar()
@@ -698,7 +738,8 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             if acc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && usedFallbackOCR {
                 if ocrText.isEmpty {
                     await MainActor.run {
-                        self.outputTextView.text = "⚠️ 这张图里没有识别到文字，且当前模型（\(cfg.activeModelName)）不支持直接看纯照片。\n如需识别纯风景/物品照片，请在灵犀 AI 页切换 Gemini / GPT-4o / Qwen-VL 等视觉模型。"
+                        guard self.generationGate.accepts(genID) else { return }
+                        self.outputTextView.text = "⚠️ 这张图里没有识别到文字，且当前视觉模型（\(chosenModel)）不支持直接看纯照片。\n如需识别纯风景/物品照片，请在灵犀「助手」页为「截屏识图」指定 Gemini / GPT-4o / Qwen-VL 等视觉模型。"
                         self.retryButton.setTitle("重试", for: .normal)
                         self.refreshNoticeBar()
                         self.updateButtonsEnabled()
@@ -706,6 +747,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                     return
                 }
                 await MainActor.run {
+                    guard self.generationGate.accepts(genID) else { return }
                     self.sourceSubLabel.text = "📝 已端侧提字 · 正用 \(cfg.activeModelName) 生成…"
                     self.outputTextView.text = "📝 已秒提截屏文字，正在用 \(cfg.activeModelName) 执行「\(presetSnap.title)」…"
                 }
@@ -726,6 +768,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                                 lastFlush = now
                                 let clean = AITextSanitizer.clean(acc, streaming: true)
                                 await MainActor.run {
+                                    guard self.generationGate.accepts(genID) else { return }
                                     self.generatedText = clean
                                     self.outputTextView.text = clean
                                     let end = NSRange(location: max(0, clean.utf16.count - 1), length: 0)
@@ -737,6 +780,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 } catch {
                     if Task.isCancelled { return }
                     await MainActor.run {
+                        guard self.generationGate.accepts(genID) else { return }
                         // 即使 AI 网络失败，仍保留端侧 OCR 文字方便用户直接复制
                         self.generatedText = ocrText
                         self.outputTextView.text = "⚠️ AI 调用失败（\(error.localizedDescription)）。\n\n已保留端侧提取原文：\n\(ocrText)"
@@ -754,6 +798,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 await silentlyClearPasteboardIfNeeded()
             }
             await MainActor.run {
+                guard self.generationGate.accepts(genID) else { return }
                 self.generatedText = finalClean
                 if finalClean.isEmpty {
                     self.outputTextView.text = "⚠️ 模型未返回有效结果，请点击「重试」或切换上方「📝 提取文字」体验本机秒提字。"
@@ -764,7 +809,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                     } else if usedFallbackOCR {
                         self.sourceSubLabel.text = "✓ 端侧 OCR + \(cfg.activeModelName) 识别完成"
                     } else {
-                        self.sourceSubLabel.text = "✓ 视觉模型识别完成（未弹删除框）"
+                        self.sourceSubLabel.text = "✓ 视觉模型（\(chosenModel)）识别完成"
                     }
                     AIRecentHistoryStore.record(title: "📷 \(presetSnap.title)", output: finalClean, prompt: self.sourceDescription)
                 }
@@ -890,6 +935,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
 
     private func handleRetryOrStop() {
         if let task = streamTask, !task.isCancelled, retryButton.title(for: .normal) == "停止" {
+            generationGate.invalidate()
             task.cancel()
             retryButton.setTitle("重识", for: .normal)
         } else if capturedImage != nil {
@@ -902,8 +948,15 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     private func handleCopy() {
         let out = AITextSanitizer.clean(generatedText, streaming: false)
         guard !out.isEmpty else { return }
+        guard hasFullAccess else {
+            copyButton.setTitle("需权限", for: .normal)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.copyButton.setTitle("复制", for: .normal)
+            }
+            return
+        }
         UIPasteboard.general.string = out
-        _ = ClipboardStore.record(out)
+        _ = ClipboardStore.record(out, sourceChangeCount: UIPasteboard.general.changeCount)
         copyButton.setTitle("✓已复", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.copyButton.setTitle("复制", for: .normal)

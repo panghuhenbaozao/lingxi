@@ -87,7 +87,8 @@ struct ResolvedTheme {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary) else {
             return nil
         }
-        let maxDim = max(max(targetPointSize.width, targetPointSize.height) * 2.0, 720.0)
+        // 严格限制壁纸像素长边 <= 1024px，防止 iPad Pro 横屏 (1366pt) 下 2x 解码 2732px (~30 MB RGBA) 触发 Jetsam
+        let maxDim = min(1024.0, max(max(targetPointSize.width, targetPointSize.height) * 1.5, 640.0))
         let thumbOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,

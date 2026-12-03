@@ -101,6 +101,8 @@ public final class SnapshotSyncSource: SyncDataSource {
         return pending
     }
 
+    private static let rawCiphertextPrefixes: [Data] = [Data("LXE1".utf8), Data("LXE2".utf8)]
+
     public func apply(_ changes: [SyncChange]) -> Int {
         var applied = 0
         for change in changes {
@@ -109,6 +111,10 @@ public final class SnapshotSyncSource: SyncDataSource {
             if change.tombstone {
                 try? FileManager.default.removeItem(at: url)
             } else {
+                // 绝对禁止将未解密的 LXE1/LXE2 密文覆写进本地 JSON 配置文件
+                if Self.rawCiphertextPrefixes.contains(where: { change.ciphertext.starts(with: $0) }) {
+                    continue
+                }
                 do {
                     try change.ciphertext.write(to: url, options: [.atomic])
                 } catch {
@@ -120,6 +126,96 @@ public final class SnapshotSyncSource: SyncDataSource {
         return applied
     }
 
+}
+
+/// 打字统计合并同步数据源：远端拉取时按天逐字段取较大值合并（兼顾清除水位），避免整文件 LWW 覆盖抹掉其他设备的打字计数。
+public final class TypingStatsSyncSource: SyncDataSource {
+    public let watchedNamespaces: [SyncNamespace] = [.typingStats]
+
+    public init() {}
+
+    public func collectChanges(deviceID: String, clock: LamportClock, ledger: inout SyncLedger) -> [SyncChange] {
+        let snapshot = TypingStatsStore.shared.snapshot()
+        guard let data = try? JSONEncoder().encode(snapshot), !data.isEmpty else { return [] }
+        let key = SyncNamespace.typingStats.rawValue + "/main"
+        if snapshot.days.isEmpty && snapshot.clearedBefore == nil && ledger.records[key] == nil {
+            return []
+        }
+        if let existing = ledger.records[key], existing.ciphertext == data {
+            return []
+        }
+        let change = SyncChange(
+            namespace: .typingStats,
+            key: "main",
+            ciphertext: data,
+            lamportTS: clock.tick(),
+            deviceID: deviceID,
+            tombstone: false
+        )
+        ledger.records[key] = change
+        return [change]
+    }
+
+    @discardableResult
+    public func apply(_ changes: [SyncChange]) -> Int {
+        var applied = 0
+        for change in changes where change.namespace == .typingStats && change.key == "main" {
+            if change.tombstone {
+                _ = TypingStatsStore.shared.clearAll()
+                applied += 1
+            } else if let incoming = try? JSONDecoder().decode(TypingStatsSnapshot.self, from: change.ciphertext) {
+                if TypingStatsStore.shared.merge(incoming) {
+                    applied += 1
+                }
+            }
+        }
+        return applied
+    }
+}
+
+/// AI 用量账本合并同步数据源（v2 账本）：按明细 ID 与日期+来源合并，不覆盖其他设备调用计数。
+public final class AIUsageSyncSource: SyncDataSource {
+    public let watchedNamespaces: [SyncNamespace] = [.aiUsage]
+
+    public init() {}
+
+    public func collectChanges(deviceID: String, clock: LamportClock, ledger: inout SyncLedger) -> [SyncChange] {
+        let snapshot = AIUsageLedgerStore.snapshot()
+        guard let data = try? JSONEncoder().encode(snapshot), !data.isEmpty else { return [] }
+        let key = SyncNamespace.aiUsage.rawValue + "/main"
+        if snapshot.entries.isEmpty && snapshot.daily.isEmpty && snapshot.clearedBefore == nil && ledger.records[key] == nil {
+            return []
+        }
+        if let existing = ledger.records[key], existing.ciphertext == data {
+            return []
+        }
+        let change = SyncChange(
+            namespace: .aiUsage,
+            key: "main",
+            ciphertext: data,
+            lamportTS: clock.tick(),
+            deviceID: deviceID,
+            tombstone: false
+        )
+        ledger.records[key] = change
+        return [change]
+    }
+
+    @discardableResult
+    public func apply(_ changes: [SyncChange]) -> Int {
+        var applied = 0
+        for change in changes where change.namespace == .aiUsage && change.key == "main" {
+            if change.tombstone {
+                _ = AIUsageLedgerStore.clear()
+                applied += 1
+            } else if let incoming = try? JSONDecoder().decode(AIUsageSnapshot.self, from: change.ciphertext) {
+                if AIUsageLedgerStore.merge(incoming) {
+                    applied += 1
+                }
+            }
+        }
+        return applied
+    }
 }
 
 /// 个人自学习词库同步数据源：将 UserLexicon (user_dict.sqlite) 导出为确定性 TSV 快照参与 LWW 云同步，
@@ -248,11 +344,14 @@ public final class SyncEngine {
                 .init(namespace: .phrases, fileName: "lingxi_custom_words.json"),
                 .init(namespace: .quickPhrases, fileName: "lingxi_phrases.json"),
                 .init(namespace: .recentEmojis, fileName: "lingxi_recent_emojis.json"),
-                .init(namespace: .typingStats, fileName: "typing_stats.json"),
                 .init(namespace: .aiPrompts, fileName: "lingxi_ai_prompts_sync.json"),
                 .init(namespace: .keymap, fileName: "lingxi_custom_keymap.json"),
-                .init(namespace: .styleDNA, fileName: "lingxi_style_dna.json")
+                .init(namespace: .styleDNA, fileName: "lingxi_style_dna.json"),
+                .init(namespace: .writingLibrary, fileName: WritingLibrary.fileName),
+                .init(namespace: .fillCards, fileName: "personal_fill_cards.json")
             ]),
+            TypingStatsSyncSource(),
+            AIUsageSyncSource(),
             UserLexiconSyncSource()
         ])
     }

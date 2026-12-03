@@ -85,7 +85,9 @@ final class WebKitAudioCaptureEngine: NSObject, WKUIDelegate, WKNavigationDelega
         wantsCapture = false
         isCapturing = false
         webView?.evaluateJavaScript("window.lingxiStopMic && window.lingxiStopMic();", completionHandler: nil)
-        return recordedPCM16
+        let captured = recordedPCM16
+        recordedPCM16.removeAll(keepingCapacity: false)
+        return captured
     }
 
     func teardown() {

@@ -306,8 +306,15 @@ final class LiveInputDockView: UIView {
             translateClearBtn.isHidden = tr.sourceText.isEmpty && tr.liveComposing.isEmpty
 
             if let err = tr.errorText, !err.isEmpty {
-                hasTranslateError = true
-                resultLabel.text = "⚠️ \(err)（点此一键修复）"
+                let isActionableFix = err.contains("完全访问")
+                    || err.contains("密钥")
+                    || err.contains("Key")
+                    || err.contains("配置")
+                    || err.contains("401")
+                    || err.contains("403")
+                    || err.contains("权限")
+                hasTranslateError = isActionableFix
+                resultLabel.text = isActionableFix ? "⚠️ \(err)（点此一键修复）" : "⚠️ \(err)"
                 resultLabel.textColor = .systemOrange
             } else {
                 hasTranslateError = false

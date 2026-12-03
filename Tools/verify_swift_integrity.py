@@ -157,6 +157,14 @@ def main() -> int:
             (r"\.symbolEffect\s*\(", ".symbolEffect (iOS 17+)"),
             (r"\bUnevenRoundedRectangle\b", "UnevenRoundedRectangle (iOS 17+)"),
             (r"\bregisterForTraitChanges\b", "registerForTraitChanges (iOS 17+)"),
+            (r"\.topBarTrailing\b", ".topBarTrailing (iOS 17+ ToolbarItemPlacement)"),
+            (r"\.topBarLeading\b", ".topBarLeading (iOS 17+ ToolbarItemPlacement)"),
+            (r"\.chartXSelection\s*\(", ".chartXSelection (iOS 17+)"),
+            (r"\.chartScrollableAxes\s*\(", ".chartScrollableAxes (iOS 17+)"),
+            (r"\.containerBackground\s*\(", ".containerBackground (iOS 17+)"),
+            (r"\.scrollTargetBehavior\s*\(", ".scrollTargetBehavior (iOS 17+)"),
+            (r"\.scrollPosition\s*\(", ".scrollPosition (iOS 17+)"),
+            (r"\bOSAllocatedUnfairLock\b", "OSAllocatedUnfairLock (iOS 16+ / check availability)"),
         ):
             if re.search(ios17_pat, text):
                 print(f"ERROR: Found post-iOS-16.0 API {ios17_name} in {rel} (deployment target is iOS 16.0)", file=sys.stderr)

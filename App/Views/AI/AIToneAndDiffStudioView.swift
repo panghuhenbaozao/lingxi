@@ -158,6 +158,7 @@ struct AIToneAndDiffStudioView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                LXAINeedsSetupBanner(featureName: "多风格改写与 Diff")
                 Picker("实验室模式", selection: $mode) {
                     Text("一次生成 3 版").tag(0)
                     Text("语气精调 & Diff").tag(1)
@@ -177,7 +178,7 @@ struct AIToneAndDiffStudioView: View {
             .padding(16)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Color(.systemGroupedBackground))
+        .background(Color(Design.Palette.page))
         .navigationTitle("多风格改写与 Diff")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($feedback)
@@ -330,8 +331,8 @@ struct AIToneAndDiffStudioView: View {
                         .buttonStyle(LXCapsuleButtonStyle(prominent: true))
 
                         Button {
-                            appState.addQuickPhrase(title: style.title, content: text, category: "AI三版")
-                            feedback = "已存为快捷短语"
+                            let saved = appState.addQuickPhrase(title: style.title, content: text, category: "AI三版")
+                            feedback = saved ? "已存为快捷短语" : "保存失败，请重试"
                         } label: {
                             Label("存短语", systemImage: "text.badge.plus")
                         }

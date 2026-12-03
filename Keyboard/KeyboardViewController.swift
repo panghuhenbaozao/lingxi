@@ -228,6 +228,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     private var lastHandledScreenshotAssetID: String?
     private var lastHandledPasteboardImageChangeCount: Int = -1
     private var pendingDetectedScreenshot: PendingDetectedScreenshot?
+    private var customBackgroundStamp: String?
     private var awaitingShortcutScreenshot = false
 
     // 中文/英文输入状态机
@@ -322,6 +323,12 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     // MARK: - 生命周期
 
     deinit {
+        deleteTimer?.invalidate()
+        deleteRepeatTimer?.invalidate()
+        undoHideTimer?.invalidate()
+        postAppearWorkItem?.cancel()
+        translateDebounceWorkItem?.cancel()
+        translateTask?.cancel()
         if isObservingPhotoLibrary {
             PHPhotoLibrary.shared().unregisterChangeObserver(self)
         }
@@ -504,18 +511,41 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     private func importBridgeToken(_ text: String, pasteboardChangeCount: Int) -> Bool {
         guard hasFullAccess else { return false }
         engine?.releaseMemory()
-        let ok = SideloadConfigBridge.importPairingToken(text)
+        let ok: Bool = autoreleasepool {
+            SideloadConfigBridge.importPairingToken(text)
+        }
+        finishBridgeTokenImport(ok: ok, pasteboardChangeCount: pasteboardChangeCount)
+        return ok
+    }
+
+    private func importBridgeTokenAsync(_ text: String, pasteboardChangeCount: Int) {
+        guard hasFullAccess else { return }
+        engine?.releaseMemory()
+        if hasCreatedQuickSettingsPanel {
+            quickSettingsPanel.showBridgeStatus("正在接收配置…", isError: false)
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok: Bool = autoreleasepool {
+                SideloadConfigBridge.importPairingToken(text)
+            }
+            DispatchQueue.main.async {
+                self?.finishBridgeTokenImport(ok: ok, pasteboardChangeCount: pasteboardChangeCount)
+            }
+        }
+    }
+
+    private func finishBridgeTokenImport(ok: Bool, pasteboardChangeCount: Int) {
         if ok {
             engine?.invalidateCache()
             let pb = UIPasteboard.general
             ClipboardStore.markChangeCountHandled(pasteboardChangeCount)
-            // 异步粘贴期间用户可能复制了其他内容，只清理本批口令，不覆盖新的剪贴板。
-            if pb.changeCount == pasteboardChangeCount,
-               pb.string?.trimmingCharacters(in: .whitespacesAndNewlines) == text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            // 仅通过 changeCount 比对清理本批口令，绝不回读 pb.string 以免二次触发 iOS 16+「允许粘贴」系统弹窗。
+            if pb.changeCount == pasteboardChangeCount {
                 pb.items = []
             }
             lastBridgeCheckedChangeCount = pb.changeCount
             ClipboardStore.markChangeCountHandled(pb.changeCount)
+            translateErrorText = nil
             reloadConfigurationIfNeeded()
             KeyboardPermissionHeartbeat.record(hasFullAccess: hasFullAccess, aiConfigured: AIConfig.load().isConfigured)
             if let eng = engine, !settings.incognitoModeEnabled && settings.userLearningEnabled {
@@ -523,7 +553,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     _ = ObsidianMemoryVaultEngine.syncLearnedVocabToUserLexicon(eng.userLexicon)
                 }
             }
-            if activePanel == .ai {
+            if hasCreatedAIPanel {
                 aiPanel.refreshAfterConfigChange(hasFullAccess: hasFullAccess)
             }
             if hasCreatedQuickSettingsPanel {
@@ -532,7 +562,6 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         } else if hasCreatedQuickSettingsPanel {
             quickSettingsPanel.showBridgeStatus(SideloadConfigBridge.lastImportErrorMessage ?? "配置未接收，请重新复制。", isError: true)
         }
-        return ok
     }
 
     /// 兼容 iOS 16–18 与 APPLICATION_EXTENSION_API_ONLY=YES 的同步安全 URL 跳转：
@@ -575,14 +604,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     private func triggerSideloadBridgeSync(force: Bool) {
-        guard !AppGroup.isAvailable && hasFullAccess && SideloadConfigBridge.isPairedInThisProcess else { return }
-        Task { [weak self] in
-            let report = await SideloadConfigBridge.syncIfNeeded(force: force)
-            guard let self, report != nil else { return }
-            await MainActor.run {
-                self.reloadConfigurationIfNeeded()
-            }
-        }
+        // 遵守架构铁律：键盘扩展不自动发起后台云同步网络请求（个人签名隔离下配置走 LXBRIDGE1: 本机交接，统计走 LXRECEIPT2: 回传），
+        // 避免无 e2eeMasterSecret 时拉取 LXE2 密文、避免无痕模式泄露网络请求。
+        _ = force
     }
 
     override func viewWillLayoutSubviews() {
@@ -635,6 +659,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         engine?.releaseMemory()
+        pendingDetectedScreenshot = nil
         if hasCreatedVoicePanel && activePanel != .voice {
             voicePanel.teardownWebAudio()
         }
@@ -882,12 +907,15 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         refreshCachedAIPrefs()
         let newSettings = LingxiSettings.load(force: true)
         let newTheme = ThemeCustomization.load(force: true)
+        let newBgStamp = newTheme.customBackgroundFileName.flatMap { AppGroup.fileStamp(of: $0) }
+        let bgChanged = newBgStamp != customBackgroundStamp
         let darkNow = isDarkInterface
         let darkMismatch = (newTheme.appearanceMode == .followSystem && darkNow != lastResolvedDarkAppearance)
-        if newSettings != settings || newTheme != themeCustomization || darkMismatch {
+        if newSettings != settings || newTheme != themeCustomization || bgChanged || darkMismatch {
             let schemeOrLayoutChanged = newSettings.inputScheme != settings.inputScheme || newSettings.layoutMode != settings.layoutMode
             settings = newSettings
             themeCustomization = newTheme
+            customBackgroundStamp = newBgStamp
             lastResolvedDarkAppearance = darkNow
             resolvedTheme = ResolvedTheme.resolve(
                 customization: themeCustomization,
@@ -904,16 +932,17 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     private var isDarkInterface: Bool {
+        // 优先尊重宿主输入框显式请求的 keyboardAppearance（例如浅色系统下抖音/B站暗色评论区），再回退系统样式
+        if let appearance = textDocumentProxy.keyboardAppearance {
+            if appearance == .dark { return true }
+            if appearance == .light { return false }
+        }
         switch traitCollection.userInterfaceStyle {
         case .dark:
             return true
         case .light:
             return false
         case .unspecified:
-            if let appearance = textDocumentProxy.keyboardAppearance {
-                if appearance == .dark { return true }
-                if appearance == .light { return false }
-            }
             return lastResolvedDarkAppearance ?? false
         @unknown default:
             return lastResolvedDarkAppearance ?? false
@@ -949,6 +978,14 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         case .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad: return .number
         default: return .text
         }
+    }
+
+    /// 打字统计只看三件事：统计开关、无痕模式、密码框；不依赖完全访问或个人学习开关。
+    /// typed 为 false 表示 AI、语音等整段插入，计入字数但不算到当前输入方案上。
+    private func typingStatsContext(typed: Bool = true) -> TypingStatsRecordingContext {
+        var context = TypingStatsRecordingContext(settings: settings, isSecureField: isSecureField, isEnglish: isEnglishMode)
+        if !typed { context.scheme = "other" }
+        return context
     }
 
     private var allowsPersonalLearning: Bool {
@@ -1129,10 +1166,15 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         awaitingShortcutScreenshot = false
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let img = UIPasteboard.general.image,
-                  let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68) else {
-                return
+            let prepared: (UIImage, Data)? = autoreleasepool {
+                guard let rawImg = UIPasteboard.general.image,
+                      let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
+                      let scaledImg = UIImage(data: jpeg) else {
+                    return nil
+                }
+                return (scaledImg, jpeg)
             }
+            guard let (img, jpeg) = prepared else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pendingDetectedScreenshot = nil
@@ -1183,34 +1225,42 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     options: req
                 ) { [weak self] img, info in
                     let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                    guard !degraded, let self, let img,
-                          let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68) else { return }
-                    DispatchQueue.main.async {
-                        if self.settings.autoAnalyzeNewScreenshot {
-                            self.pendingDetectedScreenshot = nil
-                            self.switchToPanel(.screenshot, autoPrepareScreenshot: false)
-                            self.screenshotPanel.presentDetectedScreenshot(
-                                image: img,
-                                jpegData: jpeg,
-                                sourceLabel: "刚刚捕获的新截屏",
-                                assetID: assetID,
-                                fromPasteboard: false,
-                                theme: self.resolvedTheme,
-                                settings: self.settings,
-                                hasFullAccess: self.hasFullAccess,
-                                autoStart: true
-                            )
-                        } else {
-                            // 关键改进：截屏后绝不强行劫持键盘，更绝不自动弹删除确认框！仅在顶栏温和提示，想识图点一下就行
-                            self.pendingDetectedScreenshot = PendingDetectedScreenshot(
-                                image: img,
-                                jpegData: jpeg,
-                                sourceLabel: "刚刚捕获的新截屏",
-                                assetID: assetID,
-                                fromPasteboard: false,
-                                detectedAt: Date()
-                            )
-                            self.refreshToolbar()
+                    guard !degraded, let self, let img else { return }
+                    DispatchQueue.global(qos: .utility).async { [weak self] in
+                        let prepared: (UIImage, Data)? = autoreleasepool {
+                            guard let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68),
+                                  let scaled = UIImage(data: jpeg) else { return nil }
+                            return (scaled, jpeg)
+                        }
+                        guard let (scaledImg, jpeg) = prepared else { return }
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            if self.settings.autoAnalyzeNewScreenshot {
+                                self.pendingDetectedScreenshot = nil
+                                self.switchToPanel(.screenshot, autoPrepareScreenshot: false)
+                                self.screenshotPanel.presentDetectedScreenshot(
+                                    image: scaledImg,
+                                    jpegData: jpeg,
+                                    sourceLabel: "刚刚捕获的新截屏",
+                                    assetID: assetID,
+                                    fromPasteboard: false,
+                                    theme: self.resolvedTheme,
+                                    settings: self.settings,
+                                    hasFullAccess: self.hasFullAccess,
+                                    autoStart: true
+                                )
+                            } else {
+                                // 关键改进：截屏后绝不强行劫持键盘，更绝不自动弹删除确认框！仅在顶栏温和提示，想识图点一下就行
+                                self.pendingDetectedScreenshot = PendingDetectedScreenshot(
+                                    image: scaledImg,
+                                    jpegData: jpeg,
+                                    sourceLabel: "刚刚捕获的新截屏",
+                                    assetID: assetID,
+                                    fromPasteboard: false,
+                                    detectedAt: Date()
+                                )
+                                self.refreshToolbar()
+                            }
                         }
                     }
                 }
@@ -1411,7 +1461,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 clipboard: ClipboardStore.items().first?.text,
                 selectedText: self.textDocumentProxy.selectedText
             )
-            self.insertFinalText(rendered, checkPairing: false)
+            self.insertFinalText(rendered, checkPairing: false, recordTypingStats: false)
         }
         panel.onSendToAI = { [weak self] text in
             self?.openAIPanel(preferredAction: .replyClipboard, explicitClipboard: text)
@@ -1462,9 +1512,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 self.textDocumentProxy.insertText(replacement)
             }
             self.refreshHostContextSnapshot(includeSelection: false)
-            if self.shouldAllowPanguSpace, self.settings.typingStatsEnabled, !replacement.isEmpty {
-                TypingStatsStore.shared.recordCommit(text: replacement)
-            }
+            TypingStatsStore.shared.recordCommit(text: replacement, context: self.typingStatsContext(typed: false))
             self.switchToPanel(.letters)
         }
         panel.onBeginTypingPrompt = { [weak self] existingDraft in
@@ -1563,16 +1611,16 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
             self.exitTransientAIAndTranslateModes()
+            let currentBefore = self.textDocumentProxy.documentContextBeforeInput ?? ""
+            let safeDelete = min(max(0, deleteCount), currentBefore.count)
             self.performEdit {
-                for _ in 0..<deleteCount {
+                for _ in 0..<safeDelete {
                     self.textDocumentProxy.deleteBackward()
                 }
                 self.textDocumentProxy.insertText(replacement)
             }
             self.refreshHostContextSnapshot(includeSelection: false)
-            if self.shouldAllowPanguSpace, self.settings.typingStatsEnabled, !replacement.isEmpty {
-                TypingStatsStore.shared.recordCommit(text: replacement)
-            }
+            TypingStatsStore.shared.recordCommit(text: replacement, context: self.typingStatsContext(typed: false))
             self.switchToPanel(.letters)
         }
         panel.onFetchHostInputContext = { [weak self] in
@@ -1651,9 +1699,13 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             manualSettings.aiAutopilotPausedKeys = Array(Set(manualSettings.aiAutopilotPausedKeys + changed)).sorted()
             guard manualSettings.save() else { return }
             self.settings = manualSettings
+            if manualSettings.incognitoModeEnabled {
+                self.pasteMonitor.dismissCurrent()
+            }
             if layoutOrSchemeChanged {
                 self.clearAllComposing()
             }
+            self.toolbarHeightConstraint?.constant = self.effectiveToolbarHeight
             self.updatePreferredHeight()
             if !self.rawComposing.isEmpty {
                 self.recomputeCandidates()
@@ -1665,7 +1717,6 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 self.triggerTranslation(immediately: true)
             }
             self.applyThemeAndSettings()
-            self.triggerSideloadBridgeSync(force: true)
         }
         panel.onThemeChanged = { [weak self] updatedTheme in
             guard let self else { return }
@@ -1696,7 +1747,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 panel?.showBridgeStatus("剪贴板不是灵犀配置，请回 App 重新复制；内容未插入输入框。", isError: true)
                 return
             }
-            _ = self.importBridgeToken(text, pasteboardChangeCount: UIPasteboard.general.changeCount)
+            self.importBridgeTokenAsync(text, pasteboardChangeCount: UIPasteboard.general.changeCount)
         }
         panel.onConfirmConfiguration = { [weak self, weak panel] in
             guard let self, let url = SideloadConfigBridge.loadState().receipt?.callbackURL else { return }
@@ -1711,6 +1762,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             ConcealedPasteboard.copy(token, expiresIn: 600)
             panel?.showBridgeStatus("已复制不含密钥的接收回执，回 App 的配置交接页粘贴确认。", isError: false)
         }
+        panel.onReturnStatistics = { [weak self, weak panel] in
+            self?.returnStatisticsToApp(panel: panel)
+        }
         panel.onOpenEditPad = { [weak self] in
             self?.switchToPanel(.editPad)
         }
@@ -1719,6 +1773,62 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         }
         panel.onClose = { [weak self] in
             self?.switchToPanel(.letters)
+        }
+    }
+
+    /// 共享目录可用时 App 直接读同一份数据；隔离沙盒下把数字快照交给 App。
+    /// 小回执直接放进回调地址；放不下时才写入本机剪贴板（10 分钟过期），由用户在 App 里点粘贴。
+    private func returnStatisticsToApp(panel: QuickSettingsSheetView?) {
+        TypingStatsStore.shared.flush()
+        if AppGroup.isAvailable || !settings.typingStatsEnabled {
+            openURLFromExtension(URL(string: "lingxi://typing-stats")!) { opened in
+                if !opened {
+                    panel?.showBridgeStatus("系统未允许打开 App。可以直接打开灵犀 App 查看统计。", isError: true)
+                }
+            }
+            return
+        }
+        guard hasFullAccess else {
+            panel?.showBridgeStatus("带回 App 需要在系统设置里允许完全访问。只带字数、时长等数字，不含输入内容。", isError: true)
+            return
+        }
+        panel?.showBridgeStatus("正在打包统计数据…", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak panel] in
+            let token: String? = autoreleasepool {
+                let config = AIConfig.load()
+                let payload = KeyboardDataReceipt.makePayload(
+                    hasFullAccess: true,
+                    configurationReceipt: SideloadConfigBridge.loadState().receipt,
+                    typing: TypingStatsStore.shared.snapshot(),
+                    usage: AIUsageLedgerStore.snapshot(),
+                    activeServiceID: config.activeProfileID,
+                    activeServiceName: config.activeService?.name,
+                    activeModel: config.activeModelName
+                )
+                return KeyboardDataReceipt.encode(payload)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let token else {
+                    panel?.showBridgeStatus("数据太多，暂时无法带回。请稍后重试。", isError: true)
+                    return
+                }
+                if let url = KeyboardDataReceipt.callbackURL(for: token) {
+                    self.openURLFromExtension(url) { opened in
+                        guard !opened else { return }
+                        ConcealedPasteboard.copy(token, expiresIn: KeyboardDataReceipt.lifetime)
+                        panel?.showBridgeStatus("系统未允许打开 App。已把统计复制到本机剪贴板（10 分钟内有效），打开灵犀 App 的统计页点「粘贴键盘数据」。", isError: true)
+                    }
+                } else {
+                    ConcealedPasteboard.copy(token, expiresIn: KeyboardDataReceipt.lifetime)
+                    self.openURLFromExtension(KeyboardDataReceipt.importURL) { opened in
+                        panel?.showBridgeStatus(opened
+                            ? "数据较多，已复制到本机剪贴板（10 分钟内有效）。在 App 里点「粘贴」完成带回。"
+                            : "已复制到本机剪贴板（10 分钟内有效）。打开灵犀 App 的统计页点「粘贴键盘数据」。",
+                            isError: !opened)
+                    }
+                }
+            }
         }
     }
 
@@ -1863,6 +1973,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
         if isEnglishMode {
             let prevWord = lastCommittedWord
+            TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
             let actual = insertFinalText(best.word + " ", checkPairing: false)
             englishComposing = ""
             currentCandidates = Array(glideCands.dropFirst())
@@ -2037,6 +2148,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         if isEnglishMode {
             autoCapitalizeIfNeeded()
         }
+        updatePreferredHeight()
         refreshUI()
     }
 
@@ -2145,17 +2257,25 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             switchToPanel(activePanel == .quickSettings ? .letters : .quickSettings)
         case .toggleLayoutQuick:
             clearAllComposing()
-            settings.layoutMode = (settings.layoutMode == .qwerty26) ? .t9Nine : .qwerty26
+            if settings.layoutMode == .qwerty26 {
+                settings.layoutMode = .t9Nine
+                if settings.inputScheme.isWubi {
+                    settings.inputScheme = .quanpin
+                }
+            } else {
+                settings.layoutMode = .qwerty26
+            }
             settings.save()
+            updatePreferredHeight()
             refreshUI()
         case .undoDelete:
             restoreUndoBuffer()
         case .insertOTP(let code):
-            insertFinalText(code, checkPairing: false)
+            insertFinalText(code, checkPairing: false, recordTypingStats: false)
             pasteMonitor.dismissCurrent()
             refreshToolbar()
         case .pasteCaptured(let text):
-            insertFinalText(text, checkPairing: false)
+            insertFinalText(text, checkPairing: false, recordTypingStats: false)
             pasteMonitor.dismissCurrent()
             refreshToolbar()
         case .directPasteFallback:
@@ -2257,7 +2377,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     theme: resolvedTheme,
                     hasFullAccess: hasFullAccess,
                     preferFast: match.preferFast,
-                    preferDeep: match.preferDeep
+                    preferDeep: match.preferDeep,
+                    routeOverride: match.route,
+                    featureTag: match.featureTag
                 )
             }
         case .tapComposingSyllable(let idx):
@@ -2722,7 +2844,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         refreshUI()
         autoCapitalizeIfNeeded()
 
-        if let aiOrig = aiOrigSnapshot,
+        if !settings.incognitoModeEnabled, !isSecureField,
+           let aiOrig = aiOrigSnapshot,
            let finalBefore = beforeSnapshot,
            !finalBefore.isEmpty, finalBefore != aiOrig, finalBefore.count <= 400 {
             DispatchQueue.global(qos: .utility).async {
@@ -2809,6 +2932,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         lastCommittedWord = nil
         clearMarkedTextIfNeeded()
         if allowsPersonalLearning { sessionDeleteCount += 1 }
+        TypingStatsStore.shared.recordDelete(count: 1, context: typingStatsContext())
         performEdit {
             // 成对括号智能退格连删：先用本地快照检查前字是否为左括号/左引号，仅命中时才发 XPC 查右字，
             // 将普通退格的跨进程 XPC 次数降低 95% 以上！
@@ -2881,6 +3005,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             if count >= 16 { break }
         }
         let deleted = String(deletedReversed.reversed())
+        TypingStatsStore.shared.recordDelete(count: count, context: typingStatsContext())
         performEdit {
             for _ in 0..<count {
                 self.textDocumentProxy.deleteBackward()
@@ -3275,6 +3400,11 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                         }
                         self.textDocumentProxy.insertText(replacement)
                     }
+                    invalidateHostContextSnapshot()
+                    let netChars = max(0, replacement.count - safeDeleteLen)
+                    if netChars > 0 {
+                        TypingStatsStore.shared.recordCommit(text: String(replacement.suffix(netChars)), context: typingStatsContext())
+                    }
                     lastSelectionUndo = SelectionUndoRecord(
                         committedText: replacement,
                         rawComposing: "",
@@ -3322,11 +3452,13 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             replacingMarkedLen = 0
             clearMarkedTextIfNeeded()
         }
-        if allowsPersonalLearning && isLastInputFromGlide {
-            sessionGlideWords += 1
+        if isLastInputFromGlide {
+            TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
+            if allowsPersonalLearning { sessionGlideWords += 1 }
         }
-        if allowsPersonalLearning && currentCorrectedHint != nil {
-            sessionTypoCorrectedCount += 1
+        if currentCorrectedHint != nil {
+            TypingStatsStore.shared.recordCorrection(context: typingStatsContext())
+            if allowsPersonalLearning { sessionTypoCorrectedCount += 1 }
         }
         if allowsPersonalLearning && settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
             let detected = TypingHabitTracker.detectPinyinConfusions(rawInput: prevRaw, resolvedPinyin: cand.py)
@@ -3342,7 +3474,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 sessionVModeCount += 1
             }
             for scalar in cand.word.unicodeScalars where scalar.properties.isEmojiPresentation {
-                RecentEmojiStore.record(String(scalar))
+                if !settings.incognitoModeEnabled && !isSecureField {
+                    RecentEmojiStore.record(String(scalar))
+                }
                 sessionEmojiPickCount += 1
                 break
             }
@@ -3501,7 +3635,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     // MARK: - 文本插入、盘古空格、成对标点、AI 草稿 & 边打边译拦截
 
     @discardableResult
-    private func insertFinalText(_ text: String, checkPairing: Bool, replacingMarkedLength: Int = 0) -> String {
+    private func insertFinalText(_ text: String, checkPairing: Bool, replacingMarkedLength: Int = 0, recordTypingStats: Bool = true) -> String {
         if text != "\n" {
             if let draft = aiPromptDraft {
                 aiPromptDraft = draft + text
@@ -3569,7 +3703,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             hostSnapshot.beforeInput = (hostSnapshot.beforeInput ?? "") + inserted
             hostSnapshot.selectedText = nil
         }
-        // 打字统计、习惯画像与草稿防丢黑匣子：无痕模式/密码/邮箱/网址框与强密码绝不采集
+        if inserted != "\n" && recordTypingStats {
+            TypingStatsStore.shared.recordCommit(text: inserted, context: typingStatsContext())
+        }
+        // 习惯画像与草稿防丢黑匣子：无痕模式/密码/邮箱/网址框与强密码绝不采集
         if self.shouldAllowPanguSpace, !self.settings.incognitoModeEnabled, !inserted.isEmpty {
             if skipNextDraftCapture {
                 skipNextDraftCapture = false
@@ -3593,9 +3730,6 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 }
             }
             if inserted != "\n" && allowsPersonalLearning {
-                if self.settings.typingStatsEnabled {
-                    TypingStatsStore.shared.recordCommit(text: inserted)
-                }
                 if self.sessionHabitStartedAt == nil {
                     self.sessionHabitStartedAt = Date()
                 }
@@ -3798,8 +3932,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 }
             }
         }
-        if shouldAllowPanguSpace, !settings.incognitoModeEnabled, settings.typingStatsEnabled, text != "\n", !text.isEmpty {
-            TypingStatsStore.shared.recordCommit(text: text)
+        if text != "\n" {
+            TypingStatsStore.shared.recordCommit(text: text, context: typingStatsContext(typed: false))
         }
     }
 
@@ -4113,16 +4247,16 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix(SideloadConfigBridge.tokenPrefix) {
             switchToPanel(.quickSettings)
-            _ = importBridgeToken(trimmed, pasteboardChangeCount: UIPasteboard.general.changeCount)
+            importBridgeTokenAsync(trimmed, pasteboardChangeCount: UIPasteboard.general.changeCount)
             return
         }
-        if trimmed.hasPrefix(KeyboardConfigTransfer.receiptPrefix) { return }
+        if trimmed.hasPrefix(KeyboardConfigTransfer.receiptPrefix) || trimmed.hasPrefix(KeyboardDataReceipt.prefix) { return }
         feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
         let result = pasteMonitor.handleCapturedPaste(text, settings: settings)
         if result.shouldOfferOTPChoice {
             refreshToolbar()
         } else {
-            insertFinalText(text, checkPairing: false)
+            insertFinalText(text, checkPairing: false, recordTypingStats: false)
             refreshToolbar()
         }
     }
@@ -4175,7 +4309,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             rawComposing = undo.deletedText
             recomputeCandidates()
         } else {
-            insertFinalText(undo.deletedText, checkPairing: false)
+            insertFinalText(undo.deletedText, checkPairing: false, recordTypingStats: false)
         }
     }
 
@@ -4239,7 +4373,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 theme: resolvedTheme,
                 settings: settings,
                 customization: themeCustomization,
-                isSystemDark: isDarkInterface
+                isSystemDark: isDarkInterface,
+                hasFullAccess: hasFullAccess
             )
         case .numbers:
             let (retTitle, _) = returnKeyAppearance()
@@ -4593,13 +4728,17 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             if dist > 0 { performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: dist) } }
         case .copy:
             if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
-                UIPasteboard.general.string = sel
-                _ = ClipboardStore.record(sel)
+                if hasFullAccess { UIPasteboard.general.string = sel }
+                if !isSecureField {
+                    _ = ClipboardStore.record(sel, changeCount: hasFullAccess ? UIPasteboard.general.changeCount : nil)
+                }
             }
         case .cut:
             if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
-                UIPasteboard.general.string = sel
-                _ = ClipboardStore.record(sel)
+                if hasFullAccess { UIPasteboard.general.string = sel }
+                if !isSecureField {
+                    _ = ClipboardStore.record(sel, changeCount: hasFullAccess ? UIPasteboard.general.changeCount : nil)
+                }
                 setUndoBuffer(text: sel, wasComposing: false)
                 performEdit { self.textDocumentProxy.deleteBackward() }
             }

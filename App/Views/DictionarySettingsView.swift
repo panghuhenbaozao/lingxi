@@ -6,12 +6,17 @@ import UniformTypeIdentifiers
 struct DictionarySettingsView: View {
     @EnvironmentObject private var appState: AppState
     @State private var query = ""
-    private let groups = ["输入与手感", "词库与个人习惯", "数据与隐私", "帮助"]
+    private let groups = ["输入与手感", "词库与个人习惯", "助手与模型", "数据与隐私", "帮助"]
 
     var body: some View {
         NavigationStack {
             List {
                 if query.isEmpty {
+                    Section {
+                        NavigationLink { CloudAccountView() } label: {
+                            AccountSummaryRow()
+                        }
+                    }
                     Section {
                         ConfigurationDeliveryCard()
                         Button {
@@ -26,16 +31,32 @@ struct DictionarySettingsView: View {
                     if !pages.isEmpty {
                         Section(group) {
                             ForEach(pages) { page in
-                                NavigationLink { destination(page) } label: {
-                                    HStack(spacing: 12) {
-                                        LXIconTile(icon: page.icon, size: 30)
-                                        Text(page.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(Color(Design.Palette.ink))
+                                if page == .aiServices {
+                                    Button {
+                                        appState.revealAIServices = true
+                                        appState.requestedTab = 2
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            LXIconTile(icon: page.icon, size: 30)
+                                            Text(page.title)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(Color(Design.Palette.ink))
+                                            Spacer()
+                                            Text("前往助手页")
+                                                .font(.caption)
+                                                .foregroundStyle(Color(Design.Palette.stone))
+                                            Image(systemName: "arrow.up.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Color(Design.Palette.muted))
+                                        }
+                                        .padding(.vertical, 5)
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.vertical, 5)
+                                    .buttonStyle(.plain)
+                                } else {
+                                    NavigationLink { destination(page) } label: { settingsLabel(page) }
+                                        .accessibilityIdentifier("settings.\(page.rawValue)")
                                 }
-                                .accessibilityIdentifier("settings.\(page.rawValue)")
                             }
                         }
                     }
@@ -45,9 +66,6 @@ struct DictionarySettingsView: View {
                 }
                 if query.isEmpty {
                     Section {
-                        NavigationLink { CloudAccountView() } label: {
-                            LXNavRow(icon: "person.crop.circle", title: appState.isCloudAuthenticated ? "灵犀账号" : "账号与云端（可选）", subtitle: "未登录也能使用离线输入与本机配置交接")
-                        }
                         NavigationLink { LocalDiagnosticsView() } label: {
                             LXNavRow(icon: "stethoscope", title: "本机诊断与使用支持", subtitle: "签名、配置交接与无正文诊断")
                         }
@@ -63,9 +81,17 @@ struct DictionarySettingsView: View {
         }
     }
 
+    private func settingsLabel(_ page: KeyboardSettingsPage) -> some View {
+        HStack(spacing: 12) {
+            LXIconTile(icon: page.icon, size: 30)
+            Text(page.title).font(.subheadline.weight(.medium)).foregroundStyle(Color(Design.Palette.ink))
+        }.padding(.vertical, 5)
+    }
+
     @ViewBuilder
     private func destination(_ page: KeyboardSettingsPage) -> some View {
         switch page {
+        case .aiServices: EmptyView()
         case .scheme: SchemeLayoutSettingsView()
         case .feel: KeyboardFeelSettingsView()
         case .toolbar: ToolbarSettingsView()
@@ -139,10 +165,13 @@ struct SchemeLayoutSettingsView: View {
                         Text(p.displayName).tag(p)
                     }
                 }
+                .disabled(appState.settings.elderCareModeEnabled)
             } header: {
                 Text("布局")
             } footer: {
-                Text("自动标点会结合中英文模式与附近文字。中文句末用「。」，英文、网址、邮箱和小数用「.」。长按标点选定的符号会原样输入；无法判断时可直接长按选「。」或「.」。")
+                Text(appState.settings.elderCareModeEnabled
+                     ? "大字关怀模式已接管键盘高度；如需手动调节请先在「智能输入与隐私」中关闭大字关怀。"
+                     : "自动标点会结合中英文模式与附近文字。中文句末用「。」，英文、网址、邮箱和小数用「.」。长按标点选定的符号会原样输入；无法判断时可直接长按选「。」或「.」。")
             }
 
             AdaptiveKeyboardSizeSection()
@@ -250,7 +279,7 @@ struct KeyboardFeelSettingsView: View {
             }
             KeyboardSettingsTryoutSection()
         }
-        .navigationTitle("键盘手感与手势")
+        .navigationTitle("手感与手势")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -267,10 +296,11 @@ private struct LexiconAndLocationHubView: View {
                 NavigationLink {
                     LexiconSettingsView()
                 } label: {
+                    let userWordLabel = appState.userWords.count >= 250 ? "250+" : "\(appState.userWords.count)"
                     LXNavRow(
                         icon: "book.closed",
                         title: "词库管理与社区词包",
-                        subtitle: "自学习词 \(appState.userWords.count) 个 · 自定义短语 \(appState.customWords.count) 条"
+                        subtitle: "自学习词 \(userWordLabel) 个 · 自定义短语 \(appState.customWords.count) 条"
                     )
                 }
             } header: {
@@ -299,7 +329,7 @@ private struct LexiconAndLocationHubView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("词库与实时地标")
+        .navigationTitle("个人词库与地名")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             cachedGeo = GeoLocationContext.load()
@@ -396,7 +426,7 @@ private struct UsageGuideAndDiagnosticsView: View {
         Tip(icon: "sparkles", title: "选中即改 · 翻译 · 记忆库", desc: "选中一段文字自动浮现润色与翻译；AI 回复自动召回你的 Obsidian 个人记忆库。"),
         Tip(icon: "character.textbox", title: "长句回改与声调筛字", desc: "打长句时点顶栏任意音节原地换字；展开候选切「只看单字」可按声调找生僻字。"),
         Tip(icon: "textformat.123", title: "中数英混输", desc: "连打 mingtian3dianjian 出「明天3点见」，fayigepdfgeiwo 出「发一个PDF给我」。"),
-        Tip(icon: "arrow.up.and.down.and.arrow.left.and.right", title: "编辑台与自定义滑行", desc: "键盘快捷设置里打开「编辑台」可精准移光标；「键盘手感与手势」里可自定义任意键的上下滑。"),
+        Tip(icon: "arrow.up.and.down.and.arrow.left.and.right", title: "编辑台与自定义滑行", desc: "键盘快捷设置里打开「编辑台」可精准移光标；「手感与手势」里可自定义任意键的上下滑。"),
         Tip(icon: "function", title: "v 模式：大写金额与 AA", desc: "输入 v12800rmb 出「壹万贰仟捌佰元整」，输入 v1280/4 自动出「人均 ¥320」。"),
         Tip(icon: "lock.shield.fill", title: "Face ID 本地保险箱", desc: "身份证、银行卡、税号只存在本机受保护容器，不上云，也不进剪贴板历史。"),
     ]
@@ -519,8 +549,20 @@ private struct SmartInputSettingsView: View {
             Section {
                 LXToggleRow("中文与英文间加空格", isOn: $appState.settings.panguSpaceLetters)
                 LXToggleRow("中文与数字间加空格", isOn: $appState.settings.panguSpaceDigits)
+                NavigationLink {
+                    StylishFontSettingsView()
+                } label: {
+                    HStack {
+                        Text("英文花样字体")
+                            .foregroundStyle(Color(Design.Palette.ink))
+                        Spacer()
+                        Text((StylishFontStyle(rawValue: appState.settings.stylishFontID) ?? .normal).displayName)
+                            .font(.caption)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                    }
+                }
             } header: {
-                Text("排版")
+                Text("排版与字体")
             } footer: {
                 Text("例如「用 iPhone 拍了 3 张」。密码、邮箱、网址输入框会自动跳过。")
             }
@@ -586,7 +628,7 @@ private struct SmartInputSettingsView: View {
                     HStack {
                         Text("打字统计")
                         Spacer()
-                        Text("总览 · 趋势")
+                        Text(appState.typingStatsSummary.weekChars > 0 ? "本周 \(appState.typingStatsSummary.weekChars.formatted()) 字" : "趋势与回顾")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                     }
@@ -809,7 +851,9 @@ struct LexiconSettingsView: View {
 
     // 社区词包（读文件：出现时加载）
     @State private var packs: [CommunityLexiconPack] = []
+    @State private var packsLoaded = false
     @State private var subscribedPacks: Set<String> = []
+    @State private var importSheetNotice: String?
 
     // 导入 / 导出
     @State private var importTarget: ImportTarget?
@@ -872,6 +916,7 @@ struct LexiconSettingsView: View {
             reloadWords()
             packs = CommunityLexiconService.shared.allAvailablePacks()
             subscribedPacks = CommunityLexiconService.shared.subscribedPackIDs()
+            packsLoaded = true
         }
         .sheet(item: $importTarget) { target in
             importSheet(target)
@@ -1237,13 +1282,19 @@ struct LexiconSettingsView: View {
 
     private var communitySection: some View {
         Section {
-            if packs.isEmpty {
+            if !packsLoaded {
                 HStack {
                     Spacer()
                     ProgressView()
                     Spacer()
                 }
                 .padding(.vertical, 8)
+            } else if packs.isEmpty {
+                LXEmptyState(
+                    icon: "books.vertical",
+                    title: "暂无社区词包",
+                    message: "可在「设置 → 同步与备份 → 同步方式与词库维护」里在线获取更多或添加自定义词包。"
+                )
             } else {
                 ForEach(packs) { pack in
                     let subscribed = subscribedPacks.contains(pack.id)
@@ -1272,6 +1323,7 @@ struct LexiconSettingsView: View {
                             let added = CommunityLexiconService.shared.subscribe(pack: pack)
                             subscribedPacks = CommunityLexiconService.shared.subscribedPackIDs()
                             appState.refreshAll()
+                            appState.refreshConfigurationDeliveryStatus()
                             reloadWords()
                             toast = subscribed ? "已更新「\(pack.name)」，\(added) 个词" : "已订阅「\(pack.name)」，导入 \(added) 个词"
                         }
@@ -1348,15 +1400,18 @@ struct LexiconSettingsView: View {
                     }
                     HStack(spacing: 8) {
                         Button {
-                            // 页面提示会被弹窗挡住，剪贴板为空或为保险箱机密时不做任何事
                             if let p = ConcealedPasteboard.readNonConcealedStringForUserPaste() {
                                 importDraft = importDraft.isEmpty ? p : importDraft + "\n" + p
+                                importSheetNotice = nil
+                            } else {
+                                importSheetNotice = ConcealedPasteboard.isConcealed()
+                                    ? "剪贴板为保险箱受保护内容，已拒绝粘贴"
+                                    : "系统剪贴板中没有可导入的文本"
                             }
                         } label: {
                             Label("粘贴", systemImage: "doc.on.clipboard")
                         }
                         .buttonStyle(LXCapsuleButtonStyle(prominent: false))
-                        .disabled(!UIPasteboard.general.hasStrings)
 
                         Button {
                             fileImportTarget = target
@@ -1374,12 +1429,17 @@ struct LexiconSettingsView: View {
                         Spacer(minLength: 0)
 
                         if !importDraft.isEmpty {
-                            Button("清空") { importDraft = "" }
+                            Button("清空") { importDraft = ""; importSheetNotice = nil }
                                 .font(.caption.bold())
                                 .foregroundStyle(Color(Design.Palette.stone))
                                 .buttonStyle(.plain)
                                 .frame(minHeight: 32)
                         }
+                    }
+                    if let importSheetNotice {
+                        Text(importSheetNotice)
+                            .font(.caption)
+                            .foregroundStyle(Color(Design.Palette.warning))
                     }
                 } header: {
                     HStack {

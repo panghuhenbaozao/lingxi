@@ -246,14 +246,15 @@ final class EmojiSymbolPanelView: UIView {
         gridScroll.addSubview(gridContainer)
 
         bottomBar.axis = .horizontal
-        bottomBar.distribution = .fillProportionally
+        bottomBar.distribution = .fill
         bottomBar.spacing = 8
         addSubview(bottomBar)
 
-        backButton.setTitle("ABC 返回键盘", for: .normal)
+        backButton.setTitle("ABC 返回", for: .normal)
         backButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
         backButton.layer.cornerRadius = 9
         backButton.layer.cornerCurve = .continuous
+        backButton.widthAnchor.constraint(equalToConstant: 96).isActive = true
         backButton.actionHandler = { [weak self] in
             self?.onClose?()
         }
@@ -269,6 +270,7 @@ final class EmojiSymbolPanelView: UIView {
         deleteButton.setImage(UIImage(systemName: "delete.left", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)), for: .normal)
         deleteButton.layer.cornerRadius = 9
         deleteButton.layer.cornerCurve = .continuous
+        deleteButton.widthAnchor.constraint(equalToConstant: 68).isActive = true
         deleteButton.accessibilityLabel = "退格删除"
         deleteButton.actionHandler = { [weak self] in
             self?.onBackspace?()
@@ -465,7 +467,7 @@ final class EmojiSymbolPanelView: UIView {
     @objc private func handleItemTap(_ sender: UIButton) {
         guard currentItems.indices.contains(sender.tag) else { return }
         let text = currentItems[sender.tag]
-        if currentCategory == .emoji || currentCategory == .recent {
+        if (currentCategory == .emoji || currentCategory == .recent), !LingxiSettings.load().incognitoModeEnabled {
             RecentEmojiStore.record(text)
         }
         onInsertText?(text)

@@ -155,14 +155,12 @@ public enum SideloadConfigBridge {
         if includeLocalSnapshots {
             let encoder = JSONEncoder()
             var aiSnap = AIConfig.load()
-            // 避免把数百条远端模型列表塞入剪贴板口令；同时若已绑定容灾兜底渠道，则保留该条精简备用档案，确保侧载键盘自动容灾可用
+            // 键盘需要全部 AI 服务才能切换；拉取到的模型列表体积大，不放进口令
             aiSnap.fetchedModels = []
-            if let fid = aiSnap.failoverProfileID, !fid.isEmpty,
-               var failoverProf = aiSnap.profiles.first(where: { $0.id == fid }) {
-                failoverProf.fetchedModels = []
-                aiSnap.profiles = [failoverProf]
-            } else {
-                aiSnap.profiles = []
+            aiSnap.profiles = aiSnap.profiles.map { service in
+                var trimmed = service
+                trimmed.fetchedModels = []
+                return trimmed
             }
             aiData = try? encoder.encode(aiSnap)
             themeData = try? encoder.encode(ThemeCustomization.load(force: true))
@@ -240,6 +238,32 @@ public enum SideloadConfigBridge {
         return (token, transferID)
     }
 
+
+    /// 新版本口令带着 App 的完整服务列表：键盘以 App 为准，同 id 服务保留已拉取的模型列表。
+    /// 旧版本口令先整理成服务，再按 id 合并，不删除键盘已有的服务。
+    static func mergeIncomingAI(_ incoming: AIConfig, existing: AIConfig) -> AIConfig {
+        var result = incoming
+        let isFullServiceList = incoming.servicesSchemaVersion >= AIConfig.currentServicesSchemaVersion
+        if !isFullServiceList { result.migrateServicesIfNeeded() }
+        let existingByID = Dictionary(existing.profiles.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if isFullServiceList {
+            result.profiles = result.profiles.map { service in
+                guard service.fetchedModels.isEmpty, let cached = existingByID[service.id],
+                      cached.provider == service.provider, cached.baseURL == service.baseURL,
+                      cached.apiKeys == service.apiKeys, cached.customHeaders == service.customHeaders else { return service }
+                var restored = service
+                restored.fetchedModels = cached.fetchedModels
+                return restored
+            }
+        } else {
+            let incomingIDs = Set(result.profiles.map(\.id))
+            result.profiles += existing.profiles.filter { !incomingIDs.contains($0.id) }
+        }
+        // 工作副本也必须来自认证身份匹配的服务缓存，不能仅按协议和 URL 借用另一把 Key 的模型列表。
+        if let current = result.activeService { result.activateProfile(current) }
+        return result
+    }
+
     private static func decodePayload(_ rawText: String) -> PairingPayload? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(tokenPrefix), trimmed.utf8.count <= maxTokenBytes else { return nil }
@@ -251,23 +275,56 @@ public enum SideloadConfigBridge {
         guard let rawWire = Data(base64Encoded: b64), rawWire.count <= maxDecodedBytes else { return nil }
         let jsonData: Data
         if rawWire.count > 4 && rawWire.prefix(4) == Data("LZFS".utf8) {
-            let source = Data(rawWire.dropFirst(4))
-            var output = Data(count: maxDecodedBytes + 1)
-            let decodedCount = output.withUnsafeMutableBytes { destination in
-                source.withUnsafeBytes { input in
-                    compression_decode_buffer(
-                        destination.bindMemory(to: UInt8.self).baseAddress!, maxDecodedBytes + 1,
-                        input.bindMemory(to: UInt8.self).baseAddress!, source.count,
-                        nil, COMPRESSION_LZFSE
-                    )
-                }
+            guard let decompressed = decompressLZFSE(rawWire, offset: 4, maxBytes: maxDecodedBytes) else {
+                return nil
             }
-            guard decodedCount > 0, decodedCount <= maxDecodedBytes else { return nil }
-            jsonData = Data(output.prefix(decodedCount))
+            jsonData = decompressed
         } else {
             jsonData = rawWire
         }
         return try? JSONDecoder().decode(PairingPayload.self, from: jsonData)
+    }
+
+    /// 64 KB 流式 LZFSE 解压，避免在键盘扩展里为小口令无条件预分配 4 MB 连续缓冲区并二次拷贝。
+    private static func decompressLZFSE(_ rawWire: Data, offset: Int, maxBytes: Int) -> Data? {
+        let compressedCount = rawWire.count - offset
+        guard compressedCount > 0 else { return nil }
+        return rawWire.withUnsafeBytes { rawBuf -> Data? in
+            guard let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+            defer { dummyDst.deallocate() }
+            var stream = compression_stream(
+                dst_ptr: dummyDst, dst_size: 0,
+                src_ptr: basePtr.advanced(by: offset), src_size: compressedCount,
+                state: nil
+            )
+            guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else {
+                return nil
+            }
+            defer { compression_stream_destroy(&stream) }
+
+            let chunkSize = 64 * 1024
+            let chunk = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+            defer { chunk.deallocate() }
+
+            var output = Data()
+            while true {
+                stream.dst_ptr = chunk
+                stream.dst_size = chunkSize
+                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    if output.count + produced > maxBytes { return nil }
+                    output.append(chunk, count: produced)
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return output.isEmpty ? nil : output
+                }
+                if status != COMPRESSION_STATUS_OK {
+                    return nil
+                }
+            }
+        }
     }
 
     static func isValidBackground(_ data: Data) -> Bool {
@@ -352,22 +409,9 @@ public enum SideloadConfigBridge {
             }
         }
 
-        if var incomingAI {
-            let existing = AIConfig.load()
-            if incomingAI.fetchedModels.isEmpty {
-                incomingAI.fetchedModels = existing.fetchedModels
-            }
-            if incomingAI.profiles.isEmpty {
-                incomingAI.profiles = existing.profiles
-            } else if !existing.profiles.isEmpty {
-                var merged = incomingAI.profiles
-                let incomingIDs = Set(merged.map(\.id))
-                for p in existing.profiles where !incomingIDs.contains(p.id) {
-                    merged.append(p)
-                }
-                incomingAI.profiles = merged
-            }
-            if incomingAI.save() { importedParts.append("AI配置") } else { failedParts.append("AI配置") }
+        if let incomingAI {
+            let merged = mergeIncomingAI(incomingAI, existing: AIConfig.load())
+            if merged.save() { importedParts.append("AI配置") } else { failedParts.append("AI配置") }
         }
         if var incomingTheme {
             var imageReady = true
@@ -387,6 +431,13 @@ public enum SideloadConfigBridge {
         }
         if let incomingSettings {
             if incomingSettings.save() { importedParts.append("设置") } else { failedParts.append("设置") }
+            // App 清除过统计或用量：键盘也删掉清除时刻之前的数据，之后带回的才是新数据
+            if let cutoff = incomingSettings.typingStatsClearedBefore {
+                TypingStatsStore.shared.clear(before: cutoff)
+            }
+            if let cutoff = incomingSettings.aiUsageClearedBefore {
+                AIUsageLedgerStore.clear(before: cutoff)
+            }
         }
         if let incomingCards {
             var merged = PersonalFillCardStore.load()

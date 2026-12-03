@@ -25,6 +25,22 @@ struct LingxiApp: App {
                         } else {
                             appState.globalErrorMessage = "回执已过期或不属于当前配置，请重新传递。"
                         }
+                    case "keyboard-data":
+                        // 小回执直接在地址里；大回执需要用户在 App 里点系统粘贴按钮，不偷偷读取剪贴板
+                        if let token = KeyboardDataReceipt.token(from: url) {
+                            let result = appState.importKeyboardText(token)
+                            if result.ok {
+                                appState.globalToastMessage = result.message
+                            } else {
+                                appState.globalErrorMessage = result.message
+                            }
+                            appState.showTypingStats = result.ok
+                        } else {
+                            appState.showKeyboardDataImport = true
+                        }
+                    case "typing-stats":
+                        appState.refreshAll()
+                        appState.showTypingStats = true
                     case "auth-callback":
                         Task {
                             // 从浏览器回到 App 完成登录：成功或失败都要告诉用户，不能悄无声息
@@ -38,6 +54,7 @@ struct LingxiApp: App {
                             }
                         }
                     case "ai-settings":
+                        appState.revealAIServices = true
                         appState.requestedTab = 2
                     case "permissions":
                         appState.showPermissionsCenter = true

@@ -28,20 +28,25 @@ extension UIColor {
     }
 }
 
-/// 灵犀 v2 统一设计系统——minimax 风格「极简白」。
+/// 灵犀 v2 统一设计系统——minimax 风格「极简白」与 Apple HIG 暗色三层高程。
 /// `DESIGN.md` 是人读说明。
 ///
-/// 色板全部是动态色：亮色为极简白，暗色为同构的「墨玉」层（深底 + 提亮文字）。
+/// 色板全部是动态色：亮色为极简白（page #F4F5F7 → card/canvas #FFFFFF → inset surface #F4F5F7），
+/// 暗色为标准三层深邃墨玉（page #000000 → card/canvas #1C1C1E → inset surface #2C2C2E）。
 /// 键盘扩展不引用本枚举（只用 `KeyboardTheme`），所以暗色映射不会把键盘卡面变黑。
 enum Design {
     enum Palette {
-        static let canvas = dynamic(light: "#FFFFFF", dark: "#161618")
-        static let canvasTop = dynamic(light: "#FFFFFF", dark: "#161618")
-        static let canvasBottom = dynamic(light: "#FFFFFF", dark: "#161618")
-        static let surface = dynamic(light: "#F4F5F7", dark: "#222226")
-        static let surfaceSoft = dynamic(light: "#ECEEF2", dark: "#1D1D21")
-        static let hairline = dynamic(light: "#E8EAEE", dark: "#2C2C31")
-        static let hairlineSoft = dynamic(light: "#F0F1F4", dark: "#252529")
+        /// 页面最底层分组底色（所有 5 个主 Tab 与分组滚动页统一使用）
+        static let page = dynamic(light: "#F4F5F7", dark: "#000000")
+        /// 一级悬浮卡片底色（LXCard / LXGroupCard）
+        static let canvas = dynamic(light: "#FFFFFF", dark: "#1C1C1E")
+        static let canvasTop = dynamic(light: "#FFFFFF", dark: "#1C1C1E")
+        static let canvasBottom = dynamic(light: "#FFFFFF", dark: "#1C1C1E")
+        /// 卡片内部次级控件 / 输入框 / 胶囊底色
+        static let surface = dynamic(light: "#F4F5F7", dark: "#2C2C2E")
+        static let surfaceSoft = dynamic(light: "#ECEEF2", dark: "#3A3A3C")
+        static let hairline = dynamic(light: "#E6E8ED", dark: "#38383A")
+        static let hairlineSoft = dynamic(light: "#F0F1F4", dark: "#2C2C2E")
         static let ink = dynamic(light: "#111214", dark: "#F5F5F7")
         static let inkStrong = dynamic(light: "#000000", dark: "#FFFFFF")
         static let charcoal = dynamic(light: "#1F2328", dark: "#E5E5EA")
@@ -99,14 +104,5 @@ enum Design {
         static let lg: CGFloat = 20
         static let xl: CGFloat = 24
         static let xxl: CGFloat = 32
-    }
-
-    enum Typography {
-        enum SwiftUIFont {
-            static let h3 = Font.system(size: 15, weight: .semibold)
-            static let body = Font.system(size: 13.5, weight: .regular)
-            static let label = Font.system(size: 12.5, weight: .semibold)
-            static let caption = Font.system(size: 11.5, weight: .regular)
-        }
     }
 }

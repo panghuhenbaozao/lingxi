@@ -224,3 +224,15 @@ CREATE TABLE IF NOT EXISTS passkey_challenges (
     challenge   TEXT NOT NULL,
     expires_at  INTEGER NOT NULL           -- 5 分钟内有效，一次性消费后立即删除
 );
+
+-- 13. M4 词库社区 TSV 词包订阅仓库（持久化存储，避免服务重启丢失社区贡献词包）
+CREATE TABLE IF NOT EXISTS community_lexicons (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    category    TEXT NOT NULL DEFAULT '社区专题',
+    author      TEXT NOT NULL DEFAULT 'Community',
+    version     TEXT NOT NULL DEFAULT '1.0.0',
+    description TEXT NOT NULL DEFAULT '',
+    tsv         TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);

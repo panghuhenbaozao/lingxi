@@ -62,12 +62,30 @@ enum ScreenshotOCRService {
     }
 
     private static func normalizedCGImage(from image: UIImage) -> CGImage? {
-        if image.imageOrientation == .up, let cg = image.cgImage {
-            return cg
+        let maxSide: CGFloat = 1600
+        let pixelWidth: CGFloat
+        let pixelHeight: CGFloat
+        if let cg = image.cgImage {
+            let rotated = image.imageOrientation == .left || image.imageOrientation == .right
+                || image.imageOrientation == .leftMirrored || image.imageOrientation == .rightMirrored
+            pixelWidth = CGFloat(rotated ? cg.height : cg.width)
+            pixelHeight = CGFloat(rotated ? cg.width : cg.height)
+            if image.imageOrientation == .up && max(pixelWidth, pixelHeight) <= maxSide {
+                return cg
+            }
+        } else {
+            pixelWidth = max(1, image.size.width * image.scale)
+            pixelHeight = max(1, image.size.height * image.scale)
         }
-        let renderer = UIGraphicsImageRenderer(size: image.size)
+        let longest = max(pixelWidth, pixelHeight)
+        let ratio = longest > maxSide ? (maxSide / longest) : 1.0
+        let targetSize = CGSize(width: max(1, floor(pixelWidth * ratio)), height: max(1, floor(pixelHeight * ratio)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let rendered = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
         return rendered.cgImage
     }

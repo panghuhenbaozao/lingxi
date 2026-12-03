@@ -36,15 +36,29 @@ struct WritingEditorView: View {
                     .frame(minHeight: 300).accessibilityLabel("文稿正文")
                 Text("\(model.draft.text.count) / \(WritingLibrary.maxTextChars) 字 · \(model.saveStatus)")
                     .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button("粘贴") {
-                        if let text = ConcealedPasteboard.readNonConcealedStringForUserPaste() { model.edit(text: text) }
-                        else { message = "剪贴板为空或受隐私保护" }
+                HStack(spacing: 12) {
+                    Button(model.draft.text.isEmpty ? "粘贴" : "追加粘贴") {
+                        if let text = ConcealedPasteboard.readNonConcealedStringForUserPaste() {
+                            let merged = model.draft.text.isEmpty ? text : (model.draft.text + "\n" + text)
+                            model.edit(text: merged)
+                            message = model.draft.text.isEmpty ? "已粘贴" : "已追加到文末"
+                        } else {
+                            message = "剪贴板为空或受隐私保护"
+                        }
                     }
+                    .buttonStyle(.borderless)
                     Spacer()
-                    Button("复制正文") { UIPasteboard.general.string = model.draft.text; message = "已复制正文" }
+                    Button("复制正文") {
+                        UIPasteboard.general.string = model.draft.text
+                        message = "已复制正文"
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.draft.text.isEmpty)
                     Spacer()
-                    Button("保存") { _ = model.flush() }
+                    Button("保存") {
+                        if model.flush() { message = "已保存" }
+                    }
+                    .buttonStyle(.borderless)
                 }
             } header: { Text("正文") } footer: { Text("自动保存在本机，不受键盘临时草稿过期清理影响。关闭前会再次保存。") }
 

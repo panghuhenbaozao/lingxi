@@ -89,8 +89,19 @@ struct ThemeStudioView: View {
             ScrollView {
                 VStack(spacing: Design.Spacing.md) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("外观预览").font(.headline)
+                        HStack {
+                            Text("外观预览").font(.headline)
+                            Spacer()
+                            Button {
+                                previewDarkOverride = !previewIsDark
+                            } label: {
+                                Label(previewIsDark ? "深色" : "浅色", systemImage: previewIsDark ? "moon.fill" : "sun.max.fill")
+                            }
+                            .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                            .disabled(appState.theme.appearanceMode != .followSystem)
+                        }
                         previewCard
+                        quickTactileControls
                         Text("这是外观示意。实际布局与手感，请完成配置交接后切到灵犀键盘试打。")
                             .font(.footnote)
                             .foregroundStyle(Color(Design.Palette.stone))
@@ -106,8 +117,14 @@ struct ThemeStudioView: View {
                 .padding(.top, Design.Spacing.xs)
                 .padding(.bottom, Design.Spacing.xxl)
             }
-            .background(Color(.systemGroupedBackground))
+            .background(Color(Design.Palette.page))
             .navigationTitle("外观")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    AccountToolbarButton()
+                }
+            }
+
             .lxToast($bridgeToast)
             .confirmationDialog("恢复默认外观？", isPresented: $showResetConfirm, titleVisibility: .visible) {
                 Button("恢复默认", role: .destructive) {
@@ -211,6 +228,37 @@ struct ThemeStudioView: View {
     }
 
     // MARK: - 2. 精简实时键盘预览卡
+
+    private var quickTactileControls: some View {
+        HStack(spacing: 8) {
+            ForEach([("方润", 5.0), ("经典", 7.0), ("圆润", 11.0)], id: \.0) { label, rad in
+                let active = abs(appState.theme.keyCornerRadius - rad) < 1.2
+                Button("圆角·\(label)") {
+                    appState.theme.keyCornerRadius = rad
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(active ? Color.white : Color(Design.Palette.ink))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(active ? Color(Design.Palette.accent) : Color(Design.Palette.canvas), in: Capsule())
+                .overlay(Capsule().stroke(active ? Color.clear : Color(Design.Palette.hairline), lineWidth: 0.5))
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 4)
+            Button {
+                appState.theme.boldKeyLabel.toggle()
+            } label: {
+                Label("粗体键帽", systemImage: appState.theme.boldKeyLabel ? "bold.circle.fill" : "bold")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appState.theme.boldKeyLabel ? Color.white : Color(Design.Palette.ink))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(appState.theme.boldKeyLabel ? Color(Design.Palette.accent) : Color(Design.Palette.canvas), in: Capsule())
+                    .overlay(Capsule().stroke(appState.theme.boldKeyLabel ? Color.clear : Color(Design.Palette.hairline), lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+        }
+    }
 
     private var previewCard: some View {
         let preset = activePreset

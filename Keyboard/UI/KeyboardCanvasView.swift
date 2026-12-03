@@ -94,6 +94,9 @@ final class KeyboardCanvasView: UIView {
         let keySpacingScale: Double
         let elderCareModeEnabled: Bool
         let themeID: String
+        let themeCustomization: ThemeCustomization?
+        let customSwipeUpMap: [String: String]
+        let customSwipeDownMap: [String: String]
     }
 
     private var keys: [KeyModel] = []
@@ -298,7 +301,10 @@ final class KeyboardCanvasView: UIView {
             showNumberRow: settings.showNumberRow,
             keySpacingScale: settings.keySpacingScale,
             elderCareModeEnabled: settings.elderCareModeEnabled,
-            themeID: theme?.preset.id ?? ""
+            themeID: theme?.preset.id ?? "",
+            themeCustomization: theme?.customization,
+            customSwipeUpMap: settings.customSwipeUpMap,
+            customSwipeDownMap: settings.customSwipeDownMap
         )
 
         let geometryChanged = (sig != lastLayoutSignature)
@@ -736,7 +742,7 @@ final class KeyboardCanvasView: UIView {
                         cancelLongPress(for: touch)
                         activeTouches[touch] = track
                         let anchorInHost = keysContainer.convert(key.rect, to: self)
-                        popupView.showSingle(text: sec, anchorRect: anchorInHost, in: bounds)
+                        popupView.showSingle(text: KeyboardSwipeCommand.keycapBadge(for: sec), anchorRect: anchorInHost, in: bounds)
                     }
                 } else if settings.swipeDownForPunctuation, let down = downPunct, dy >= 20, abs(dy) > abs(dx) * 0.75 {
                     if !track.flickedDown {
@@ -745,7 +751,7 @@ final class KeyboardCanvasView: UIView {
                         cancelLongPress(for: touch)
                         activeTouches[touch] = track
                         let anchorInHost = keysContainer.convert(key.rect, to: self)
-                        popupView.showSingle(text: down, anchorRect: anchorInHost, in: bounds)
+                        popupView.showSingle(text: KeyboardSwipeCommand.keycapBadge(for: down), anchorRect: anchorInHost, in: bounds)
                     }
                 }
 
@@ -1331,15 +1337,15 @@ private final class KeyCapView: UIView {
             if showHints, let secondary {
                 secondaryLabel.text = KeyboardSwipeCommand.keycapBadge(for: secondary)
                 secondaryLabel.textColor = KeyboardSwipeCommand.parse(secondary) != nil
-                    ? theme.candidateHighlight.withAlphaComponent(0.74)
-                    : theme.keyHintText.withAlphaComponent(0.48)
+                    ? theme.candidateHighlight.withAlphaComponent(0.84)
+                    : theme.keyHintText.withAlphaComponent(0.70)
                 secondaryLabel.isHidden = false
             }
             if showDownHints, let downPunct {
                 downHintLabel.text = KeyboardSwipeCommand.keycapBadge(for: downPunct)
                 downHintLabel.textColor = KeyboardSwipeCommand.parse(downPunct) != nil
-                    ? theme.candidateHighlight.withAlphaComponent(0.74)
-                    : theme.keyHintText.withAlphaComponent(0.44)
+                    ? theme.candidateHighlight.withAlphaComponent(0.84)
+                    : theme.keyHintText.withAlphaComponent(0.70)
                 downHintLabel.isHidden = false
             }
             if !isEnglishMode && showHints {

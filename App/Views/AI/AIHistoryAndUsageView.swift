@@ -91,13 +91,6 @@ struct AIHistoryAndUsageView: View {
         let entries = appState.aiUsageLedger
         let timed = entries.filter { $0.ttftMs > 0 }
         let avgTTFT = timed.isEmpty ? 0 : timed.reduce(0) { $0 + $1.ttftMs } / timed.count
-        let totalOut = entries.reduce(0) { $0 + $1.outputChars }
-        let totalTokens = entries.reduce(0) { $0 + $1.totalReportedTokens }
-        let totalReasoningTokens = entries.reduce(0) { $0 + ($1.reasoningTokens ?? 0) }
-        let estUSD = AICostEstimator.totalEstimatedUSD(for: entries)
-        let monthUSD = AICostEstimator.currentMonthEstimatedUSD(for: entries)
-        let monthCNY = monthUSD * 7.25
-        let budgetCNY = appState.aiConfig.monthlyBudgetCNY
         let dailyBuckets = computeLast7Days(from: entries)
         let sortedCalls = entries.sorted { $0.timestamp > $1.timestamp }
         let displayedCalls = showAllLedger ? sortedCalls : Array(sortedCalls.prefix(10))
@@ -106,85 +99,25 @@ struct AIHistoryAndUsageView: View {
 
         return List {
             Section {
-                VStack(spacing: 12) {
-                    HStack(spacing: 12) {
-                        statTile(title: "累计调用", value: "\(entries.count)", unit: "次", icon: "bolt.fill")
-                        statTile(title: "平均首字", value: avgTTFT > 0 ? "\(avgTTFT)" : "--", unit: "ms", icon: "timer")
-                    }
-                    HStack(spacing: 12) {
-                        if totalTokens > 0 {
-                            statTile(title: "实测 Token", value: formatCompactNumber(totalTokens), unit: "tok", icon: "cpu")
-                        } else {
-                            statTile(title: "累计生成", value: totalOut.formatted(), unit: "字", icon: "text.alignleft")
-                        }
-                        statTile(title: "参考估算费用", value: AICostEstimator.formatCNY(estUSD), unit: "≈省\(max(0, totalOut / 38))分", icon: "yensign.circle")
-                    }
+                // 总数来自 400 天按天汇总；下面的明细与延迟排行只覆盖最近 500 次调用
+                let calendar = TypingStatsDayKey.calendar(.current)
+                let month = calendar.dateInterval(of: .month, for: Date()) ?? DateInterval(start: Date(), duration: 0)
+                let monthTotals = appState.aiUsage.totals(in: month, calendar: calendar)
+                HStack(spacing: 12) {
+                    statTile(title: "本月调用", value: "\(monthTotals.calls)", unit: "次", icon: "bolt.fill")
+                    statTile(title: "本月参考费用", value: AICostEstimator.formatCNY(monthTotals.costUSD), unit: "", icon: "yensign.circle")
                 }
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
-
-                if totalTokens > 0 || totalOut > 0 {
-                    LXFlowLayout(spacing: 8, lineSpacing: 6) {
-                        LXTag(text: "生成 \(totalOut.formatted()) 字")
-                        if totalReasoningTokens > 0 {
-                            LXTag(text: "思考 \(formatCompactNumber(totalReasoningTokens)) tok", tint: Color(Design.Palette.accent), filled: true)
-                        }
-                        if estUSD > 0 {
-                            LXTag(text: String(format: "约 $%.4f", estUSD))
-                        }
-                        LXTag(text: "本月估算 \(AICostEstimator.formatCNY(monthUSD))")
-                    }
-                    .padding(.vertical, 2)
+                NavigationLink {
+                    AIUsageDashboardView()
+                } label: {
+                    Label("按服务、模型、任务查看用量、预算和余额", systemImage: "chart.pie")
                 }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("本月费用预算提醒")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(Color(Design.Palette.ink))
-                        Spacer()
-                        Text(budgetCNY > 0 ? "\(AICostEstimator.formatCNY(monthUSD)) / ¥\(Int(budgetCNY))" : "不限")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(
-                                budgetCNY > 0 && monthCNY >= budgetCNY
-                                    ? Color(Design.Palette.error)
-                                    : (budgetCNY > 0 && monthCNY >= budgetCNY * 0.8 ? Color(Design.Palette.warning) : Color(Design.Palette.stone))
-                            )
-                    }
-                    if budgetCNY > 0 {
-                        let ratio = min(1.0, monthCNY / budgetCNY)
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color(Design.Palette.surface))
-                                Capsule()
-                                    .fill(monthCNY >= budgetCNY ? Color(Design.Palette.error) : (monthCNY >= budgetCNY * 0.8 ? Color(Design.Palette.warning) : Color(Design.Palette.accent)))
-                                    .frame(width: max(4, geo.size.width * ratio))
-                            }
-                        }
-                        .frame(height: 6)
-                    }
-                    LXFlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach([0.0, 15.0, 30.0, 50.0, 100.0], id: \.self) { cap in
-                            let selected = abs(budgetCNY - cap) < 0.5
-                            Button(cap == 0 ? "不限" : "¥\(Int(cap))") {
-                                appState.aiConfig.monthlyBudgetCNY = cap
-                                feedback = cap == 0 ? "已关闭月度预算提醒" : "已设本月预算提醒 ¥\(Int(cap))"
-                            }
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .foregroundStyle(selected ? Color(Design.Palette.canvas) : Color(Design.Palette.ink))
-                            .background(selected ? Color(Design.Palette.ink) : Color(Design.Palette.surface), in: Capsule())
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
             } header: {
-                Text("用量与成本概览")
+                Text("用量")
             } footer: {
-                Text("参考费用按各主流模型公开单价估算，Ollama 本地模型计 ¥0；节省时间按手打每分钟约 38 字估算。")
+                Text("参考费用按公开单价估算，以服务商账单为准。下面的调用明细和性能排行只保留最近 500 次；平均首字 \(avgTTFT > 0 ? "\(avgTTFT) ms" : "暂无")。")
             }
 
             if entries.count > 0 {
@@ -312,6 +245,7 @@ struct AIHistoryAndUsageView: View {
         }
         .onAppear {
             recentHistory = AIRecentHistoryStore.load()
+            appState.reloadAIUsage()
         }
         .confirmationDialog("清空用量账本？", isPresented: $confirmClearLedger, titleVisibility: .visible) {
             Button("清空", role: .destructive) {
@@ -484,8 +418,8 @@ struct AIHistoryAndUsageView: View {
                 .buttonStyle(LXCapsuleButtonStyle(prominent: false))
 
                 Button {
-                    appState.addQuickPhrase(title: String(item.title.prefix(8)), content: item.output, category: "AI收藏")
-                    feedback = "已存为快捷短语"
+                    let saved = appState.addQuickPhrase(title: String(item.title.prefix(8)), content: item.output, category: "AI收藏")
+                    feedback = saved ? "已存为快捷短语" : "保存失败，请重试"
                 } label: {
                     Label("存短语", systemImage: "text.badge.plus")
                 }

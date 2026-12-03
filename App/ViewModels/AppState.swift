@@ -46,6 +46,14 @@ final class AppState: ObservableObject {
     @Published var aiConfig: AIConfig {
         didSet {
             guard !isRefreshingState, aiConfig != oldValue else { return }
+            // 直接改了当前模型等字段时，先写回当前服务，界面和磁盘保持一致
+            var synced = aiConfig
+            synced.syncActiveServiceFromWorkingCopy()
+            if synced != aiConfig {
+                isRefreshingState = true
+                aiConfig = synced
+                isRefreshingState = false
+            }
             guard aiConfig.save() else {
                 isRefreshingState = true
                 aiConfig = oldValue
@@ -74,6 +82,14 @@ final class AppState: ObservableObject {
     @Published var isFetchingAIModels: Bool = false
     @Published var isCloningStyleDNA: Bool = false
     @Published var aiUsageLedger: [AIUsageLedgerEntry] = []
+    /// 最近 500 条明细 + 400 天按来源汇总；用量页、预算和统计页都读这一份
+    @Published var aiUsage = AIUsageSnapshot()
+    /// 隔离沙盒下键盘数据最近一次带回的时间
+    @Published var keyboardDataImport = KeyboardDataImportState.load()
+    /// 带回的数据显示键盘正在用另一个服务时，询问 App 要不要也切换；不自动切换
+    @Published var keyboardServiceSuggestion: KeyboardServiceSuggestion? = nil
+    @Published var showKeyboardDataImport: Bool = false
+    @Published var showTypingStats: Bool = false
     @Published var secureVaultItems: [SecureVaultItem] = []
     /// true 仅表示已真实连接云端账号（排除本机离线档案）
     @Published var isCloudAuthenticated: Bool = false
@@ -106,6 +122,11 @@ final class AppState: ObservableObject {
     @Published var typingStatsSummary: TypingStatsStore.Summary = TypingStatsStore.shared.summary()
     @Published var customBgPreview: UIImage?
     @Published var userAvatarImage: UIImage?
+    /// 各 Tab 右上角头像打开的账号页
+    @Published var showAccountSheet: Bool = false
+    @Published var revealAIServices: Bool = false
+    /// 各服务最近一次测试结果（只在 App 内保存）
+    @Published var aiServiceHealth: [String: AIServiceHealthRecord] = AIServiceHealthStore.load()
 
     /// 键盘已通过心跳回传确认「允许完全访问」处于开启状态
     var isKeyboardFullAccessConfirmed: Bool {
@@ -126,6 +147,7 @@ final class AppState: ObservableObject {
     private var settingsDarwinObserver: AppGroupNotifications.Observer?
     private var statsDarwinObserver: AppGroupNotifications.Observer?
     private var permissionsDarwinObserver: AppGroupNotifications.Observer?
+    private var aiConfigDarwinObserver: AppGroupNotifications.Observer?
 
     init() {
         var recoveryError: String?
@@ -165,7 +187,81 @@ final class AppState: ObservableObject {
                 self?.isKeyboardEnabled = self?.checkKeyboardEnabled() ?? false
             }
         }
+        aiConfigDarwinObserver = AppGroupNotifications.Observer(name: AppGroupNotifications.aiConfigChanged) { [weak self] in
+            Task { @MainActor in
+                self?.reloadAIConfigFromDisk()
+            }
+        }
     }
+
+    // MARK: - AI 服务
+
+    /// 共享目录下键盘切换了服务，或快捷指令改了配置：读盘后静默更新，不再反写
+    func reloadAIConfigFromDisk() {
+        let disk = AIConfig.load()
+        guard disk != aiConfig else { return }
+        isRefreshingState = true
+        aiConfig = disk
+        isRefreshingState = false
+    }
+
+    /// 整体提交一份新配置；返回 false 表示写盘失败、已恢复原值
+    @discardableResult
+    func commitAIConfig(_ newValue: AIConfig) -> Bool {
+        guard newValue != aiConfig else { return true }
+        var expected = newValue
+        expected.syncActiveServiceFromWorkingCopy()
+        aiConfig = newValue
+        return aiConfig == expected
+    }
+
+    @discardableResult
+    func switchAIService(to route: AIRoute) -> Bool {
+        var updated = aiConfig
+        updated.syncActiveServiceFromWorkingCopy()
+        guard updated.activateService(id: route.serviceID) else { return false }
+        if !route.model.isEmpty { updated.setActiveModel(route.model) }
+        return commitAIConfig(updated)
+    }
+
+    @discardableResult
+    func deleteAIService(id: String) -> Bool {
+        var updated = aiConfig
+        guard updated.deleteService(id: id), commitAIConfig(updated) else { return false }
+        AIServiceHealthStore.remove(serviceID: id)
+        aiServiceHealth = AIServiceHealthStore.load()
+        return true
+    }
+
+    /// 用编辑中的服务（可能还没保存）拉取模型列表，不改动当前配置
+    func fetchModels(for service: AIProviderProfile) async throws -> [AIModelInfo] {
+        var probe = aiConfig
+        probe.activateProfile(service)
+        return try await AIClient(timeout: 35).fetchModels(config: probe)
+    }
+
+    /// 只用这一个 Key 测试服务；结果按服务和 Key 记下
+    @discardableResult
+    func testAIService(_ service: AIProviderProfile, key: String) async -> AIServiceHealthRecord {
+        var probe = aiConfig
+        var single = service
+        single.setAPIKeys(key.isEmpty ? [] : [key])
+        probe.activateProfile(single)
+        let start = Date()
+        var result: AIServiceHealthRecord
+        do {
+            _ = try await AIClient(timeout: 30).testConnection(config: probe)
+            result = AIServiceHealthRecord(checkedAt: Date(), ok: true, latencyMs: Int(Date().timeIntervalSince(start) * 1000), message: "可用")
+        } catch {
+            result = AIServiceHealthRecord(checkedAt: Date(), ok: false, latencyMs: 0, message: AIServiceErrorText.reason(for: error))
+        }
+        result.connectionID = AIServiceHealthStore.connectionID(for: service)
+        guard !Task.isCancelled else { return result }
+        AIServiceHealthStore.record(result, serviceID: service.id, key: key)
+        aiServiceHealth = AIServiceHealthStore.load()
+        return result
+    }
+
 
     func reloadTypingStatsSummary() {
         TypingStatsStore.shared.reloadFromDisk()
@@ -191,9 +287,17 @@ final class AppState: ObservableObject {
         return true
     }
 
+    func reloadAIUsage() {
+        let snapshot = AIUsageLedgerStore.snapshot()
+        aiUsage = snapshot
+        aiUsageLedger = snapshot.entries
+    }
+
     /// 响应键盘扩展发出的 Darwin 跨进程变更通知或切 Tab 时静默拉平 App 与键盘的外观/设置/字数状态，绝不反向覆盖写盘。
     func reloadSharedThemeAndSettingsIfNeeded() {
         configTransferState = KeyboardConfigTransfer.load()
+        reloadAIConfigFromDisk()
+        reloadAIUsage()
         let diskSettings = LingxiSettings.load(force: true)
         let diskTheme = ThemeCustomization.load(force: true)
         reloadTypingStatsSummary()
@@ -233,7 +337,9 @@ final class AppState: ObservableObject {
         customWords = CustomWordStore.load(force: true)
         userWords = lexicon.allEntries(limit: 250)
         secureVaultItems = SecureSnippetVault.loadAll()
-        aiUsageLedger = AIUsageLedgerStore.load()
+        aiUsage = AIUsageLedgerStore.snapshot()
+        aiUsageLedger = aiUsage.entries
+        keyboardDataImport = KeyboardDataImportState.load()
         isKeyboardEnabled = checkKeyboardEnabled()
         keyboardHeartbeat = KeyboardPermissionHeartbeat.load()
         configTransferState = KeyboardConfigTransfer.load()
@@ -246,6 +352,7 @@ final class AppState: ObservableObject {
     func scheduleAutoSyncIfNeeded() {
         let relayCfg = ClipboardRelayConfig.load()
         guard !isRefreshingState,
+              !settings.incognitoModeEnabled,
               cloudConfig.autoSyncEnabled,
               relayCfg.syncTransportMode != .localNoop else {
             return
@@ -257,17 +364,26 @@ final class AppState: ObservableObject {
         autoSyncTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled, let self else { return }
+            var pulledOrApplied = false
             if relayCfg.syncTransportMode == .lan {
-                _ = try? await LANSyncService.shared.performPeerSync(
+                if let report = try? await LANSyncService.shared.performPeerSync(
                     peerHost: relayCfg.lanPeerHost,
                     peerPort: UInt16(relayCfg.lanPort),
                     pairCode: relayCfg.pairCode
-                )
+                ) {
+                    pulledOrApplied = report.pulled > 0 || report.applied > 0
+                }
             } else {
-                _ = try? await CloudBackendClient.shared.syncAllImportantDataAndHabits()
+                if let report = try? await CloudBackendClient.shared.syncAllImportantDataAndHabits() {
+                    pulledOrApplied = report.pulled > 0 || report.applied > 0
+                }
             }
-            self.habitProfile = TypingHabitTracker.shared.currentProfile()
-            self.cloudConfig = CloudBackendConfig.load()
+            if pulledOrApplied {
+                self.refreshAll()
+            } else {
+                self.habitProfile = TypingHabitTracker.shared.currentProfile()
+                self.cloudConfig = CloudBackendConfig.load()
+            }
         }
     }
 
@@ -461,16 +577,24 @@ final class AppState: ObservableObject {
     func addCustomWord(code: String, word: String) {
         CustomWordStore.add(code: code, word: word)
         customWords = CustomWordStore.load(force: true)
+        refreshConfigurationDeliveryStatus()
+        scheduleAutoSyncIfNeeded()
     }
 
     func deleteCustomWord(id: UUID) {
         CustomWordStore.delete(id: id)
         customWords = CustomWordStore.load(force: true)
+        refreshConfigurationDeliveryStatus()
+        scheduleAutoSyncIfNeeded()
     }
 
     func importCustomWordsTSV(_ text: String) -> Int {
         let count = CustomWordStore.importTSV(text)
         customWords = CustomWordStore.load(force: true)
+        if count > 0 {
+            refreshConfigurationDeliveryStatus()
+            scheduleAutoSyncIfNeeded()
+        }
         return count
     }
 
@@ -554,9 +678,88 @@ final class AppState: ObservableObject {
         aiConfig.contextCards.removeAll { $0.id == id }
     }
 
+    /// 清除 AI 用量。清除时刻随下一次配置交接带给键盘，键盘之前的用量不会再被带回。
     func clearAIUsageLedger() {
-        AIUsageLedgerStore.clear()
-        aiUsageLedger = []
+        let now = Date()
+        guard AIUsageLedgerStore.clear(at: now) else {
+            globalErrorMessage = "用量没有清除，请检查可用空间后重试。"
+            return
+        }
+        if settings.aiUsageClearedBefore.map({ now > $0 }) ?? true { settings.aiUsageClearedBefore = now }
+        aiUsage = AIUsageLedgerStore.snapshot()
+        aiUsageLedger = aiUsage.entries
+    }
+
+    /// 清除打字统计；cutoff 为空时全部清除，否则清除所选日期零点之前的数据。
+    @discardableResult
+    func clearTypingStatistics(before cutoff: Date? = nil) -> Bool {
+        let now = Date()
+        let ok = cutoff.map { TypingStatsStore.shared.clear(before: $0, now: now) }
+            ?? TypingStatsStore.shared.clearAll(at: now)
+        guard ok else { return false }
+        let mark = min(cutoff ?? now, now)
+        if settings.typingStatsClearedBefore.map({ mark > $0 }) ?? true { settings.typingStatsClearedBefore = mark }
+        reloadTypingStatsSummary()
+        return true
+    }
+
+    /// 导入键盘带回的数据。统计和用量按日期或 id 合并，同一份回执导入多次不会翻倍。
+    @discardableResult
+    func importKeyboardData(_ payload: KeyboardDataReceipt.Payload) -> (ok: Bool, message: String) {
+        var imported: [String] = []
+        var failed: [String] = []
+        var confirmed = false
+        if let receipt = payload.configurationReceipt, configTransferState.pending?.id == receipt.transferID {
+            confirmed = acceptKeyboardReceipt(receipt)
+        }
+        if let typing = payload.typing {
+            if TypingStatsStore.shared.merge(typing) { imported.append("打字统计") } else { failed.append("打字统计") }
+        }
+        if let usage = payload.usage {
+            if AIUsageLedgerStore.merge(usage) { imported.append("AI 用量") } else { failed.append("AI 用量") }
+        }
+        if failed.isEmpty, !imported.isEmpty {
+            KeyboardDataImportState.record(keyboardDataAt: payload.createdAt)
+        }
+        keyboardDataImport = KeyboardDataImportState.load()
+        reloadTypingStatsSummary()
+        aiUsage = AIUsageLedgerStore.snapshot()
+        aiUsageLedger = aiUsage.entries
+        if let id = payload.activeServiceID, id != aiConfig.activeProfileID, let service = aiConfig.service(id: id) {
+            keyboardServiceSuggestion = KeyboardServiceSuggestion(serviceID: id, serviceName: service.name,
+                                                                  model: payload.activeModel)
+        }
+        guard failed.isEmpty else {
+            let done = imported.isEmpty ? "" : "已带回" + imported.joined(separator: "、") + "；"
+            return (false, done + failed.joined(separator: "、") + "没有保存，请检查可用空间后重新带回。")
+        }
+        guard !imported.isEmpty else {
+            return (confirmed, confirmed ? "键盘已确认接收本批配置。" : "这份回执里没有统计数据。")
+        }
+        return (true, "已带回" + imported.joined(separator: "、") + (confirmed ? "，并确认键盘已接收本批配置。" : "。"))
+    }
+
+    /// 系统粘贴按钮收到的文本：可能是键盘数据，也可能是旧的配置接收回执。
+    func importKeyboardText(_ text: String) -> (ok: Bool, message: String) {
+        if let payload = KeyboardDataReceipt.decode(text) { return importKeyboardData(payload) }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(KeyboardDataReceipt.prefix) {
+            return (false, "键盘数据已过期或无法识别。请在键盘快捷设置里重新点「带回 App」。")
+        }
+        if let receipt = KeyboardConfigTransfer.decodeReceipt(trimmed) {
+            return acceptKeyboardReceipt(receipt)
+                ? (true, "键盘已确认接收本批配置。")
+                : (false, "回执已过期或不属于当前配置，请重新传递。")
+        }
+        return (false, "粘贴的内容不是灵犀键盘回执。")
+    }
+
+    func acceptKeyboardServiceSuggestion(_ suggestion: KeyboardServiceSuggestion) {
+        keyboardServiceSuggestion = nil
+        let model = suggestion.model ?? ""
+        if !switchAIService(to: AIRoute(serviceID: suggestion.serviceID, model: model)) {
+            globalErrorMessage = "没有切换：这个服务已被删除或保存失败。"
+        }
     }
 
     // MARK: - 本地 Face ID 加密保险箱（绝不上云）
@@ -752,6 +955,10 @@ final class AppState: ObservableObject {
             }
         }
         quickPhrases = QuickPhraseStore.load()
+        if added > 0 {
+            refreshConfigurationDeliveryStatus()
+            scheduleAutoSyncIfNeeded()
+        }
         return added
     }
 
@@ -1035,4 +1242,12 @@ final class AppState: ObservableObject {
         lastObsidianOutcome = nil
         refreshCognitiveStats()
     }
+}
+
+/// 键盘正在使用的服务和 App 不同时的切换建议。
+struct KeyboardServiceSuggestion: Identifiable, Equatable {
+    let serviceID: String
+    let serviceName: String
+    let model: String?
+    var id: String { serviceID + "|" + (model ?? "") }
 }

@@ -21,6 +21,7 @@ struct AIWorkbenchSheet: View {
     @State private var threads: [AIWorkbenchThread] = []
     @State private var activeThreadID: String = ""
     @State private var showThreadsSheet = false
+    @State private var showThreadModelPicker = false
     @State private var draftInput = ""
     @State private var attachedPhotoItem: PhotosPickerItem?
     @State private var attachedImage: UIImage?
@@ -123,6 +124,22 @@ struct AIWorkbenchSheet: View {
         )
     }
 
+    private var activeThreadRoute: AIRoute? {
+        guard let index = activeThreadIndex else { return nil }
+        return threads[index].route
+    }
+
+    private var activeSkillRoute: AIRoute? {
+        guard selectedSkillID.hasPrefix("custom:") else { return nil }
+        let id = String(selectedSkillID.dropFirst("custom:".count))
+        return appState.aiConfig.customPrompts.first(where: { $0.id == id })?.route
+    }
+
+    private var chatFeatureTag: String {
+        if selectedSkillID.hasPrefix("builtin:") { return String(selectedSkillID.dropFirst("builtin:".count)) }
+        return selectedSkillID.hasPrefix("custom:") ? "custom_prompt" : "workbench_chat"
+    }
+
     private var effectiveChatConfig: AIConfig {
         var cfg = appState.aiConfig
         cfg.activeScenePersona = overrideScene
@@ -151,7 +168,7 @@ struct AIWorkbenchSheet: View {
                 .disabled(isRunning)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(Color(.systemGroupedBackground))
+                .background(Color(Design.Palette.page))
 
                 if tab == 0 {
                     chatWorkbenchBody
@@ -161,7 +178,7 @@ struct AIWorkbenchSheet: View {
                     arenaPKBody
                 }
             }
-            .background(Color(.systemGroupedBackground))
+            .background(Color(Design.Palette.page))
             .navigationTitle("灵犀 AI 工作台")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -172,7 +189,7 @@ struct AIWorkbenchSheet: View {
                         dismiss()
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     if tab == 0 {
                         Menu {
                             Button {
@@ -261,6 +278,21 @@ struct AIWorkbenchSheet: View {
                     onNewThread: { startNewThread() },
                     onNotify: { feedback = $0 }
                 )
+            }
+            .sheet(isPresented: $showThreadModelPicker) {
+                NavigationStack {
+                    AIRoutePickerList(config: appState.aiConfig, selection: activeThreadRoute) { route in
+                        if let index = activeThreadIndex {
+                            threads[index].route = route
+                            AIWorkbenchThreadsStore.save(threads)
+                        }
+                        showThreadModelPicker = false
+                    }
+                    .navigationTitle("这个对话的模型")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("取消") { showThreadModelPicker = false } }
+                    }
+                }
             }
             .onChange(of: attachedPhotoItem) { newItem in
                 guard let newItem else { return }
@@ -372,6 +404,20 @@ struct AIWorkbenchSheet: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 6)
+
+            Button { showThreadModelPicker = true } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: activeSkillRoute != nil ? "wand.and.stars" : "arrow.triangle.swap")
+                    Text(AITaskRouter.summary(for: activeSkillRoute ?? activeThreadRoute, in: appState.aiConfig))
+                        .lineLimit(2)
+                    if activeSkillRoute != nil {
+                        LXTag(text: "由技能指定", tint: Color(Design.Palette.accent), filled: true)
+                    } else {
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                    Spacer()
+                }.font(.footnote.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 6)
+            }.disabled(isRunning || activeSkillRoute != nil)
 
             // 技能条
             ScrollView(.horizontal, showsIndicators: false) {
@@ -668,7 +714,7 @@ struct AIWorkbenchSheet: View {
                         HStack(spacing: 6) {
                             LXTag(text: turn.skillTitle.isEmpty ? "AI" : turn.skillTitle, tint: Color(Design.Palette.accent), filled: true)
                             if !turn.model.isEmpty {
-                                Text(turn.model)
+                                Text((turn.serviceName.isEmpty ? "" : turn.serviceName + " · ") + turn.model)
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(Color(Design.Palette.stone))
                                     .lineLimit(1)
@@ -726,12 +772,12 @@ struct AIWorkbenchSheet: View {
                             .buttonStyle(LXCapsuleButtonStyle(prominent: false))
 
                             Button {
-                                appState.addQuickPhrase(
+                                let saved = appState.addQuickPhrase(
                                     title: String((turn.skillTitle.isEmpty ? "AI回复" : turn.skillTitle).prefix(8)),
                                     content: turn.content,
                                     category: "AI收藏"
                                 )
-                                feedback = "已存为快捷短语"
+                                feedback = saved ? "已存为快捷短语" : "保存失败，请重试"
                             } label: {
                                 Label("存短语", systemImage: "text.badge.plus")
                             }
@@ -799,6 +845,10 @@ struct AIWorkbenchSheet: View {
 
         let historySnapshot = Array(turns.suffix(12))
         let cfg = effectiveChatConfig
+        let requestRoute = activeSkillRoute ?? activeThreadRoute
+        let featureTag = chatFeatureTag
+        let trace = AIRouteTrace()
+        let visionResolution = AITaskRouter.resolve(config: cfg, task: .vision, preferDeep: false, override: requestRoute)
         isRunning = true
         streamingAnswer = ""
         streamingThought = ""
@@ -817,8 +867,8 @@ struct AIWorkbenchSheet: View {
             do {
                 if let img = pendingImage,
                    let jpeg = img.jpegData(compressionQuality: 0.78) {
-                    let visionModel = cfg.resolvedVisionModel()
-                    if ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: cfg.provider) {
+                    let visionModel = visionResolution.model ?? visionResolution.config.resolvedVisionModel()
+                    if ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: visionResolution.config.provider) {
                         usedModelName = visionModel
                         for try await ev in client.streamVisionEvents(
                             imageData: jpeg,
@@ -827,7 +877,9 @@ struct AIWorkbenchSheet: View {
                             systemInstruction: skill.systemPrompt,
                             config: cfg,
                             featureTag: "workbench_vision",
-                            thinkingOverride: cfg.thinkingMode
+                            thinkingOverride: cfg.thinkingMode,
+                            routeOverride: requestRoute,
+                            onRoute: { trace.record($0) }
                         ) {
                             if Task.isCancelled { break }
                             if firstMs == nil { firstMs = Int(Date().timeIntervalSince(start) * 1000) }
@@ -856,7 +908,9 @@ struct AIWorkbenchSheet: View {
                             config: cfg,
                             featureTag: "workbench_vision",
                             preferDeep: skill.preferDeep,
-                            allowMarkdown: true
+                            allowMarkdown: true,
+                            routeOverride: requestRoute,
+                            onRoute: { trace.record($0) }
                         ) {
                             if Task.isCancelled { break }
                             if firstMs == nil { firstMs = Int(Date().timeIntervalSince(start) * 1000) }
@@ -877,9 +931,11 @@ struct AIWorkbenchSheet: View {
                         turns: historySnapshot,
                         systemInstruction: skill.systemPrompt,
                         config: cfg,
-                        featureTag: "workbench_chat",
+                        featureTag: featureTag,
                         preferDeep: skill.preferDeep,
-                        allowMarkdown: true
+                        allowMarkdown: true,
+                            routeOverride: requestRoute,
+                            onRoute: { trace.record($0) }
                     ) {
                         if Task.isCancelled { break }
                         if firstMs == nil {
@@ -901,7 +957,8 @@ struct AIWorkbenchSheet: View {
                 let finalAns = AITextSanitizer.cleanPreservingMarkdown(accAns, streaming: false)
                 let finalThought = AITextSanitizer.clean(accThought, streaming: false)
                 let total = Int(Date().timeIntervalSince(start) * 1000)
-                let chosenModel = usedModelName
+                let chosenModel = trace.report?.model ?? usedModelName
+                let usedService = trace.report?.serviceName ?? cfg.activeServiceName
                 await MainActor.run {
                     if !finalAns.isEmpty {
                         let assistantTurn = AIChatTurn(
@@ -911,7 +968,8 @@ struct AIWorkbenchSheet: View {
                             model: chosenModel,
                             skillTitle: pendingImage != nil ? "带图对话" : skill.title,
                             ttftMs: firstMs ?? total,
-                            totalMs: total
+                            totalMs: total,
+                            serviceName: usedService
                         )
                         self.appendTurnToActiveThread(assistantTurn)
                         AIRecentHistoryStore.record(title: skill.title, output: finalAns, prompt: text)
@@ -1078,8 +1136,8 @@ struct AIWorkbenchSheet: View {
                                     .buttonStyle(LXCapsuleButtonStyle(prominent: true))
 
                                     Button {
-                                        appState.addQuickPhrase(title: String(opt.tag.prefix(8)), content: opt.reply, category: "博弈军师")
-                                        feedback = "已存为快捷短语"
+                                        let saved = appState.addQuickPhrase(title: String(opt.tag.prefix(8)), content: opt.reply, category: "博弈军师")
+                                        feedback = saved ? "已存为快捷短语" : "保存失败，请重试"
                                     } label: {
                                         Label("存短语", systemImage: "text.badge.plus")
                                     }
@@ -1141,7 +1199,7 @@ struct AIWorkbenchSheet: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if !appState.aiConfig.isConfigured && appState.aiConfig.profiles.isEmpty {
+                if !appState.aiConfig.isConfigured {
                     notConfiguredCard
                 }
 
@@ -1230,7 +1288,7 @@ struct AIWorkbenchSheet: View {
                         Label("开始并排盲测对比", systemImage: "square.split.2x1")
                     }
                     .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                    .disabled(pkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || modelsMissing)
+                    .disabled(pkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || modelsMissing || !appState.aiConfig.isConfigured)
                 }
 
                 pkResultCard(
@@ -1612,6 +1670,7 @@ struct AIWorkbenchThreadsSheet: View {
     @Binding var activeThreadID: String
     let onNewThread: () -> Void
     let onNotify: (String) -> Void
+    @State private var sheetToast: String?
 
     var body: some View {
         NavigationStack {
@@ -1628,7 +1687,11 @@ struct AIWorkbenchThreadsSheet: View {
                 }
 
                 Section("全部话题 · \(threads.count)") {
-                    ForEach(threads) { th in
+                    let orderedThreads = threads.sorted { lhs, rhs in
+                        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                        return lhs.updatedAt > rhs.updatedAt
+                    }
+                    ForEach(orderedThreads) { th in
                         let isCurrent = th.id == activeThreadID
                         Button {
                             activeThreadID = th.id
@@ -1666,6 +1729,7 @@ struct AIWorkbenchThreadsSheet: View {
                                         activeThreadID = first.id
                                     }
                                     AIWorkbenchThreadsStore.save(threads)
+                                    sheetToast = "已删除话题"
                                     onNotify("已删除话题")
                                 } label: {
                                     Label("删除", systemImage: "trash")
@@ -1674,7 +1738,9 @@ struct AIWorkbenchThreadsSheet: View {
                             Button {
                                 if let idx = threads.firstIndex(where: { $0.id == th.id }) {
                                     threads[idx].isPinned.toggle()
+                                    let pinned = threads[idx].isPinned
                                     AIWorkbenchThreadsStore.save(threads)
+                                    sheetToast = pinned ? "已置顶话题" : "已取消置顶"
                                 }
                             } label: {
                                 Label(th.isPinned ? "取消置顶" : "置顶", systemImage: th.isPinned ? "pin.slash" : "pin")
@@ -1687,6 +1753,7 @@ struct AIWorkbenchThreadsSheet: View {
             .listStyle(.insetGrouped)
             .navigationTitle("对话话题列表")
             .navigationBarTitleDisplayMode(.inline)
+            .lxToast($sheetToast)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -1742,7 +1809,7 @@ struct SystemPromptInspectorSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("复制") {
                         UIPasteboard.general.string = mergedPrompt
                         toast = "已复制完整 System Prompt"

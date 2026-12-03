@@ -36,6 +36,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     private var lastAction: AIPresetAction? = nil
     private var lastCustomTemplateID: String?
     private var lastRunPair: (prompt: String, sys: String, title: String, preferFast: Bool, preferDeep: Bool)?
+    private var lastFeatureTag = "ai_retry"
+    private var lastRouteOverride: AIRoute?
     private var visibleBuiltinActions: [AIPresetAction] = AIConfig.defaultKeyboardBuiltinActions
     private var visibleCustomPrompts: [CustomAIPromptTemplate] = []
     private var activeScenePersona: AIScenePersona = .auto
@@ -79,6 +81,15 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     // 流式正文输出区（支持自由长按选中复制 + 上下滑动翻看自动拉高键盘）
     private let outputTextView = UITextView()
+    private let sourceLabel = UILabel()
+    private var serviceSnapshot: [AIProviderProfile] = []
+    private var currentServiceID: String?
+    private var currentModelID = ""
+    private var choosingService = false
+    private var choosingModelFor: String?
+    private var cachedVaultNotes: [ObsidianVaultNote] = []
+    private var vaultNotesLoaded = false
+
 
     // 一键精调追问条（AI 完稿后自动显现：更短 / 更礼貌 / 更口语 / 更犀利 / 扩写 / 译英 / 💬 追问）
     private let refineScroll = LingxiScrollView()
@@ -263,6 +274,10 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         outputTextView.layer.cornerCurve = .continuous
         outputTextView.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         addSubview(outputTextView)
+        sourceLabel.font = .systemFont(ofSize: 10)
+        sourceLabel.numberOfLines = 1
+        sourceLabel.isHidden = true
+        addSubview(sourceLabel)
 
         // 4.5 生成后一键精调与多轮追问条
         refineScroll.showsHorizontalScrollIndicator = false
@@ -374,11 +389,13 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 10, bounds.height > 10 else { return }
+        let compact = bounds.height < 220
         let pad: CGFloat = 8
+        let vGap: CGFloat = compact ? 3 : 6
 
         // Row 1: 顶部输入框 + 粘贴 + 发送 + 返回
-        let topY: CGFloat = 7
-        let topH: CGFloat = 34
+        let topY: CGFloat = compact ? 4 : 7
+        let topH: CGFloat = compact ? 28 : 34
         let closeW: CGFloat = 44
         let sendW: CGFloat = 46
         let pasteW: CGFloat = 42
@@ -397,9 +414,9 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         inputTextLabel.frame = CGRect(x: 10, y: 0, width: max(30, boxW - 16 - clearW), height: topH)
 
         // Row 2: 精简 6 项核心快捷动作 + 右侧固定 [历史] [拉高]
-        let actY = inputBoxButton.frame.maxY + 6
-        let actH: CGFloat = 30
-        let heightBtnW: CGFloat = 30
+        let actY = inputBoxButton.frame.maxY + vGap
+        let actH: CGFloat = compact ? 26 : 30
+        let heightBtnW: CGFloat = compact ? 28 : 30
         let histBtnW: CGFloat = 56
         heightToggleButton.frame = CGRect(x: bounds.width - pad - heightBtnW, y: actY, width: heightBtnW, height: actH)
         historyToggleButton.frame = CGRect(x: heightToggleButton.frame.minX - 5 - histBtnW, y: actY, width: histBtnW, height: actH)
@@ -411,34 +428,42 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         actionsScroll.contentSize = CGSize(width: max(actionsW, actionsNaturalW + pad * 2), height: actH)
 
         // Bottom bar
-        let bottomH: CGFloat = 36
-        bottomBar.frame = CGRect(x: pad, y: bounds.height - bottomH - 7, width: bounds.width - pad * 2, height: bottomH)
+        let bottomH: CGFloat = compact ? 30 : 36
+        let bottomPad: CGFloat = compact ? 4 : 7
+        bottomBar.frame = CGRect(x: pad, y: bounds.height - bottomH - bottomPad, width: bounds.width - pad * 2, height: bottomH)
 
         var contentBottom = bottomBar.frame.minY
         if !permissionBar.isHidden {
-            let permH: CGFloat = 34
-            permissionBar.frame = CGRect(x: pad, y: contentBottom - permH - 6, width: bounds.width - pad * 2, height: permH)
+            let permH: CGFloat = compact ? 26 : 34
+            permissionBar.frame = CGRect(x: pad, y: contentBottom - permH - vGap, width: bounds.width - pad * 2, height: permH)
             contentBottom = permissionBar.frame.minY
         }
 
         if !showingHistory && !refineScroll.isHidden {
-            let refH: CGFloat = 26
-            refineScroll.frame = CGRect(x: 0, y: contentBottom - refH - 5, width: bounds.width, height: refH)
+            let refH: CGFloat = compact ? 22 : 26
+            refineScroll.frame = CGRect(x: 0, y: contentBottom - refH - (compact ? 3 : 5), width: bounds.width, height: refH)
             let refNatW = ceil(refineStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
             refineStack.frame = CGRect(x: pad, y: 0, width: refNatW, height: refH)
             refineScroll.contentSize = CGSize(width: max(bounds.width, refNatW + pad * 2), height: refH)
             contentBottom = refineScroll.frame.minY
         }
 
-        var contentY = actionsScroll.frame.maxY + 6
+        if !sourceLabel.isHidden && !showingHistory {
+            let srcH: CGFloat = compact ? 14 : 16
+            sourceLabel.frame = CGRect(x: pad + 4, y: contentBottom - srcH - 2, width: max(0, bounds.width - pad * 2 - 8), height: srcH)
+            contentBottom = sourceLabel.frame.minY - 2
+        }
+        var contentY = actionsScroll.frame.maxY + vGap
         if !showingHistory && !thoughtToggleButton.isHidden {
-            thoughtToggleButton.frame = CGRect(x: pad, y: contentY, width: bounds.width - pad * 2, height: 22)
-            contentY = thoughtToggleButton.frame.maxY + 3
+            let thToggleH: CGFloat = compact ? 18 : 22
+            thoughtToggleButton.frame = CGRect(x: pad, y: contentY, width: bounds.width - pad * 2, height: thToggleH)
+            contentY = thoughtToggleButton.frame.maxY + 2
             if isThinkingExpanded {
                 thoughtTextView.isHidden = false
-                let thH = min(64, max(36, (contentBottom - contentY) * 0.32))
+                let maxThH = max(0, (contentBottom - contentY) * 0.32)
+                let thH = min(64, maxThH)
                 thoughtTextView.frame = CGRect(x: pad, y: contentY, width: bounds.width - pad * 2, height: thH)
-                contentY = thoughtTextView.frame.maxY + 4
+                contentY = thoughtTextView.frame.maxY + 3
             } else {
                 thoughtTextView.isHidden = true
             }
@@ -447,15 +472,16 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
 
         if !showingHistory && !draftBar.isHidden {
-            draftBar.frame = CGRect(x: pad, y: contentY, width: bounds.width - pad * 2, height: 24)
-            contentY = draftBar.frame.maxY + 4
+            let draftH: CGFloat = compact ? 20 : 24
+            draftBar.frame = CGRect(x: pad, y: contentY, width: bounds.width - pad * 2, height: draftH)
+            contentY = draftBar.frame.maxY + 3
         }
 
         let contentRect = CGRect(
             x: pad,
             y: contentY,
             width: bounds.width - pad * 2,
-            height: max(48, contentBottom - contentY - 6)
+            height: max(22, contentBottom - contentY - vGap)
         )
         outputTextView.frame = contentRect
 
@@ -505,6 +531,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
 
         reloadPinnedPrompts()
+        refreshVaultNotesCacheAsync()
         applyTheme(theme)
         rebuildActionButtons(theme: theme)
         refreshInputBoxDisplay()
@@ -537,6 +564,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         self.hostReplaceCount = cleanBefore.isEmpty ? 0 : beforeCursor.count
 
         reloadPinnedPrompts()
+        refreshVaultNotesCacheAsync()
         applyTheme(theme)
         rebuildActionButtons(theme: theme)
         refreshInputBoxDisplay()
@@ -569,7 +597,9 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         theme: ResolvedTheme,
         hasFullAccess: Bool,
         preferFast: Bool = true,
-        preferDeep: Bool = false
+        preferDeep: Bool = false,
+        routeOverride: AIRoute? = nil,
+        featureTag: String = "ai_direct"
     ) {
         self.theme = theme
         self.hasFullAccess = hasFullAccess
@@ -580,6 +610,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         self.hostReplaceCount = replaceCount
 
         reloadPinnedPrompts()
+        refreshVaultNotesCacheAsync()
         applyTheme(theme)
         rebuildActionButtons(theme: theme)
         refreshInputBoxDisplay()
@@ -590,10 +621,11 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         streamPrompt(
             prompt: sourceText,
             systemInstruction: instruction,
-            featureTag: "ai_direct",
+            featureTag: featureTag,
             displayPrompt: sourceText,
             preferFast: preferFast,
-            preferDeep: preferDeep
+            preferDeep: preferDeep,
+            routeOverride: routeOverride
         )
     }
 
@@ -643,6 +675,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     func applyTheme(_ theme: ResolvedTheme) {
+        self.theme = theme
         backgroundColor = theme.canvasTop.withAlphaComponent(0.98)
 
         inputBoxButton.backgroundColor = theme.keyFill
@@ -678,6 +711,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
         outputTextView.backgroundColor = theme.keyFill.withAlphaComponent(0.96)
         outputTextView.textColor = theme.keyText
+        sourceLabel.textColor = theme.keyHintText
         outputTextView.tintColor = theme.accentFill
 
         permissionPrimaryButton.backgroundColor = theme.accentFill
@@ -696,6 +730,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
         insertButton.backgroundColor = theme.accentFill
         insertButton.setTitleColor(theme.accentText, for: .normal)
+        rebuildActionButtons(theme: theme)
         rebuildRefineButtons(theme: theme)
     }
 
@@ -707,6 +742,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             setExpandedReadingHeight(true)
             rebuildHistoryList()
             outputTextView.isHidden = true
+            sourceLabel.isHidden = true
             thoughtToggleButton.isHidden = true
             thoughtTextView.isHidden = true
             draftBar.isHidden = true
@@ -715,6 +751,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         } else {
             historyScroll.isHidden = true
             outputTextView.isHidden = false
+            sourceLabel.isHidden = (sourceLabel.text ?? "").isEmpty
             thoughtToggleButton.isHidden = thinkingText.isEmpty
             refreshDraftBar()
             refreshRefineBarVisibility()
@@ -863,6 +900,9 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private func reloadPinnedPrompts() {
         let cfg = AIConfig.load()
+        serviceSnapshot = cfg.profiles
+        currentServiceID = cfg.activeProfileID
+        currentModelID = cfg.activeModelName
         activeScenePersona = cfg.activeScenePersona
         visibleBuiltinActions = cfg.resolvedKeyboardBuiltinActions
         visibleCustomPrompts = cfg.resolvedKeyboardCustomPrompts
@@ -978,6 +1018,21 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         showIdleGuidance()
     }
 
+    private func refreshVaultNotesCacheAsync() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let notes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 12)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let changed = !self.vaultNotesLoaded || self.cachedVaultNotes.count != notes.count
+                self.cachedVaultNotes = notes
+                self.vaultNotesLoaded = true
+                if changed, let theme = self.theme, !self.choosingService, self.choosingModelFor == nil {
+                    self.rebuildActionButtons(theme: theme)
+                }
+            }
+        }
+    }
+
     private func handleSendFreeQuestion() {
         let q = inputDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
@@ -1024,16 +1079,56 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             actionsStack.addArrangedSubview(btn)
         }
 
-        // 顶部只保留高价值实用能力：Obsidian 个人记忆库状态、截屏识图、核心写作技能与离线排版/脱敏
-        let vaultNotes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 12)
+        let busy = stopOrRetryButton.title(for: .normal) == "停止"
+        if choosingService || choosingModelFor != nil {
+            addPill(title: "取消切换", selected: false) { [weak self] in
+                self?.choosingService = false
+                self?.choosingModelFor = nil
+                if let self, let theme = self.theme { self.rebuildActionButtons(theme: theme) }
+            }
+            if let targetID = choosingModelFor, let target = serviceSnapshot.first(where: { $0.id == targetID }) {
+                for model in target.selectableModels {
+                    addPill(title: target.displayName(forModel: model), selected: target.id == currentServiceID && model == currentModelID) { [weak self] in
+                        self?.selectService(id: target.id, model: model)
+                    }
+                }
+            } else {
+                for target in serviceSnapshot {
+                    addPill(title: target.name, selected: target.id == currentServiceID) { [weak self] in
+                        guard let self, self.stopOrRetryButton.title(for: .normal) != "停止" else { return }
+                        self.choosingService = false
+                        self.choosingModelFor = target.id
+                        if let theme = self.theme { self.rebuildActionButtons(theme: theme) }
+                    }
+                }
+            }
+            setNeedsLayout()
+            return
+        }
+        if let current = serviceSnapshot.first(where: { $0.id == currentServiceID }) {
+            let label = current.displayName(forModel: currentModelID)
+            addPill(title: "⇄ \(current.name) · \(String(label.prefix(18)))", selected: false) { [weak self] in
+                guard let self, self.stopOrRetryButton.title(for: .normal) != "停止" else { return }
+                self.choosingService = true
+                if let theme = self.theme { self.rebuildActionButtons(theme: theme) }
+            }
+            actionsStack.arrangedSubviews.last?.isUserInteractionEnabled = !busy
+            actionsStack.arrangedSubviews.last?.alpha = busy ? 0.45 : 1
+        }
+
+        // 顶部只保留高价值实用能力：Obsidian 个人记忆库状态（异步缓存，避免在主线程同步扫 SQLite）、截屏识图、核心写作技能与离线排版/脱敏
+        if !vaultNotesLoaded {
+            refreshVaultNotesCacheAsync()
+        }
+        let vaultNotes = cachedVaultNotes
         if !vaultNotes.isEmpty {
             addPill(title: "记忆库 · \(vaultNotes.count)", selected: false) { [weak self] in
                 guard let self else { return }
-                let previewLines = vaultNotes.prefix(5).map { "• \($0.title)：\($0.summary)" }.joined(separator: "\n")
+                let previewLines = self.cachedVaultNotes.prefix(5).map { "• \($0.title)：\($0.summary)" }.joined(separator: "\n")
                 self.showingHistory = false
                 self.historyScroll.isHidden = true
                 self.outputTextView.isHidden = false
-                self.outputTextView.text = "当前已挂载 \(vaultNotes.count) 条个人记忆笔记（AI 回复时自动按双链关联召回）：\n\n\(previewLines)"
+                self.outputTextView.text = "当前已挂载 \(self.cachedVaultNotes.count) 条个人记忆笔记（AI 回复时自动按双链关联召回）：\n\n\(previewLines)"
             }
         }
 
@@ -1086,6 +1181,25 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             }
         }
         setNeedsLayout()
+    }
+
+    private func selectService(id: String, model: String) {
+        guard stopOrRetryButton.title(for: .normal) != "停止" else { return }
+        var cfg = AIConfig.load()
+        cfg.syncActiveServiceFromWorkingCopy()
+        guard cfg.activateService(id: id) else { return }
+        cfg.setActiveModel(model)
+        guard cfg.save() else {
+            sourceLabel.text = "切换保存失败，仍使用原来的服务"
+            sourceLabel.isHidden = false
+            setNeedsLayout()
+            return
+        }
+        choosingService = false
+        choosingModelFor = nil
+        reloadPinnedPrompts()
+        if let theme { rebuildActionButtons(theme: theme) }
+        if generatedText.isEmpty { showIdleGuidance() }
     }
 
     private func resolveWorkingTextOrFallback() -> String {
@@ -1604,7 +1718,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
         let sys = template.effectiveSystemPrompt
         lastRunPair = (source, sys, template.title, false, template.useDeepModel)
-        streamPrompt(prompt: source, systemInstruction: sys, featureTag: "custom_prompt", displayPrompt: source, preferDeep: template.useDeepModel)
+        streamPrompt(prompt: source, systemInstruction: sys, featureTag: "custom_prompt", displayPrompt: source, preferDeep: template.useDeepModel, routeOverride: template.route)
     }
 
     // MARK: - 权限与引导
@@ -1670,7 +1784,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                 ? "✓ 已导入 AI 配置（\(cfg.activeModelName)）！现在可直接在上方打字或粘贴提问。"
                 : "✓ 已导入配置，请确认已在主 App「AI 智脑」填好 API Key 后再同步。"
         } else {
-            outputTextView.text = "⚠️ 剪贴板中未检测到同步口令。请先在「灵犀 App → AI 智脑」点「同步给键盘」再回来点此按钮。"
+            outputTextView.text = "⚠️ 剪贴板中未检测到同步口令。请先在「灵犀 App → 助手 → 添加 AI 服务」点「同步给键盘」再回来点此按钮。"
         }
     }
 
@@ -1682,14 +1796,14 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             outputTextView.text = "⚠️ 未开启键盘「允许完全访问」权限，无法联网调用 AI。\n点下方按钮前往「设置 → 灵犀输入法 → 键盘」打开「允许完全访问」即可。"
         } else if !config.isConfigured {
             outputTextView.text = AppGroup.isAvailable
-                ? "✨ 尚未填写 AI API Key。点下方按钮直达「灵犀 App → AI 智脑」填好即可使用。"
+                ? "✨ 尚未填写 AI API Key。点下方按钮直达「灵犀 App → 助手 → 添加 AI 服务」填好即可使用。"
                 : "✨ 免费侧载沙盒隔离：先在灵犀 App 的「配置交接」复制配置，再到键盘快捷设置接收并确认。"
         } else if !inputDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let shieldTag = config.privacyShieldEnabled ? " · 🛡️ 隐私脱敏已开启" : ""
-            outputTextView.text = "✓ 已就绪（\(config.activeModelName)\(shieldTag)）\n点「发送」直接问 AI，或点上方技能胶囊一键生成。"
+            outputTextView.text = "✓ 已就绪（\(config.activeServiceName) · \(config.activeModelName)\(shieldTag)）\n点「发送」直接问 AI，或点上方技能胶囊一键生成。"
         } else {
             let shieldLine = config.privacyShieldEnabled ? "\n• 🛡️ AI 隐私脱敏护盾已开启：手机/证件/邮箱发往模型前本机自动脱敏" : ""
-            outputTextView.text = "✓ 已就绪（\(config.activeModelName)）\n• 点上方输入框可直接打字问 AI，或点「粘贴」放入内容\n• 回答正文支持长按自由选词复制，也支持一键「复制 / 插入」\n• 点右侧「历史」可随时翻阅历史回答并自动拉高阅读空间\(shieldLine)"
+            outputTextView.text = "✓ 已就绪（\(config.activeServiceName) · \(config.activeModelName)）\n• 点上方输入框可直接打字问 AI，或点「粘贴」放入内容\n• 回答正文支持长按自由选词复制，也支持一键「复制 / 插入」\n• 点右侧「历史」可随时翻阅历史回答并自动拉高阅读空间\(shieldLine)"
         }
         refreshPermissionBarVisibility()
         updateActionButtonsEnabled()
@@ -1704,9 +1818,14 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private func cancelGeneration() {
         generationGate.invalidate()
+        sourceLabel.isHidden = true
+        sourceLabel.text = nil
+        choosingService = false
+        choosingModelFor = nil
         streamTask?.cancel()
         streamTask = nil
         stopOrRetryButton.setTitle("重试", for: .normal)
+        if let theme { rebuildActionButtons(theme: theme) }
     }
 
     private func captureReplacementContext() {
@@ -1720,8 +1839,14 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         displayPrompt: String = "",
         preferFast: Bool = false,
         preferDeep: Bool = false,
-        appendToSessionDrafts: Bool = false
+        appendToSessionDrafts: Bool = false,
+        routeOverride: AIRoute? = nil
     ) {
+        let trace = AIRouteTrace()
+        lastFeatureTag = featureTag
+        lastRouteOverride = routeOverride
+        choosingService = false
+        choosingModelFor = nil
         captureReplacementContext()
         cancelGeneration()
 
@@ -1756,6 +1881,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
 
         permissionBar.isHidden = true
+        sourceLabel.isHidden = true
         generatedText = ""
         thinkingText = ""
         isThinkingExpanded = false
@@ -1764,6 +1890,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         thoughtTextView.text = ""
         outputTextView.text = config.thinkingMode.isEnabled ? "🧠 正在思考生成中…" : "✨ 正在生成中…"
         stopOrRetryButton.setTitle("停止", for: .normal)
+        if let theme { rebuildActionButtons(theme: theme) }
         updateActionButtonsEnabled()
 
         let requestID = generationGate.begin()
@@ -1780,7 +1907,9 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     config: config,
                     featureTag: featureTag,
                     preferFast: preferFast,
-                    preferDeep: preferDeep
+                    preferDeep: preferDeep,
+                    routeOverride: routeOverride,
+                    onRoute: { trace.record($0) }
                 ) {
                     if Task.isCancelled { break }
                     let now = CACurrentMediaTime()
@@ -1822,6 +1951,10 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                 await MainActor.run {
                     guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                     self.generatedText = finalClean
+                    if let used = trace.report {
+                        self.sourceLabel.text = (used.notice.map { $0 + " · " } ?? "") + "由 \(used.serviceName) · \(used.model) 生成"
+                        self.sourceLabel.isHidden = false
+                    }
                     if config.showThinkingProcess && !finalThought.isEmpty {
                         self.thinkingText = finalThought
                         self.thoughtToggleButton.isHidden = false
@@ -1852,6 +1985,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                         }
                     }
                     self.stopOrRetryButton.setTitle("重试", for: .normal)
+                    if let theme = self.theme { self.rebuildActionButtons(theme: theme) }
                     self.updateActionButtonsEnabled()
                 }
             } catch {
@@ -1860,6 +1994,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     self.outputTextView.text = "⚠️ 生成失败：\(error.localizedDescription)"
                     self.refreshDraftBar()
                     self.stopOrRetryButton.setTitle("重试", for: .normal)
+                    if let theme = self.theme { self.rebuildActionButtons(theme: theme) }
                     self.updateActionButtonsEnabled()
                 }
             }
@@ -1884,8 +2019,16 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     private func handleCopyGeneratedText() {
         let trimmed = AITextSanitizer.clean(generatedText, streaming: false)
         guard !trimmed.isEmpty else { return }
+        guard hasFullAccess else {
+            copyButton.setTitle("需完全访问", for: .normal)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.copyButton.setTitle("复制", for: .normal)
+            }
+            return
+        }
         UIPasteboard.general.string = trimmed
-        _ = ClipboardStore.record(trimmed)
+        let cc = UIPasteboard.general.changeCount
+        _ = ClipboardStore.record(trimmed, changeCount: cc)
         copyButton.setTitle("✓已复制", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
             self?.copyButton.setTitle("复制", for: .normal)
@@ -1920,11 +2063,12 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             streamPrompt(
                 prompt: pair.prompt,
                 systemInstruction: pair.sys,
-                featureTag: "ai_retry",
+                featureTag: lastFeatureTag,
                 displayPrompt: inputDraftText,
                 preferFast: pair.preferFast,
                 preferDeep: pair.preferDeep,
-                appendToSessionDrafts: true
+                appendToSessionDrafts: true,
+                routeOverride: lastRouteOverride
             )
         } else {
             handleSendFreeQuestion()

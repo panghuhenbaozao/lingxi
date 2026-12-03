@@ -125,25 +125,11 @@ final class TopToolbarView: UIView {
     private var currentBannerState: ClipboardBannerState = .hidden
     private var lastBannerKey = ""
 
-    // 长按候选词操作浮条
+    // 长按候选词操作浮条（横向可滚动，防止 375pt / iPad 悬浮 320pt 挤压溢出）
     private let wordActionContainer = UIView()
+    private let wordActionScrollView = LingxiScrollView()
+    private let wordActionStack = UIStackView()
     private var pendingWordAction: (word: String, py: String)?
-
-    // AI 自由提问草稿条
-    private let aiPromptBar = UIView()
-    private let aiPromptLabel = UILabel()
-    private let aiPromptSendBtn = ActionClosureButton(type: .system)
-    private let aiPromptCancelBtn = ActionClosureButton(type: .system)
-
-    // 边打边译（Live Translate）预览条
-    private let translateBar = UIView()
-    private let translateSourceLabel = UILabel()
-    private let translateResultLabel = UILabel()
-    private let translateCommitBtn = ActionClosureButton(type: .system)
-    private let translateSourceBtn = ActionClosureButton(type: .system)
-    private let translateToneBtn = ActionClosureButton(type: .system)
-    private let translateLangBtn = ActionClosureButton(type: .system)
-    private let translateCloseBtn = ActionClosureButton(type: .system)
 
     private var theme: ResolvedTheme?
     private var hasCandidates = false
@@ -442,8 +428,16 @@ final class TopToolbarView: UIView {
         wordActionContainer.isHidden = true
         addSubview(wordActionContainer)
 
-        setupAIPromptBar()
-        setupTranslateBar()
+        wordActionScrollView.showsHorizontalScrollIndicator = false
+        wordActionScrollView.showsVerticalScrollIndicator = false
+        wordActionScrollView.alwaysBounceHorizontal = true
+        wordActionScrollView.delaysContentTouches = false
+        wordActionContainer.addSubview(wordActionScrollView)
+
+        wordActionStack.axis = .horizontal
+        wordActionStack.alignment = .center
+        wordActionStack.spacing = 6
+        wordActionScrollView.addSubview(wordActionStack)
     }
 
     private func configurePrimaryPillButton(_ btn: UIButton, title: String, symbol: String, action: Selector) {
@@ -482,76 +476,6 @@ final class TopToolbarView: UIView {
         btn.layer.borderWidth = 0
         btn.accessibilityLabel = accessibilityLabel
         btn.addTarget(self, action: action, for: .touchUpInside)
-    }
-
-    private func setupTranslateBar() {
-        translateBar.isHidden = true
-        addSubview(translateBar)
-
-        translateSourceLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        translateSourceLabel.lineBreakMode = .byTruncatingHead
-        translateBar.addSubview(translateSourceLabel)
-
-        translateResultLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        translateResultLabel.lineBreakMode = .byTruncatingHead
-        translateBar.addSubview(translateResultLabel)
-
-        func styleBtn(_ btn: ActionClosureButton, title: String, size: CGFloat = 11.5) {
-            btn.setTitle(title, for: .normal)
-            btn.titleLabel?.font = .systemFont(ofSize: size, weight: .semibold)
-            btn.titleLabel?.adjustsFontSizeToFitWidth = true
-            btn.titleLabel?.minimumScaleFactor = 0.75
-            btn.layer.cornerRadius = 11
-            btn.layer.cornerCurve = .continuous
-            translateBar.addSubview(btn)
-        }
-
-        styleBtn(translateCommitBtn, title: "上屏", size: 12)
-        translateCommitBtn.actionHandler = { [weak self] in self?.onAction?(.commitTranslatedText) }
-
-        styleBtn(translateSourceBtn, title: "原")
-        translateSourceBtn.accessibilityLabel = "上屏原文"
-        translateSourceBtn.actionHandler = { [weak self] in self?.onAction?(.commitTranslateSource) }
-
-        styleBtn(translateToneBtn, title: "口语", size: 11)
-        translateToneBtn.accessibilityHint = "点按切换口语或正式语气"
-        translateToneBtn.actionHandler = { [weak self] in self?.onAction?(.toggleTranslateTone) }
-
-        styleBtn(translateLangBtn, title: "英文")
-        translateLangBtn.accessibilityHint = "点按切换目标语言"
-        translateLangBtn.actionHandler = { [weak self] in self?.onAction?(.cycleTranslateTarget) }
-
-        let xCfg = UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)
-        translateCloseBtn.setImage(UIImage(systemName: "xmark", withConfiguration: xCfg), for: .normal)
-        translateCloseBtn.accessibilityLabel = "关闭翻译栏"
-        translateCloseBtn.layer.cornerRadius = 11
-        translateCloseBtn.actionHandler = { [weak self] in self?.onAction?(.toggleTranslateMode) }
-        translateBar.addSubview(translateCloseBtn)
-    }
-
-    private func setupAIPromptBar() {
-        aiPromptBar.isHidden = true
-        addSubview(aiPromptBar)
-
-        aiPromptLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        aiPromptLabel.lineBreakMode = .byTruncatingHead
-        aiPromptBar.addSubview(aiPromptLabel)
-
-        aiPromptSendBtn.setTitle("问 AI", for: .normal)
-        aiPromptSendBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .bold)
-        aiPromptSendBtn.layer.cornerRadius = 14
-        aiPromptSendBtn.layer.cornerCurve = .continuous
-        aiPromptSendBtn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 11, bottom: 5, right: 11)
-        aiPromptSendBtn.actionHandler = { [weak self] in self?.onAction?(.sendAIPrompt) }
-        aiPromptBar.addSubview(aiPromptSendBtn)
-
-        aiPromptCancelBtn.setTitle("取消", for: .normal)
-        aiPromptCancelBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
-        aiPromptCancelBtn.layer.cornerRadius = 14
-        aiPromptCancelBtn.layer.cornerCurve = .continuous
-        aiPromptCancelBtn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 9, bottom: 5, right: 9)
-        aiPromptCancelBtn.actionHandler = { [weak self] in self?.onAction?(.cancelAIPrompt) }
-        aiPromptBar.addSubview(aiPromptCancelBtn)
     }
 
     private func button(for id: ToolbarButtonID) -> UIButton {
@@ -614,6 +538,18 @@ final class TopToolbarView: UIView {
         guard key != lastToolbarLayoutKey else { return }
         lastToolbarLayoutKey = key
 
+        // UIStackView.addArrangedSubview 对已有子视图不会重排索引，必须先移除再按目标顺序重新加入
+        leftClusterStack.arrangedSubviews.forEach {
+            leftClusterStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+        rightClusterStack.arrangedSubviews.forEach {
+            rightClusterStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
+
+        // 无痕提醒胶囊永远位于左侧簇最前端
+        leftClusterStack.addArrangedSubview(incognitoPillButton)
         for item in sorted {
             let btn = button(for: item.buttonID)
             if item.buttonID.isPrimaryLeftAction {
@@ -628,8 +564,7 @@ final class TopToolbarView: UIView {
                 btn.isHidden = !item.isVisible
             }
         }
-        // 无痕提醒胶囊永远位于左侧簇最前端；收起键盘键永远固定在右侧簇最末端
-        leftClusterStack.insertArrangedSubview(incognitoPillButton, at: 0)
+        // 收起键盘键永远固定在右侧簇最末端
         rightClusterStack.addArrangedSubview(dismissKeyboardButton)
         setNeedsLayout()
     }
@@ -650,7 +585,7 @@ final class TopToolbarView: UIView {
             let showComposing = !(composingLabel.text ?? "").isEmpty || !composingChipContainer.isHidden
             composingScrollView.isHidden = !showComposing
             if showComposing {
-                let stripH: CGFloat = 18
+                let stripH: CGFloat = bounds.height < 48 ? 16 : 18
                 composingScrollView.frame = CGRect(x: 12, y: 1, width: max(0, bounds.width - 24), height: stripH)
                 let contentW: CGFloat
                 if !composingChipContainer.isHidden {
@@ -674,7 +609,8 @@ final class TopToolbarView: UIView {
                 } else {
                     composingScrollView.contentOffset = .zero
                 }
-                candidateBar.frame = CGRect(x: 0, y: stripH + 1, width: bounds.width, height: max(28, bounds.height - (stripH + 1)))
+                let candH = max(22, bounds.height - (stripH + 1))
+                candidateBar.frame = CGRect(x: 0, y: stripH + 1, width: bounds.width, height: candH)
             } else {
                 candidateBar.frame = bounds
             }
@@ -754,30 +690,11 @@ final class TopToolbarView: UIView {
         bannerStack.frame = bannerContainer.bounds.insetBy(dx: 8, dy: 3)
 
         wordActionContainer.frame = bounds
-
-        aiPromptBar.frame = bounds
-        let cancelW: CGFloat = 52
-        let sendW: CGFloat = 64
-        aiPromptCancelBtn.frame = CGRect(x: bounds.width - cancelW - 10, y: (bounds.height - 30) / 2, width: cancelW, height: 30)
-        aiPromptSendBtn.frame = CGRect(x: aiPromptCancelBtn.frame.minX - sendW - 6, y: (bounds.height - 30) / 2, width: sendW, height: 30)
-        aiPromptLabel.frame = CGRect(x: 12, y: (bounds.height - 30) / 2, width: max(40, aiPromptSendBtn.frame.minX - 18), height: 30)
-
-        translateBar.frame = bounds
-        let tCloseW: CGFloat = 24
-        let tLangW: CGFloat = 42
-        let tToneW: CGFloat = 34
-        let tSrcW: CGFloat = 26
-        let tCommitW: CGFloat = 40
-        let tH: CGFloat = 28
-        let tY: CGFloat = (bounds.height - tH) / 2
-        translateCloseBtn.frame = CGRect(x: bounds.width - 8 - tCloseW, y: tY, width: tCloseW, height: tH)
-        translateLangBtn.frame = CGRect(x: translateCloseBtn.frame.minX - 4 - tLangW, y: tY, width: tLangW, height: tH)
-        translateToneBtn.frame = CGRect(x: translateLangBtn.frame.minX - 4 - tToneW, y: tY, width: tToneW, height: tH)
-        translateSourceBtn.frame = CGRect(x: translateToneBtn.frame.minX - 4 - tSrcW, y: tY, width: tSrcW, height: tH)
-        translateCommitBtn.frame = CGRect(x: translateSourceBtn.frame.minX - 4 - tCommitW, y: tY, width: tCommitW, height: tH)
-        let textW = max(56, translateCommitBtn.frame.minX - 14)
-        translateSourceLabel.frame = CGRect(x: 10, y: 4, width: textW, height: 15)
-        translateResultLabel.frame = CGRect(x: 10, y: 20, width: textW, height: 22)
+        wordActionScrollView.frame = wordActionContainer.bounds
+        let wordBarH = max(28, bounds.height - 8)
+        let wordFitW = ceil(wordActionStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
+        wordActionStack.frame = CGRect(x: 10, y: (bounds.height - wordBarH) / 2, width: wordFitW, height: wordBarH)
+        wordActionScrollView.contentSize = CGSize(width: max(bounds.width, wordFitW + 20), height: bounds.height)
     }
 
     func apply(theme: ResolvedTheme) {
@@ -831,28 +748,9 @@ final class TopToolbarView: UIView {
         screenshotAnalyzeBtn.setTitleColor(theme.accentText, for: .normal)
         screenshotDismissBtn.tintColor = theme.keyHintText
 
-        aiPromptBar.backgroundColor = theme.accentFill.withAlphaComponent(0.10)
-        aiPromptLabel.textColor = theme.keyText
         inlineAICommandBtn.backgroundColor = theme.accentFill
         inlineAICommandBtn.setTitleColor(theme.accentText, for: .normal)
-        aiPromptSendBtn.backgroundColor = theme.accentFill
-        aiPromptSendBtn.setTitleColor(theme.accentText, for: .normal)
-        aiPromptCancelBtn.backgroundColor = theme.specialKeyFill
-        aiPromptCancelBtn.setTitleColor(theme.keyText, for: .normal)
-
-        translateBar.backgroundColor = theme.accentFill.withAlphaComponent(0.08)
-        translateSourceLabel.textColor = theme.keyHintText
-        translateResultLabel.textColor = theme.candidateHighlight
-        translateCommitBtn.backgroundColor = theme.accentFill
-        translateCommitBtn.setTitleColor(theme.accentText, for: .normal)
-        translateSourceBtn.backgroundColor = theme.specialKeyFill
-        translateSourceBtn.setTitleColor(theme.keyText, for: .normal)
-        translateToneBtn.backgroundColor = theme.specialKeyFill
-        translateToneBtn.setTitleColor(theme.keyText, for: .normal)
-        translateLangBtn.backgroundColor = theme.keyFill.withAlphaComponent(0.92)
-        translateLangBtn.setTitleColor(theme.keyText, for: .normal)
-        translateCloseBtn.backgroundColor = theme.specialKeyFill
-        translateCloseBtn.tintColor = theme.keyText
+        wordActionContainer.backgroundColor = theme.toolbarBg
 
         candidateBar.apply(theme: theme)
         lastSyllableSignature = ""
@@ -926,7 +824,7 @@ final class TopToolbarView: UIView {
             hasComposing: hasComposingBar,
             hasActiveAssistant: isAIPromptMode || isTranslateBarActive || aiPanelActive,
             hasSelection: selectedHostText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
-            hasInlineCommand: inlineAICommand != nil && hasFullAccess,
+            hasInlineCommand: inlineAICommand != nil && (hasFullAccess || inlineAICommand?.offlineMacro != nil),
             hasClipboard: bannerState != .hidden,
             hasScreenshot: screenshotDetectedLabel != nil,
             hasImpulseSuggestion: impulseAvailable
@@ -945,11 +843,8 @@ final class TopToolbarView: UIView {
             layoutButton.setTitle(desiredLayoutTitle, for: .normal)
         }
 
-        // 实时翻译栏与 AI 输入框现已升级为位于候选词栏正上方的常驻 LiveInputDockView（绝不被候选词挡住），
-        // 顶栏自身保持专注展示拼音音节/候选词，并在空闲时高亮当前激活状态。
-        aiPromptBar.isHidden = true
-        translateBar.isHidden = true
-
+        // 实时翻译栏与 AI 输入框由位于候选词栏正上方的 LiveInputDockView 承载，
+        // 顶栏保持专注展示拼音音节/候选词，并在空闲时高亮当前激活状态。
         if showComposingStrip && composingSyllables.count >= 2 {
             composingLabel.text = ""
             composingLabel.isHidden = true
@@ -1000,23 +895,18 @@ final class TopToolbarView: UIView {
     func showWordActionBar(word: String, py: String, isPinned: Bool) {
         guard let theme else { return }
         pendingWordAction = (word, py)
-        wordActionContainer.subviews.forEach { $0.removeFromSuperview() }
+        wordActionStack.arrangedSubviews.forEach {
+            wordActionStack.removeArrangedSubview($0)
+            $0.removeFromSuperview()
+        }
         wordActionContainer.backgroundColor = theme.toolbarBg
-
-        let stack = UIStackView()
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 5
-        stack.frame = wordActionContainer.bounds.insetBy(dx: 8, dy: 4)
-        stack.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
         let title = UILabel()
         title.text = "「\(word)」"
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         title.textColor = theme.keyText
         title.lineBreakMode = .byTruncatingTail
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        title.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         var arranged: [UIView] = [title]
         if word.count >= 2, let first = word.first, let last = word.last {
@@ -1059,9 +949,10 @@ final class TopToolbarView: UIView {
         }
 
         arranged.append(contentsOf: [aiWordBtn, savePhraseBtn, pinBtn, forgetBtn, cancelBtn])
-        arranged.forEach { stack.addArrangedSubview($0) }
-        wordActionContainer.addSubview(stack)
+        arranged.forEach { wordActionStack.addArrangedSubview($0) }
+        wordActionScrollView.setContentOffset(.zero, animated: false)
         wordActionContainer.isHidden = false
+        setNeedsLayout()
     }
 
     private func rebuildBanner() {

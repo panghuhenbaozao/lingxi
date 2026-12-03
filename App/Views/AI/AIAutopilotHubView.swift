@@ -13,6 +13,11 @@ struct AIAutopilotHubView: View {
     @State private var memories: [CognitiveMemoryFact] = []
     @State private var decisions: [AutopilotDecisionRecord] = []
     @State private var topVocab: [VocabLearningRecord] = []
+    @State private var habitSessions: Int = 0
+    @State private var habitChars: Int = 0
+    @State private var touchSamplesCount: Int = 0
+    @State private var observingKeys: [String] = []
+    @State private var pausedKeys: [String] = []
 
     @State private var newMemoryCategory = "表达习惯"
     @State private var newMemoryContent = ""
@@ -46,6 +51,9 @@ struct AIAutopilotHubView: View {
             ObsidianVaultGraphView()
         }
         .onAppear {
+            reloadFromSQLite()
+        }
+        .onChange(of: appState.settings.aiAutopilotPausedKeys) { _ in
             reloadFromSQLite()
         }
         .lxToast($feedback, isError: feedbackIsError)
@@ -193,31 +201,23 @@ struct AIAutopilotHubView: View {
     }
 
     private var adaptiveLearningSection: some View {
-        let habit = TypingHabitTracker.shared.currentProfile()
-        let touch = TouchOffsetCalibrator.shared.currentProfile()
-        let samples = touch.perKey.values.filter { $0.count >= 8 }.reduce(0) { $0 + $1.count }
-        return Section {
-            LabeledContent("打字记录", value: "\(habit.totalSessions) 段 / \(habit.totalChars) 字")
-            LabeledContent("有效字母触点", value: "\(samples) 次")
+        Section {
+            LabeledContent("打字记录", value: "\(habitSessions) 段 / \(habitChars) 字")
+            LabeledContent("有效字母触点", value: "\(touchSamplesCount) 次")
             Text("26 键至少积累 3 段、200 字和 120 次有效触点后，才会结合退格情况考虑尺寸试调。一次只试调一个尺寸项目：高度最多变动 4 pt，或间距最多变动 5%；两次自动调整至少间隔一天。再积累 200 字后复查，观察期间不继续改尺寸；退格率明显上升则恢复原值并暂停该项。退格只是参考，不等于准确率。")
                 .font(.caption).foregroundStyle(.secondary)
-            let observing = AIAutopilotController.geometryKeys.sorted().filter {
-                !(AICognitiveMemoryDB.shared.getMeta("geometry_trial_\($0)") ?? "").isEmpty
-            }
-            if !observing.isEmpty {
-                Text("正在观察试调效果：" + observing.compactMap { AIAutopilotController.settingTitles[$0] }.joined(separator: "、"))
+            if !observingKeys.isEmpty {
+                Text("正在观察试调效果：" + observingKeys.compactMap { AIAutopilotController.settingTitles[$0] }.joined(separator: "、"))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            let paused = Set(appState.settings.aiAutopilotPausedKeys + AIAutopilotController.settingTitles.keys.filter {
-                AICognitiveMemoryDB.shared.getMeta("autopilot_paused_\($0)") == "1"
-            })
-            if !paused.isEmpty {
-                Text("已暂停自动修改：" + paused.sorted().compactMap {
+            if !pausedKeys.isEmpty {
+                Text("已暂停自动修改：" + pausedKeys.compactMap {
                     AIAutopilotController.settingTitles[$0]
                 }.joined(separator: "、"))
                     .font(.caption).foregroundStyle(.secondary)
                 Button("允许 AI 再次调整这些项目") {
                     appState.resumeAutopilotAdjustments()
+                    reloadFromSQLite()
                     showFeedback("已恢复自动调整资格，仍需达到样本条件")
                 }
             }
@@ -457,7 +457,7 @@ struct AIAutopilotHubView: View {
                     Text("记忆库刚开始积累")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color(Design.Palette.ink))
-                    Text("正常用灵犀键盘打字，或点上方「AI 深度读库并全权调优」，AI 就会把你的表达习惯、高频领域与拼音特征沉淀到这里。")
+                    Text("正常用灵犀键盘打字，或点上方「深度分析与调优」，AI 就会把你的表达习惯、高频领域与拼音特征沉淀到这里。")
                         .font(.caption)
                         .foregroundStyle(Color(Design.Palette.stone))
                 }
@@ -486,14 +486,15 @@ struct AIAutopilotHubView: View {
                             Image(systemName: mem.isPinned ? "pin.fill" : "pin")
                                 .font(.caption)
                                 .foregroundStyle(mem.isPinned ? Color(Design.Palette.accent) : Color(Design.Palette.stone))
-                                .frame(width: 28, height: 28)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(mem.isPinned ? "取消置顶" : "置顶记忆")
                         .help(mem.isPinned ? "取消置顶" : "置顶记忆")
                     }
                     .padding(.vertical, 3)
-                    .swipeActions(edge: .trailing) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             AICognitiveMemoryDB.shared.deleteMemory(id: mem.id)
                             reloadFromSQLite()
@@ -514,7 +515,7 @@ struct AIAutopilotHubView: View {
     private var decisionsAuditSection: some View {
         Section {
             if decisions.isEmpty {
-                Text("暂无自动调优记录。点击上方「立即调优」或在日常打字后，AI 的每一项功能开启决定都会完整记录在这里并支持一键撤回。")
+                Text("暂无自动调优记录。点击上方「深度分析与调优」或「本机分析」后，AI 的每一项调整决定都会完整记录在这里并支持一键撤回。")
                     .font(.caption)
                     .foregroundStyle(Color(Design.Palette.stone))
                     .padding(.vertical, 4)
@@ -636,6 +637,17 @@ struct AIAutopilotHubView: View {
         memories = db.fetchMemories(limit: 40)
         decisions = db.fetchDecisions(limit: 30)
         topVocab = db.fetchTopVocab(limit: 24)
+        let habit = TypingHabitTracker.shared.currentProfile()
+        habitSessions = habit.totalSessions
+        habitChars = habit.totalChars
+        let touch = TouchOffsetCalibrator.shared.currentProfile()
+        touchSamplesCount = touch.perKey.values.filter { $0.count >= 8 }.reduce(0) { $0 + $1.count }
+        observingKeys = AIAutopilotController.geometryKeys.sorted().filter {
+            !(db.getMeta("geometry_trial_\($0)") ?? "").isEmpty
+        }
+        pausedKeys = Set(appState.settings.aiAutopilotPausedKeys + AIAutopilotController.settingTitles.keys.filter {
+            db.getMeta("autopilot_paused_\($0)") == "1"
+        }).sorted()
         appState.cognitiveStats = stats
     }
 

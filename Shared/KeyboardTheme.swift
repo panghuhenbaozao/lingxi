@@ -74,6 +74,20 @@ struct HexColor: Codable, Equatable, Hashable {
         let l2 = min(relativeLuminance, other.relativeLuminance)
         return (l1 + 0.05) / (l2 + 0.05)
     }
+
+    /// 保证前景强调色在目标底色上满足最低 WCAG 对比度（避免用户自定义浅色强调色在浅色候选栏发虚不可读）
+    func ensuredReadable(on background: HexColor, minimumRatio: Double = 3.5, fallback: HexColor) -> HexColor {
+        if contrastRatio(with: background) >= minimumRatio { return self }
+        let step: Double = background.isDarkColor ? 0.10 : -0.10
+        var candidate = self
+        for _ in 1...8 {
+            candidate = candidate.adjustedBrightness(by: step)
+            if candidate.contrastRatio(with: background) >= minimumRatio {
+                return candidate
+            }
+        }
+        return fallback.contrastRatio(with: background) >= candidate.contrastRatio(with: background) ? fallback : candidate
+    }
 }
 
 /// 一套完整的键盘配色与外观规范（对标 Apple iOS 原生视觉层次与 WCAG 高对比标准）。
@@ -422,6 +436,7 @@ struct ThemeCustomization: Codable, Equatable {
     private static let fileName = "lingxi_theme.json"
     static let customBackgroundImageName = "custom_keyboard_bg.jpg"
 
+    private static let cacheLock = NSLock()
     private static var cached: ThemeCustomization?
     private static var cachedStamp: String?
 
@@ -498,8 +513,8 @@ struct ThemeCustomization: Codable, Equatable {
     /// 为浅色皮肤匹配协调的中性深色搭档（默认苹果原生暗灰，绝不遗留紫色赛博皮肤导致跟随系统在别的软件突然变紫）。
     static func matchingDarkCounterpart(forLightID id: String) -> String {
         switch id {
-        case "sky_mist": return "deep_ocean"
-        case "mint_breeze": return "forest_night"
+        case "lingxi_light", "sky_mist": return "deep_ocean"
+        case "morandi_sage", "mint_breeze": return "forest_night"
         default: return "midnight_geek"
         }
     }
@@ -568,12 +583,17 @@ struct ThemeCustomization: Codable, Equatable {
 
     static func load(force: Bool = false) -> ThemeCustomization {
         let stamp = AppGroup.fileStamp(of: fileName)
+        cacheLock.lock()
         if !force, let cached, let stamp, cachedStamp == stamp {
+            cacheLock.unlock()
             return cached
         }
+        cacheLock.unlock()
         let loaded = AppGroup.readJSON(ThemeCustomization.self, from: fileName) ?? ThemeCustomization()
+        cacheLock.lock()
         cached = loaded
         cachedStamp = stamp
+        cacheLock.unlock()
         return loaded
     }
 
@@ -581,8 +601,11 @@ struct ThemeCustomization: Codable, Equatable {
     func save(notify: Bool = true) -> Bool {
         let ok = AppGroup.writeJSON(self, to: Self.fileName)
         if ok {
+            let stamp = AppGroup.fileStamp(of: Self.fileName)
+            Self.cacheLock.lock()
             Self.cached = self
-            Self.cachedStamp = AppGroup.fileStamp(of: Self.fileName)
+            Self.cachedStamp = stamp
+            Self.cacheLock.unlock()
             if notify { AppGroupNotifications.post(AppGroupNotifications.themeChanged) }
         }
         return ok
@@ -704,6 +727,7 @@ struct ThemeCustomization: Codable, Equatable {
         let accentText = cAccent != nil
             ? (accent.isDarkColor ? HexColor("#FFFFFF") : HexColor("#0A0A0A"))
             : base.accentText
+        let readableHighlight = accent.ensuredReadable(on: toolbarBg, minimumRatio: 3.5, fallback: keyText)
 
         return KeyboardThemePreset(
             id: base.id,
@@ -723,7 +747,7 @@ struct ThemeCustomization: Codable, Equatable {
             keyHintText: keyHint,
             accentText: accentText,
             candidateText: keyText,
-            candidateHighlight: accent,
+            candidateHighlight: readableHighlight,
             keyShadowHex: effectiveDark ? HexColor("#000000") : HexColor("#898A8D"),
             keyShadowOpacity: min(0.85, max(0.0, (effectiveDark ? 0.45 : 0.36) * keyShadowScale))
         )

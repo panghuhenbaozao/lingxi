@@ -154,6 +154,19 @@ struct AIProviderProfile: Codable, Identifiable, Equatable {
     var fetchedModels: [AIModelInfo] = []
     var customHeaders: [String: String] = [:]
 
+    /// 来自哪个服务商预设（AIServicePreset.id），决定图标与获取 Key 的链接；旧数据为空
+    var presetID: String = ""
+    /// 第一个 Key 之外的其他 Key；第一个仍写在 apiKey，旧版本照常读取
+    var additionalAPIKeys: [String] = []
+    /// 打开后每次请求轮流用下一个 Key；关闭时按顺序用
+    var rotateKeys: Bool = false
+    /// 用户勾选的模型，出现在切换列表和任务分配里
+    var enabledModels: [String] = []
+    /// 模型显示名，例如 deepseek-chat 显示成 V3
+    var modelAliases: [String: String] = [:]
+    /// 这个服务每月的参考预算（人民币），0 表示不设预算
+    var monthlyBudgetCNY: Double = 0
+
     init(
         id: String = UUID().uuidString,
         name: String,
@@ -202,6 +215,12 @@ struct AIProviderProfile: Codable, Identifiable, Equatable {
         thinkingBudget = try c.decodeIfPresent(Int.self, forKey: .thinkingBudget) ?? 2048
         fetchedModels = try c.decodeIfPresent([AIModelInfo].self, forKey: .fetchedModels) ?? []
         customHeaders = try c.decodeIfPresent([String: String].self, forKey: .customHeaders) ?? [:]
+        presetID = try c.decodeIfPresent(String.self, forKey: .presetID) ?? ""
+        additionalAPIKeys = try c.decodeIfPresent([String].self, forKey: .additionalAPIKeys) ?? []
+        rotateKeys = try c.decodeIfPresent(Bool.self, forKey: .rotateKeys) ?? false
+        enabledModels = try c.decodeIfPresent([String].self, forKey: .enabledModels) ?? []
+        modelAliases = try c.decodeIfPresent([String: String].self, forKey: .modelAliases) ?? [:]
+        monthlyBudgetCNY = AIUsageBudget.sanitized(try c.decodeIfPresent(Double.self, forKey: .monthlyBudgetCNY) ?? 0)
     }
 }
 
@@ -490,78 +509,6 @@ struct PersonalStyleDNA: Codable, Equatable {
     }
 }
 
-/// AI 单次调用消耗与延迟账本记录（纯数值元数据，不含原文；兼容真实 Token 与字符统计）。
-struct AIUsageLedgerEntry: Codable, Identifiable, Equatable {
-    var id: String = UUID().uuidString
-    var timestamp: Int = Int(Date().timeIntervalSince1970)
-    var provider: String
-    var model: String
-    var feature: String
-    var thinkingMode: String
-    var ttftMs: Int
-    var totalMs: Int
-    var inputChars: Int
-    var outputChars: Int
-    var thoughtChars: Int
-    var promptTokens: Int? = nil
-    var completionTokens: Int? = nil
-    var reasoningTokens: Int? = nil
-
-    init(
-        id: String = UUID().uuidString,
-        timestamp: Int = Int(Date().timeIntervalSince1970),
-        provider: String,
-        model: String,
-        feature: String,
-        thinkingMode: String,
-        ttftMs: Int,
-        totalMs: Int,
-        inputChars: Int,
-        outputChars: Int,
-        thoughtChars: Int,
-        promptTokens: Int? = nil,
-        completionTokens: Int? = nil,
-        reasoningTokens: Int? = nil
-    ) {
-        self.id = id
-        self.timestamp = timestamp
-        self.provider = provider
-        self.model = model
-        self.feature = feature
-        self.thinkingMode = thinkingMode
-        self.ttftMs = ttftMs
-        self.totalMs = totalMs
-        self.inputChars = inputChars
-        self.outputChars = outputChars
-        self.thoughtChars = thoughtChars
-        self.promptTokens = promptTokens
-        self.completionTokens = completionTokens
-        self.reasoningTokens = reasoningTokens
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        timestamp = try c.decodeIfPresent(Int.self, forKey: .timestamp) ?? Int(Date().timeIntervalSince1970)
-        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
-        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
-        feature = try c.decodeIfPresent(String.self, forKey: .feature) ?? ""
-        thinkingMode = try c.decodeIfPresent(String.self, forKey: .thinkingMode) ?? "auto"
-        ttftMs = try c.decodeIfPresent(Int.self, forKey: .ttftMs) ?? 0
-        totalMs = try c.decodeIfPresent(Int.self, forKey: .totalMs) ?? 0
-        inputChars = try c.decodeIfPresent(Int.self, forKey: .inputChars) ?? 0
-        outputChars = try c.decodeIfPresent(Int.self, forKey: .outputChars) ?? 0
-        thoughtChars = try c.decodeIfPresent(Int.self, forKey: .thoughtChars) ?? 0
-        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens)
-        completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens)
-        reasoningTokens = try c.decodeIfPresent(Int.self, forKey: .reasoningTokens)
-    }
-
-    var totalReportedTokens: Int {
-        (promptTokens ?? 0) + (completionTokens ?? 0)
-    }
-}
-
 /// App 内「AI 写作工作台」多轮对话消息条目（仅存本机，便于随时续聊）。
 struct AIChatTurn: Codable, Identifiable, Equatable {
     var id: String = UUID().uuidString
@@ -569,6 +516,7 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
     var content: String
     var thought: String = ""
     var model: String = ""
+    var serviceName: String = ""
     var skillTitle: String = ""
     var hasImageAttachment: Bool = false
     var ttftMs: Int? = nil
@@ -585,7 +533,8 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
         hasImageAttachment: Bool = false,
         ttftMs: Int? = nil,
         totalMs: Int? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        serviceName: String = ""
     ) {
         self.id = id
         self.role = role
@@ -597,6 +546,7 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
         self.ttftMs = ttftMs
         self.totalMs = totalMs
         self.createdAt = createdAt
+        self.serviceName = serviceName
     }
 
     init(from decoder: Decoder) throws {
@@ -606,6 +556,7 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
         content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
         thought = try c.decodeIfPresent(String.self, forKey: .thought) ?? ""
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? ""
         skillTitle = try c.decodeIfPresent(String.self, forKey: .skillTitle) ?? ""
         hasImageAttachment = try c.decodeIfPresent(Bool.self, forKey: .hasImageAttachment) ?? false
         ttftMs = try c.decodeIfPresent(Int.self, forKey: .ttftMs)
@@ -622,6 +573,8 @@ struct AIWorkbenchThread: Codable, Identifiable, Equatable {
     var isPinned: Bool = false
     var turns: [AIChatTurn] = []
     var updatedAt: Date = Date()
+    /// 这个对话单独选的服务和模型；为空时跟随当前 AI
+    var route: AIRoute? = nil
 
     func exportMarkdown() -> String {
         var lines: [String] = ["# \(title)", ""]
@@ -771,25 +724,6 @@ enum AIWorkbenchSessionStore {
     }
 }
 
-enum AIUsageLedgerStore {
-    private static let fileName = "lingxi_ai_usage_ledger.json"
-
-    static func load() -> [AIUsageLedgerEntry] {
-        AppGroup.readJSON([AIUsageLedgerEntry].self, from: fileName) ?? []
-    }
-
-    static func append(_ entry: AIUsageLedgerEntry) {
-        var list = load()
-        list.insert(entry, at: 0)
-        if list.count > 200 { list = Array(list.prefix(200)) }
-        _ = AppGroup.writeJSON(list, to: fileName)
-    }
-
-    static func clear() {
-        _ = AppGroup.writeJSON([AIUsageLedgerEntry](), to: fileName)
-    }
-}
-
 /// 最近在键盘内由 AI 生成的回答历史记录（仅存本机，支持键盘内随时翻阅、一键复制与重新插入）。
 struct AIRecentResultItem: Codable, Identifiable, Equatable {
     var id: String = UUID().uuidString
@@ -824,6 +758,7 @@ enum AIRecentHistoryStore {
     }
 
     static func record(title: String, output: String, prompt: String = "") {
+        guard !LingxiSettings.load().incognitoModeEnabled else { return }
         let clean = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clean.count >= 2 else { return }
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -960,6 +895,8 @@ struct CustomAIPromptTemplate: Codable, Identifiable, Equatable {
     var isAIGenerated: Bool = false
     var isPinned: Bool = false
     var useDeepModel: Bool = false
+    /// 这个技能单独指定的服务和模型；为空时按「润色与改写」任务分配
+    var route: AIRoute? = nil
 
     init(
         id: String = UUID().uuidString,
@@ -969,7 +906,8 @@ struct CustomAIPromptTemplate: Codable, Identifiable, Equatable {
         category: String = "效率沟通",
         isAIGenerated: Bool = false,
         isPinned: Bool = false,
-        useDeepModel: Bool = false
+        useDeepModel: Bool = false,
+        route: AIRoute? = nil
     ) {
         self.id = id
         self.title = title
@@ -979,6 +917,7 @@ struct CustomAIPromptTemplate: Codable, Identifiable, Equatable {
         self.isAIGenerated = isAIGenerated
         self.isPinned = isPinned
         self.useDeepModel = useDeepModel
+        self.route = route
     }
 
     init(from decoder: Decoder) throws {
@@ -991,6 +930,7 @@ struct CustomAIPromptTemplate: Codable, Identifiable, Equatable {
         isAIGenerated = try c.decodeIfPresent(Bool.self, forKey: .isAIGenerated) ?? false
         isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         useDeepModel = try c.decodeIfPresent(Bool.self, forKey: .useDeepModel) ?? false
+        route = try c.decodeIfPresent(AIRoute.self, forKey: .route)
     }
 
     var effectiveSystemPrompt: String {
@@ -1172,6 +1112,8 @@ struct AIConfig: Codable, Equatable {
     static let defaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
     static let defaultAnthropicBaseURL = "https://api.anthropic.com"
     static let defaultAnthropicModel = "claude-sonnet-4-20250514"
+    /// 服务列表数据版本；旧文件没有这个字段，读出来是 0，需要迁移
+    static let currentServicesSchemaVersion = 1
     static let defaultKeyboardBuiltinActions: [AIPresetAction] = [
         .polish, .proofread, .smartContinue, .translateEn, .translateZh, .summarize, .organizeVoice, .structureList
     ]
@@ -1208,6 +1150,9 @@ struct AIConfig: Codable, Equatable {
     // 多服务商档案
     var profiles: [AIProviderProfile] = []
     var activeProfileID: String? = nil
+    var servicesSchemaVersion: Int = AIConfig.currentServicesSchemaVersion
+    /// 按任务单独指定的服务和模型，键是 AITask.rawValue
+    var taskRoutes: [String: AIRoute] = [:]
 
     // 个人人设、场景、提示词库、文风 DNA、背景知识卡与键盘 AI 栏排布
     var customPersonaPrompt: String = ""
@@ -1266,6 +1211,8 @@ struct AIConfig: Codable, Equatable {
         maxOutputTokens = max(256, min(16384, try c.decodeIfPresent(Int.self, forKey: .maxOutputTokens) ?? 2048))
         profiles = try c.decodeIfPresent([AIProviderProfile].self, forKey: .profiles) ?? []
         activeProfileID = try c.decodeIfPresent(String.self, forKey: .activeProfileID)
+        servicesSchemaVersion = try c.decodeIfPresent(Int.self, forKey: .servicesSchemaVersion) ?? 0
+        taskRoutes = try c.decodeIfPresent([String: AIRoute].self, forKey: .taskRoutes) ?? [:]
         customPersonaPrompt = try c.decodeIfPresent(String.self, forKey: .customPersonaPrompt) ?? ""
         activeScenePersona = try c.decodeIfPresent(AIScenePersona.self, forKey: .activeScenePersona) ?? .auto
         customPrompts = try c.decodeIfPresent([CustomAIPromptTemplate].self, forKey: .customPrompts) ?? CustomAIPromptTemplate.defaultTemplates
@@ -1288,6 +1235,10 @@ struct AIConfig: Codable, Equatable {
 
     static func load() -> AIConfig {
         var cfg = AppGroup.readJSON(AIConfig.self, from: fileName) ?? AIConfig()
+        // 旧版本数据整理成服务列表后立即写盘，之后读取不再迁移
+        if cfg.migrateServicesIfNeeded() {
+            _ = AppGroup.writeJSON(cfg, to: fileName, protected: true)
+        }
         // 云端 E2EE 拉取的无密钥智脑快照自动增量并集合入，绝不覆盖本地新增条目或 API Key
         if let synced = AppGroup.readJSON(AIPromptsSyncPayload.self, from: promptsSyncFileName) {
             if !synced.customPrompts.isEmpty {
@@ -1349,7 +1300,10 @@ struct AIConfig: Codable, Equatable {
         )
         _ = AppGroup.writeJSON(syncPayload, to: Self.promptsSyncFileName, protected: true)
         _ = AppGroup.writeJSON(styleDNA, to: PersonalStyleDNA.fileName, protected: true)
-        let ok = AppGroup.writeJSON(self, to: Self.fileName, protected: true)
+        // 直接改了当前模型等字段时先写回当前服务，切走再切回不会丢
+        var persisted = self
+        persisted.syncActiveServiceFromWorkingCopy()
+        let ok = AppGroup.writeJSON(persisted, to: Self.fileName, protected: true)
         if ok {
             AppGroupNotifications.post(AppGroupNotifications.aiConfigChanged)
         }
@@ -1536,11 +1490,9 @@ struct AIConfig: Codable, Equatable {
         return nil
     }
 
-    /// 兼容本地 Ollama 等无需 API Key 的局域网模型端点
+    /// 兼容本地 Ollama、LM Studio 或局域网代理等无需 API Key 的本地模型端点
     var isLocalNoKeyEndpoint: Bool {
-        guard provider == .openAICompatible else { return false }
-        let lower = openAIBaseURL.lowercased()
-        return lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("192.168.") || lower.contains("10.")
+        AIEndpointClassifier.isLocal(activeBaseURL)
     }
 
     var isConfigured: Bool {
@@ -1598,18 +1550,23 @@ struct AIConfig: Codable, Equatable {
     mutating func activateProfile(_ profile: AIProviderProfile) {
         activeProfileID = profile.id
         provider = profile.provider
+        // 工作副本只保留当前服务那种协议的 Key，删掉的服务不会把旧 Key 留在口令和备份里
+        geminiAPIKey = ""
+        openAIAPIKey = ""
+        anthropicAPIKey = ""
+        let primaryKey = profile.apiKeys.first ?? ""
         switch profile.provider {
         case .gemini:
             geminiBaseURL = profile.baseURL.isEmpty ? Self.defaultGeminiBaseURL : profile.baseURL
-            geminiAPIKey = profile.apiKey
+            geminiAPIKey = primaryKey
             geminiModel = profile.model
         case .openAICompatible:
             openAIBaseURL = profile.baseURL
-            openAIAPIKey = profile.apiKey
+            openAIAPIKey = primaryKey
             openAIModel = profile.model
         case .anthropic:
             anthropicBaseURL = profile.baseURL.isEmpty ? Self.defaultAnthropicBaseURL : profile.baseURL
-            anthropicAPIKey = profile.apiKey
+            anthropicAPIKey = primaryKey
             anthropicModel = profile.model
         }
         fastModel = profile.fastModel

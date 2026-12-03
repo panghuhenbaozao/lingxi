@@ -260,7 +260,7 @@ function maskEmail(email) {
 function isSensitiveClipboardText(text) {
   const t = String(text || "").trim();
   if (!t) return false;
-  if (t.startsWith("LXBRIDGE1:")) return true;
+  if (t.includes("LXBRIDGE1:") || t.includes("LXRECEIPT1:") || t.includes("LXRECEIPT2:")) return true;
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(t)) return true;
   if (/\b\d{17}[\dXx]\b/.test(t)) return true;
   if (/(?:password|passwd|密码)\s*[:=：]\s*\S{6,}/i.test(t)) return true;
@@ -689,8 +689,8 @@ export default {
         const uname = String(b.username || "Apple 用户").trim() || "Apple 用户";
         const pseudoEmail = `apple_${randHex(5)}@icloud.lingxi.ime`;
         await env.DB.prepare(
-          "INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,?,?,?,?,?,?,1,?,?,?,?)"
-        ).bind(uid, pseudoEmail, uname, await hashPw(randHex(16)), await sha256(rawKey), rawKey.slice(0, 14) + "...", salt, now, now, now, now).run();
+          "INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,?,?,?,?,?,?,0,0,?,?,?)"
+        ).bind(uid, pseudoEmail, uname, await hashPw(randHex(16)), await sha256(rawKey), rawKey.slice(0, 14) + "...", salt, now, now, now).run();
         await env.DB.prepare(
           "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)"
         ).bind(credId, uid, pubSpki, "Apple iCloud Passkey", now).run();
@@ -751,6 +751,18 @@ export default {
           return eres(400, "BAD_REQUEST", "Apple Face ID 硬件凭证无效或已过期");
         }
         const pubBytes = b64uDec(pubB64);
+        const pubDigest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", pubBytes)))
+          .map((x) => x.toString(16).padStart(2, "0"))
+          .join("")
+          .slice(0, 32);
+        if (pubDigest !== hwId) {
+          return eres(401, "INVALID_HARDWARE_ID", "硬件标识与公钥哈希不匹配");
+        }
+        const credKey = `apple_hw_${hwId}`;
+        const existingCred = await env.DB.prepare("SELECT * FROM passkey_credentials WHERE cred_id = ?").bind(credKey).first();
+        if (existingCred && existingCred.public_key_spki_b64 !== pubB64) {
+          return eres(401, "KEY_MISMATCH", "硬件公钥与已绑定账号不一致");
+        }
         const sigBytes = derToP1363(b64uDec(sigB64));
         const msgBytes = enc.encode(`${hwId}|${ts}`);
         const keyFmt = pubBytes.length === 65 ? "raw" : "spki";
@@ -758,8 +770,6 @@ export default {
         const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, pubKey, sigBytes, msgBytes);
         if (!ok) return eres(401, "INVALID_SIGNATURE", "Face ID 安全隔区硬件签名校验失败");
 
-        const credKey = `apple_hw_${hwId}`;
-        const existingCred = await env.DB.prepare("SELECT * FROM passkey_credentials WHERE cred_id = ?").bind(credKey).first();
         let u = existingCred ? await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(existingCred.user_id).first() : null;
         let rawKey = null;
         if (!u) {
@@ -768,8 +778,8 @@ export default {
           const uname = String(b.username || "Apple 用户").trim() || "Apple 用户";
           const email = String(b.email || "").trim().toLowerCase() || `apple_${hwId.slice(0, 8)}@icloud.lingxi.ime`;
           await env.DB.prepare(
-            "INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,?,?,?,?,?,?,1,?,?,?,?)"
-          ).bind(uid, email, uname, await hashPw(randHex(16)), await sha256(rawKey), rawKey.slice(0, 14) + "...", salt, now, now, now, now).run();
+            "INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,?,?,?,?,?,?,0,0,?,?,?)"
+          ).bind(uid, email, uname, await hashPw(randHex(16)), await sha256(rawKey), rawKey.slice(0, 14) + "...", salt, now, now, now).run();
           await env.DB.prepare(
             "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)"
           ).bind(credKey, uid, pubB64, "Apple Face ID Hardware Key", now).run();
@@ -852,7 +862,7 @@ export default {
         if (np.length < 6) return eres(400, "WEAK_PASSWORD", "新密码至少 6 位");
         const ns = b.rotateE2EESalt ? randHex(32) : a.user.e2ee_salt;
         await env.DB.prepare("UPDATE users SET password_hash=?, e2ee_salt=?, updated_at=? WHERE id=?").bind(await hashPw(np), ns, nowSec(), a.user.id).run();
-        return jres({ ok: true, e2eeSalt: ns });
+        return jres({ ok: true, e2eeSalt: ns, newE2eeSalt: ns });
       }
 
       // 5. E2EE Sync
@@ -921,8 +931,23 @@ export default {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const b = await rjson(request);
-        let daObj = b;
-        if (Array.isArray(b.words)) {
+        let daObj;
+        if (b.domainScores && typeof b.domainScores === "object" && (!Array.isArray(b.words) || b.words.length === 0)) {
+          const scores = {};
+          for (const [k, v] of Object.entries(b.domainScores)) {
+            const n = Math.max(0, Number(v) || 0);
+            if (n > 0) scores[String(k)] = n;
+          }
+          const primary = String(b.primaryDomain || Object.entries(scores).sort((x, y) => y[1] - x[1])[0]?.[0] || "综合通用");
+          daObj = {
+            primaryDomain: primary,
+            domainScores: scores,
+            analyzedWordCount: Math.max(0, Number(b.analyzedWordCount || 0)),
+            avgLexiconWordLength: Number(Number(b.avgLexiconWordLength || 0).toFixed(2)),
+            preferredTone: String(b.preferredTone || "自然流畅"),
+            topTerms: []
+          };
+        } else if (Array.isArray(b.words)) {
           const domKeywords = {
             "科技与研发": ["代码", "接口", "部署", "服务器", "数据库", "算法", "模型", "前端", "后端", "架构", "测试", "编译", "函数", "并发", "灵犀"],
             "商务与职场": ["收到", "会议", "汇报", "方案", "进度", "合作", "排期", "辛苦", "确认", "合同", "客户", "需求", "复盘", "对齐"],
@@ -944,8 +969,10 @@ export default {
             analyzedWordCount: cleaned.length,
             avgLexiconWordLength: avgLen,
             preferredTone: String(b.preferredTone || "自然流畅"),
-            topTerms: cleaned.slice(0, 12)
+            topTerms: []
           };
+        } else {
+          daObj = { primaryDomain: "综合通用", domainScores: {}, analyzedWordCount: 0, avgLexiconWordLength: 0, preferredTone: String(b.preferredTone || "自然流畅"), topTerms: [] };
         }
         await recomputeProfile(env, a.user.id);
         await env.DB.prepare("UPDATE user_typing_profiles SET domain_affinity_json=?, updated_at=? WHERE user_id=?").bind(JSON.stringify(daObj), nowSec(), a.user.id).run();
@@ -976,10 +1003,11 @@ export default {
         if (txt.length > 8192) return eres(400, "BAD_REQUEST", "跨屏传输文本不得超过 8192 字符");
         if (isSensitiveClipboardText(txt)) return eres(400, "SENSITIVE_BLOCKED", "L1 安全防线：检测到身份证号、私钥、密码或侧载口令，已拒绝跨屏中转");
         const now = nowSec(), otp = extractOTP(txt), cat = otp ? "code" : (/^https?:\/\//i.test(txt) ? "url" : "text");
+        const sender = String(b.senderDevice || "Web/iPhone");
         await env.DB.prepare("DELETE FROM clipboard_relays WHERE expires_at < ?").bind(now).run();
         const ins = await env.DB.prepare("INSERT INTO clipboard_relays (pair_code,content_text,category,extracted_code,sender_device,created_at,expires_at) VALUES (?,?,?,?,?,?,?)")
-          .bind(pc, txt, cat, otp, String(b.senderDevice || "Web/iPhone"), now, now + 600).run();
-        return jres({ ok: true, id: ins.meta?.last_row_id || 0, pairCode: pc, category: cat, extractedCode: otp }, 201);
+          .bind(pc, txt, cat, otp, sender, now, now + 600).run();
+        return jres({ ok: true, id: ins.meta?.last_row_id || 0, pairCode: pc, contentText: txt, category: cat, extractedCode: otp, senderDevice: sender, createdAt: now }, 201);
       }
 
       if (m === "GET" && path === "/api/v1/relay/clipboard") {
@@ -1004,7 +1032,7 @@ export default {
         const [uCnt, sCnt, pCnt] = await Promise.all([
           env.DB.prepare("SELECT COUNT(*) AS c FROM users").first(),
           env.DB.prepare("SELECT COUNT(*) AS c FROM sync_records WHERE tombstone=0").first(),
-          env.DB.prepare("SELECT COUNT(*) AS c FROM community_packs").first(),
+          env.DB.prepare("SELECT COUNT(*) AS c FROM community_lexicons").first(),
         ]);
         return jres({
           openCoreLicense: "MIT Permanent Open-Core",

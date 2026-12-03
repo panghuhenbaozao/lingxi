@@ -190,10 +190,12 @@ def extract_otp_code(text: str) -> Optional[str]:
 
 
 def is_sensitive_clipboard(text: str) -> bool:
-    """L1 敏感剪贴板过滤：屏蔽 18 位身份证号、私钥或显式密码串。"""
+    """L1 敏感剪贴板过滤：屏蔽 18 位身份证号、私钥、显式密码串或个人签名配置/回执口令。"""
     trimmed = text.strip()
     if not trimmed:
         return False
+    if "LXBRIDGE1:" in trimmed or "LXRECEIPT1:" in trimmed or "LXRECEIPT2:" in trimmed:
+        return True
     if "-----BEGIN " in trimmed and "PRIVATE KEY-----" in trimmed:
         return True
     if re.search(r"(?<![0-9])[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9])", trimmed):
@@ -286,6 +288,20 @@ def _p256_scalar_mult(k: int, point: Tuple[int, int]) -> Optional[Tuple[int, int
         addend = _p256_point_add(addend, addend)
         k >>= 1
     return result
+
+
+def parse_ec_p256_point_flexible(pub_bytes: bytes) -> Tuple[int, int]:
+    """支持未压缩 65 字节原始公钥 (0x04||X||Y，iOS CryptoKit x963Representation) 与 SPKI DER 公钥。"""
+    if len(pub_bytes) == 65 and pub_bytes[0] == 0x04:
+        return int.from_bytes(pub_bytes[1:33], "big"), int.from_bytes(pub_bytes[33:65], "big")
+    return parse_spki_ec_p256_point(pub_bytes)
+
+
+def parse_ecdsa_signature_flexible(sig_bytes: bytes) -> Tuple[int, int]:
+    """支持 64 字节 IEEE P1363 (R||S，iOS CryptoKit rawRepresentation) 与 ASN.1 DER 签名。"""
+    if len(sig_bytes) == 64:
+        return int.from_bytes(sig_bytes[:32], "big"), int.from_bytes(sig_bytes[32:], "big")
+    return parse_der_ecdsa_signature(sig_bytes)
 
 
 def verify_ecdsa_p256(pub_point: Tuple[int, int], msg_hash: bytes, r: int, s: int) -> bool:
@@ -565,7 +581,114 @@ class LingxiDatabase:
                         conn.execute(alter_sql)
                     except sqlite3.OperationalError:
                         pass
+                now = int(time.time())
+                for pack in COMMUNITY_LEXICON_PACKS:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO community_lexicons
+                            (id, name, category, author, version, description, tsv, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pack["id"],
+                            pack["name"],
+                            pack.get("category", "社区专题"),
+                            pack.get("author", "Lingxi"),
+                            pack.get("version", "1.0.0"),
+                            pack.get("description", ""),
+                            pack["tsv"],
+                            now,
+                        ),
+                    )
                 conn.commit()
+            finally:
+                conn.close()
+
+    def list_community_packs(self) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, name, category, author, version, description, tsv, created_at FROM community_lexicons ORDER BY created_at DESC"
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "category": r["category"],
+                    "author": r["author"],
+                    "version": r["version"],
+                    "description": r["description"],
+                    "tsv": r["tsv"],
+                    "wordCount": max(1, len([ln for ln in r["tsv"].splitlines() if ln.strip() and not ln.strip().startswith("#")])),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def get_community_pack(self, pack_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            r = conn.execute(
+                "SELECT id, name, category, author, version, description, tsv FROM community_lexicons WHERE id = ?",
+                (pack_id,),
+            ).fetchone()
+            if not r:
+                return None
+            return {
+                "id": r["id"],
+                "name": r["name"],
+                "category": r["category"],
+                "author": r["author"],
+                "version": r["version"],
+                "description": r["description"],
+                "tsv": r["tsv"],
+                "wordCount": max(1, len([ln for ln in r["tsv"].splitlines() if ln.strip() and not ln.strip().startswith("#")])),
+            }
+        finally:
+            conn.close()
+
+    def create_community_pack(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(payload.get("name", "")).strip() or "社区贡献词包"
+        category = str(payload.get("category", "")).strip() or "社区专题"
+        author = str(payload.get("author", "Web Console Contributor")).strip() or "Community"
+        version = str(payload.get("version", "1.0.0")).strip() or "1.0.0"
+        description = str(payload.get("description", "开源社区共创 TSV 专题词库包")).strip()
+        tsv = str(payload.get("tsv", "")).strip() or "lx\t灵犀输入法"
+        pack_id = f"comm_{secrets.token_hex(3)}"
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO community_lexicons
+                        (id, name, category, author, version, description, tsv, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pack_id, name, category, author, version, description, tsv, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "id": pack_id,
+            "name": name,
+            "category": category,
+            "author": author,
+            "version": version,
+            "description": description,
+            "tsv": tsv,
+            "wordCount": max(1, len([ln for ln in tsv.splitlines() if ln.strip() and not ln.strip().startswith("#")])),
+        }
+
+    def delete_community_pack(self, pack_id: str) -> bool:
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM community_lexicons WHERE id = ?", (pack_id,))
+                conn.commit()
+                return cur.rowcount > 0
             finally:
                 conn.close()
 
@@ -663,16 +786,9 @@ class LingxiDatabase:
                     INSERT INTO users
                         (id, email, username, password_hash, api_key_hash, api_key_prefix, e2ee_salt,
                          analytics_opt_in, opt_in_at, created_at, updated_at, last_login_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                     """,
-                    (user_id, email_clean, username_clean, pw_hash, api_key_hash, api_key_prefix, e2ee_salt, now, now, now, now),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO consent_records (id, user_id, scope, granted, at, ip, policy_version)
-                    VALUES (?, ?, 'typing_analytics', 1, ?, '127.0.0.1', '2026.11-v1')
-                    """,
-                    (str(uuid.uuid4()), user_id, now),
+                    (user_id, email_clean, username_clean, pw_hash, api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
                 )
                 conn.execute(
                     "INSERT OR IGNORE INTO user_typing_profiles (user_id, updated_at) VALUES (?, ?)",
@@ -707,7 +823,9 @@ class LingxiDatabase:
                 conn.close()
 
     def sign_in_with_apple(self, identity_token_b64: str, apple_user: str, device_id: str = "ios-default") -> Dict[str, Any]:
-        apple_sub = apple_user.strip() or _sha256_hex(identity_token_b64)[:24]
+        apple_sub = apple_user.strip() or (_sha256_hex(identity_token_b64)[:24] if identity_token_b64.strip() else "")
+        if not apple_sub:
+            raise ValueError("缺少有效 Apple 身份凭证")
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -724,9 +842,88 @@ class LingxiDatabase:
                         INSERT INTO users
                             (id, username, apple_sub, api_key_hash, api_key_prefix, e2ee_salt,
                              analytics_opt_in, opt_in_at, created_at, updated_at, last_login_at)
-                        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                         """,
-                        (user_id, username, apple_sub, api_key_hash, api_key_prefix, e2ee_salt, now, now, now, now),
+                        (user_id, username, apple_sub, api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO user_typing_profiles (user_id, updated_at) VALUES (?, ?)",
+                        (user_id, now),
+                    )
+                    user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                session = self._issue_session(conn, user_row, device_id, raw_api_key=raw_api_key)
+                conn.commit()
+                return session
+            finally:
+                conn.close()
+
+    def sign_in_with_apple_hardware_key(
+        self,
+        hardware_id: str,
+        public_key_b64: str,
+        signature_b64: str,
+        timestamp: int,
+        username: str = "Apple 用户",
+        email: str = "",
+        device_id: str = "ios-faceid",
+    ) -> Dict[str, Any]:
+        """校验 iOS Face ID 安全隔区 P-256 ECDSA 硬件签名并绑定公钥，彻底杜绝空 ID 串号与公钥替换。"""
+        hw_id = hardware_id.strip()
+        pub_b64 = public_key_b64.strip()
+        sig_b64 = signature_b64.strip()
+        now = int(time.time())
+        if not hw_id or not pub_b64 or not sig_b64 or abs(now - int(timestamp)) > 86400:
+            raise ValueError("Apple Face ID 硬件凭证无效或已过期")
+        try:
+            pub_bytes = _b64url_decode(pub_b64)
+            sig_bytes = _b64url_decode(sig_b64)
+            pub_point = parse_ec_p256_point_flexible(pub_bytes)
+            r, s = parse_ecdsa_signature_flexible(sig_bytes)
+        except Exception as exc:
+            raise ValueError(f"硬件公钥或签名格式无效: {exc}") from exc
+
+        expected_hw_id = hashlib.sha256(pub_bytes).hexdigest()[:32]
+        if not hmac.compare_digest(expected_hw_id, hw_id):
+            raise PermissionError("硬件标识与公钥哈希不匹配")
+
+        msg_hash = hashlib.sha256(f"{hw_id}|{int(timestamp)}".encode("utf-8")).digest()
+        if not verify_ecdsa_p256(pub_point, msg_hash, r, s):
+            raise PermissionError("Face ID 硬件签名验签失败")
+
+        cred_key = f"apple_hw_{hw_id}"
+        with self._lock:
+            conn = self._connect()
+            try:
+                existing_cred = conn.execute(
+                    "SELECT * FROM passkey_credentials WHERE cred_id = ?", (cred_key,)
+                ).fetchone()
+                if existing_cred and existing_cred["public_key_spki_b64"] != pub_b64:
+                    raise PermissionError("硬件公钥与已绑定账号不一致")
+
+                user_row = (
+                    conn.execute("SELECT * FROM users WHERE id = ?", (existing_cred["user_id"],)).fetchone()
+                    if existing_cred
+                    else None
+                )
+                raw_api_key: Optional[str] = None
+                if not user_row:
+                    user_id = str(uuid.uuid4())
+                    raw_api_key, api_key_hash, api_key_prefix = self._generate_api_key("lx_live_")
+                    e2ee_salt = secrets.token_hex(32)
+                    clean_name = username.strip() or "Apple 用户"
+                    clean_email = email.strip().lower() or f"apple_{hw_id[:8]}@icloud.lingxi.ime"
+                    conn.execute(
+                        """
+                        INSERT INTO users
+                            (id, email, username, password_hash, api_key_hash, api_key_prefix, e2ee_salt,
+                             analytics_opt_in, opt_in_at, created_at, updated_at, last_login_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                        """,
+                        (user_id, clean_email, clean_name, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (cred_key, user_id, pub_b64, "Apple Face ID Hardware Key", now),
                     )
                     conn.execute(
                         "INSERT OR IGNORE INTO user_typing_profiles (user_id, updated_at) VALUES (?, ?)",
@@ -795,9 +992,9 @@ class LingxiDatabase:
                     INSERT INTO users
                         (id, email, username, password_hash, api_key_hash, api_key_prefix, e2ee_salt,
                          analytics_opt_in, opt_in_at, created_at, updated_at, last_login_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
                     """,
-                    (user_id, pseudo_email, uname, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now, now),
+                    (user_id, pseudo_email, uname, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -919,7 +1116,7 @@ class LingxiDatabase:
                     (new_hash, new_salt, now, user_id),
                 )
                 conn.commit()
-                return {"e2eeSalt": new_salt, "rotatedAt": str(now)}
+                return {"ok": True, "e2eeSalt": new_salt, "newE2eeSalt": new_salt, "rotatedAt": str(now)}
             finally:
                 conn.close()
 
@@ -1615,32 +1812,40 @@ class LingxiDatabase:
 
     def analyze_lexicon_habits(self, user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         now = int(time.time())
-        words = [str(w).strip() for w in payload.get("words", []) if str(w).strip()]
         preferred_tone = str(payload.get("preferredTone", "自然流畅")).strip()
+        raw_scores = payload.get("domainScores")
 
-        domain_keywords = {
-            "科技与研发": ["代码", "接口", "部署", "服务器", "数据库", "算法", "模型", "前端", "后端", "架构", "测试", "编译", "函数", "并发", "灵犀"],
-            "商务与职场": ["收到", "会议", "汇报", "方案", "进度", "合作", "排期", "辛苦", "确认", "合同", "客户", "需求", "复盘", "对齐"],
-            "日常与社交": ["哈哈", "吃饭", "开心", "下班", "火锅", "奶茶", "周末", "晚安", "摸鱼", "快递", "朋友", "明天", "休息"],
-            "学术与创作": ["研究", "分析", "论文", "文献", "逻辑", "结构", "实验", "论证", "摘要", "引用", "叙事", "章节"],
-        }
-        domain_scores: Dict[str, int] = {k: 0 for k in domain_keywords}
-        for w in words:
-            for dom, kws in domain_keywords.items():
-                if any(kw in w for kw in kws):
-                    domain_scores[dom] += 1
+        if isinstance(raw_scores, dict) and (not payload.get("words")):
+            active_domains = {str(k): max(0, int(v)) for k, v in raw_scores.items() if int(v) > 0}
+            primary_domain = str(payload.get("primaryDomain") or (max(active_domains.items(), key=lambda kv: kv[1])[0] if active_domains else "综合通用"))
+            analyzed_count = max(0, int(payload.get("analyzedWordCount", sum(active_domains.values()))))
+            avg_len = round(float(payload.get("avgLexiconWordLength", 0.0)), 2)
+        else:
+            words = [str(w).strip() for w in payload.get("words", []) if str(w).strip()]
+            domain_keywords = {
+                "科技与研发": ["代码", "接口", "部署", "服务器", "数据库", "算法", "模型", "前端", "后端", "架构", "测试", "编译", "函数", "并发", "灵犀"],
+                "商务与职场": ["收到", "会议", "汇报", "方案", "进度", "合作", "排期", "辛苦", "确认", "合同", "客户", "需求", "复盘", "对齐"],
+                "日常与社交": ["哈哈", "吃饭", "开心", "下班", "火锅", "奶茶", "周末", "晚安", "摸鱼", "快递", "朋友", "明天", "休息"],
+                "学术与创作": ["研究", "分析", "论文", "文献", "逻辑", "结构", "实验", "论证", "摘要", "引用", "叙事", "章节"],
+            }
+            domain_scores: Dict[str, int] = {k: 0 for k in domain_keywords}
+            for w in words:
+                for dom, kws in domain_keywords.items():
+                    if any(kw in w for kw in kws):
+                        domain_scores[dom] += 1
+            active_domains = {k: v for k, v in domain_scores.items() if v > 0}
+            primary_domain = max(active_domains.items(), key=lambda kv: kv[1])[0] if active_domains else "综合通用"
+            analyzed_count = len(words)
+            avg_len = round(sum(len(w) for w in words) / max(1, len(words)), 2) if words else 0.0
 
-        active_domains = {k: v for k, v in domain_scores.items() if v > 0}
-        primary_domain = max(active_domains.items(), key=lambda kv: kv[1])[0] if active_domains else "综合通用"
-        avg_len = round(sum(len(w) for w in words) / max(1, len(words)), 2) if words else 0.0
-
+        # 零知识防线：服务端绝不持久化用户的明文个人词条
         domain_affinity = {
             "primaryDomain": primary_domain,
             "domainScores": active_domains,
-            "analyzedWordCount": len(words),
+            "analyzedWordCount": analyzed_count,
             "avgLexiconWordLength": avg_len,
             "preferredTone": preferred_tone,
-            "topTerms": words[:12],
+            "topTerms": [],
         }
 
         with self._lock:
@@ -2198,7 +2403,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature",
         )
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2319,20 +2524,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
             # 2. M4 词库社区 TSV 词包订阅接口与可持续发展状态接口
             if path in ("/api/v1/community/lexicons", "/api/v1/community/packs"):
-                packs = [
-                    {
-                        "id": p["id"],
-                        "name": p["name"],
-                        "category": p["category"],
-                        "author": p["author"],
-                        "version": p["version"],
-                        "description": p["description"],
-                        "tsv": p["tsv"],
-                        "wordCount": len([ln for ln in p["tsv"].splitlines() if ln and not ln.startswith("#")]),
-                    }
-                    for p in COMMUNITY_LEXICON_PACKS
-                ]
-                self._send_json(HTTPStatus.OK, {"packs": packs})
+                self._send_json(HTTPStatus.OK, {"packs": self.db.list_community_packs()})
                 return
 
             if path == "/api/v1/sustainability/status":
@@ -2344,7 +2536,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                         "e2eeProtocol": "LXE2 / LXE1 (PBKDF2 + ChaCha20-Poly1305 / AES-256-GCM)",
                         "syncTransports": ["local_noop", "lan_p2p", "e2ee_cloud"],
                         "tiers": ["free", "self_hosted", "pro", "enterprise"],
-                        "communityPacks": len(COMMUNITY_LEXICON_PACKS),
+                        "communityPacks": len(self.db.list_community_packs()),
                         "serverStats": stats,
                     },
                 )
@@ -2352,7 +2544,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/v1/community/lexicons/"):
                 pack_id = path.split("/")[-1]
-                found = next((p for p in COMMUNITY_LEXICON_PACKS if p["id"] == pack_id), None)
+                found = self.db.get_community_pack(pack_id)
                 if not found:
                     self._send_error_json(HTTPStatus.NOT_FOUND, "PACK_NOT_FOUND", f"未找到社区词包: {pack_id}")
                     return
@@ -2477,20 +2669,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             if path in ("/api/v1/community/packs", "/api/v1/community/lexicons"):
                 if not self._require_admin_if_configured():
                     return
-                name = str(body.get("name", "")).strip() or "社区贡献词包"
-                category = str(body.get("category", "")).strip() or "社区专题"
-                tsv = str(body.get("tsv", "")).strip() or "lx\t灵犀输入法"
-                new_pack = {
-                    "id": f"comm_{secrets.token_hex(3)}",
-                    "name": name,
-                    "category": category,
-                    "author": str(body.get("author", "Web Console Contributor")).strip() or "Community",
-                    "version": str(body.get("version", "1.0.0")).strip(),
-                    "description": str(body.get("description", "开源社区共创 TSV 专题词库包")).strip(),
-                    "tsv": tsv,
-                    "wordCount": max(1, len([ln for ln in tsv.splitlines() if ln.strip() and not ln.strip().startswith("#")])),
-                }
-                COMMUNITY_LEXICON_PACKS.insert(0, new_pack)
+                new_pack = self.db.create_community_pack(body)
                 self._send_json(HTTPStatus.CREATED, new_pack)
                 return
 
@@ -2578,11 +2757,28 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, session)
                 return
 
-            if path in ("/api/v1/auth/apple", "/api/v1/auth/apple-device"):
-                hw_id = str(body.get("hardwareKeyID") or body.get("user") or "").strip()
+            if path == "/api/v1/auth/apple-device":
+                session = self.db.sign_in_with_apple_hardware_key(
+                    hardware_id=str(body.get("hardwareID", "")),
+                    public_key_b64=str(body.get("publicKeyRawB64", "")),
+                    signature_b64=str(body.get("signatureB64", "")),
+                    timestamp=int(body.get("timestamp", 0) or 0),
+                    username=str(body.get("username", "Apple 用户")),
+                    email=str(body.get("email", "")),
+                    device_id=str(body.get("deviceID", "ios-faceid")),
+                )
+                self._send_json(HTTPStatus.OK, session)
+                return
+
+            if path == "/api/v1/auth/apple":
+                apple_user = str(body.get("user") or "").strip()
+                identity_token = str(body.get("identityToken", "")).strip()
+                if not apple_user and not identity_token:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "缺少 Apple 身份标识")
+                    return
                 session = self.db.sign_in_with_apple(
-                    identity_token_b64=str(body.get("identityToken", "")),
-                    apple_user=hw_id,
+                    identity_token_b64=identity_token,
+                    apple_user=apple_user,
                     device_id=str(body.get("deviceID", "ios-default")),
                 )
                 self._send_json(HTTPStatus.OK, session)
@@ -2696,9 +2892,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 if not self._require_admin_if_configured():
                     return
                 pack_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
-                before = len(COMMUNITY_LEXICON_PACKS)
-                COMMUNITY_LEXICON_PACKS[:] = [p for p in COMMUNITY_LEXICON_PACKS if p["id"] != pack_id]
-                if len(COMMUNITY_LEXICON_PACKS) == before:
+                if not self.db.delete_community_pack(pack_id):
                     self._send_error_json(HTTPStatus.NOT_FOUND, "PACK_NOT_FOUND", f"未找到社区词包: {pack_id}")
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "deleted": pack_id})
@@ -2910,7 +3104,16 @@ def run_self_test() -> None:
             )
             assert code == 200 and lex_res["profile"]["domainAffinity"]["primaryDomain"] == "科技与研发"
 
-            # 9. B 端企业 API 接入、Scope 校验、计费与 180 天审计流水
+            # 9. GDPR / 个保法合规：默认 analytics_opt_in = False，先显式授权再测试 B 端聚合队列
+            code, consent_res = request_json(
+                "POST",
+                "/api/v1/compliance/consent",
+                {"scope": "typing_analytics", "granted": True, "policyVersion": "2026.11-v1"},
+                headers=bearer,
+            )
+            assert code == 200 and consent_res["granted"] is True
+
+            # 10. B 端企业 API 接入、Scope 校验、计费与 180 天审计流水
             code, b2b_client = request_json("POST", "/api/v1/b2b/clients", {"org": "灵犀企业分析伙伴", "scopes": "profile:read,aggregate:read"})
             assert code == 201 and b2b_client["serviceKey"].startswith("lxb_live_")
             code, b2b_agg = request_json(
@@ -2920,20 +3123,12 @@ def run_self_test() -> None:
             )
             assert code == 200 and b2b_agg["auditLogged"] is True and b2b_agg["optedInCohortSize"] >= 1
 
-            # 10. GDPR / 个保法合规：授权流水、全量数据可携带导出与账号级联注销
-            code, consent_res = request_json(
-                "POST",
-                "/api/v1/compliance/consent",
-                {"scope": "typing_analytics", "granted": True, "policyVersion": "2026.11-v1"},
-                headers=bearer,
-            )
-            assert code == 200 and consent_res["granted"] is True
-
             code, exported = request_json("GET", "/api/v1/compliance/export", headers=bearer)
             assert code == 200 and exported["format"] == "LINGXI-GDPR-PORTABLE-EXPORT"
-            assert len(exported["consentAuditTrail"]) >= 2
+            assert len(exported["consentAuditTrail"]) >= 1
+            assert lex_res["profile"]["domainAffinity"].get("topTerms") == [], "Zero-knowledge: topTerms must not persist plaintext words"
 
-            # 11. 管理端令牌门禁与 Apple 硬件密钥登录路由校验
+            # 11. 管理端令牌门禁与 Apple 硬件密钥 ECDSA 签名登录校验
             prev_admin_token = os.environ.get("LINGXI_ADMIN_TOKEN")
             os.environ["LINGXI_ADMIN_TOKEN"] = "selftest-admin-secret"
             try:
@@ -2949,12 +3144,45 @@ def run_self_test() -> None:
                 else:
                     os.environ["LINGXI_ADMIN_TOKEN"] = prev_admin_token
 
+            # 未签名 / 缺少公钥的硬件登录必须被拒绝（防止串号与认证绕过）
+            code_hw_bad, _ = request_json(
+                "POST",
+                "/api/v1/auth/apple-device",
+                {"hardwareID": "hw_test_0123456789abcdef", "username": "伪造用户"},
+            )
+            assert code_hw_bad == 400, f"Unsigned hardware login must return 400, got {code_hw_bad}"
+
+            # 使用真实 NIST P-256 ECDSA 签名验证硬件密钥登录
+            priv_d = 0x1A2B3C4D5E6F77889900AABBCCDDEEFF112233445566778899AABBCCDDEEFF01
+            pub_pt = _p256_scalar_mult(priv_d, _P256_G)
+            assert pub_pt is not None
+            pub_x963 = b"\x04" + pub_pt[0].to_bytes(32, "big") + pub_pt[1].to_bytes(32, "big")
+            hw_id = hashlib.sha256(pub_x963).hexdigest()[:32]
+            hw_ts = int(time.time())
+            z = int.from_bytes(hashlib.sha256(f"{hw_id}|{hw_ts}".encode("utf-8")).digest(), "big") % _P256_N
+            k = 0x0F1E2D3C4B5A69788796A5B4C3D2E1F00123456789ABCDEF0123456789ABCDEF
+            k_pt = _p256_scalar_mult(k, _P256_G)
+            assert k_pt is not None
+            r_val = k_pt[0] % _P256_N
+            s_val = (pow(k, _P256_N - 2, _P256_N) * (z + r_val * priv_d)) % _P256_N
+            sig_raw = r_val.to_bytes(32, "big") + s_val.to_bytes(32, "big")
             code_hw, hw_res = request_json(
                 "POST",
                 "/api/v1/auth/apple-device",
-                {"hardwareID": "hw_test_0123456789abcdef", "username": "Apple 硬件用户", "deviceID": "iphone-16-pro"},
+                {
+                    "hardwareID": hw_id,
+                    "publicKeyRawB64": _b64url_encode(pub_x963),
+                    "signatureB64": _b64url_encode(sig_raw),
+                    "timestamp": hw_ts,
+                    "username": "Apple 硬件用户",
+                    "deviceID": "iphone-16-pro",
+                },
             )
-            assert code_hw == 200 and hw_res.get("accessToken")
+            assert code_hw == 200 and hw_res.get("accessToken"), f"Signed hardware login failed: {code_hw} {hw_res}"
+
+            # 改密接口必须同时返回 e2eeSalt 与 newE2eeSalt
+            code_pw, pw_res = request_json("POST", "/api/v1/auth/password/change", {"newPassword": "newpassword123"}, headers=bearer)
+            assert code_pw == 200 and pw_res.get("e2eeSalt") and pw_res.get("newE2eeSalt") == pw_res.get("e2eeSalt")
 
             # 12. L5 运维安全：数据库在线热备快照与恢复演练校验（"不演练的备份等于没有"）
             drill_report = run_backup_and_restore_drill(db_file)

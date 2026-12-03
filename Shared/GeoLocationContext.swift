@@ -42,6 +42,7 @@ struct GeoLocationContext: Codable, Equatable {
     var sourceMode: String = "gps" // "gps" | "citySearch"
 
     private static let fileName = "lingxi_geo_context.json"
+    private static let cacheLock = NSLock()
     private static var cached: GeoLocationContext?
     private static var cachedMTime: Date?
     private static var lastStatCheckTime: CFAbsoluteTime = 0
@@ -89,27 +90,43 @@ struct GeoLocationContext: Codable, Equatable {
 
     static func load(force: Bool = false) -> GeoLocationContext {
         let now = CFAbsoluteTimeGetCurrent()
-        // 打字热路径 10 秒内纯内存直返，彻底消除每次敲键的磁盘 stat 系统调用开销
+        cacheLock.lock()
+        // 打字热路径 10 秒内纯内存直返，彻底消除每次敲键的磁盘 stat 系统调用开销与跨线程竞争
         if !force, let cached, now - lastStatCheckTime < 10.0 {
+            cacheLock.unlock()
             return cached
         }
-        lastStatCheckTime = now
+        let prevMTime = cachedMTime
+        let prevCached = cached
+        cacheLock.unlock()
+
         let mtime = AppGroup.modificationDate(of: fileName)
-        if !force, let cached, cachedMTime == mtime {
-            return cached
+        if !force, let prevCached, prevMTime == mtime {
+            cacheLock.lock()
+            lastStatCheckTime = now
+            cacheLock.unlock()
+            return prevCached
         }
         let loaded = AppGroup.readJSON(GeoLocationContext.self, from: fileName) ?? GeoLocationContext()
+        cacheLock.lock()
         cached = loaded
         cachedMTime = mtime
+        lastStatCheckTime = now
+        cacheLock.unlock()
         return loaded
     }
 
     @discardableResult
     func save() -> Bool {
         let ok = AppGroup.writeJSON(self, to: Self.fileName, protected: true)
-        Self.cached = self
-        Self.cachedMTime = AppGroup.modificationDate(of: Self.fileName)
-        Self.lastStatCheckTime = CFAbsoluteTimeGetCurrent()
+        if ok {
+            let mtime = AppGroup.modificationDate(of: Self.fileName)
+            Self.cacheLock.lock()
+            Self.cached = self
+            Self.cachedMTime = mtime
+            Self.lastStatCheckTime = CFAbsoluteTimeGetCurrent()
+            Self.cacheLock.unlock()
+        }
         return ok
     }
 

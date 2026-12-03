@@ -41,6 +41,12 @@ struct LibraryRecordEditor: View {
 
     private var isMaterial: Bool { if case .material = target { return true }; return false }
 
+    private var canSave: Bool {
+        let hasTitle = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return isMaterial ? (hasTitle && hasText && projectID != nil) : (hasTitle && hasText)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -71,7 +77,11 @@ struct LibraryRecordEditor: View {
             .navigationTitle(isMaterial ? "项目资料" : "翻译术语").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("保存") { save() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .fontWeight(.semibold)
+                        .disabled(!canSave)
+                }
             }
         }
     }

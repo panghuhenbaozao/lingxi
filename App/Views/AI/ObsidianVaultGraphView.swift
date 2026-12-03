@@ -390,7 +390,7 @@ struct ObsidianVaultGraphView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing) {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             AICognitiveMemoryDB.shared.deleteVaultNote(slug: note.slug)
                             reloadVault()
@@ -637,6 +637,7 @@ private struct ObsidianNoteDetailSheet: View {
     @State private var editSummary = ""
     @State private var editBody = ""
     @State private var editFolder: VaultNoteFolder = .wiki
+    @State private var sheetToast: String?
 
     init(initialSlug: String, onChanged: @escaping () -> Void, onToast: @escaping (String) -> Void) {
         self._currentSlug = State(initialValue: initialSlug)
@@ -689,6 +690,7 @@ private struct ObsidianNoteDetailSheet: View {
                                 isEditing = false
                                 loadNote(slug: currentSlug)
                                 onChanged()
+                                sheetToast = "已保存笔记并更新知识图谱"
                                 onToast("已保存笔记并更新知识图谱")
                             }
                             .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
@@ -710,6 +712,7 @@ private struct ObsidianNoteDetailSheet: View {
                                 Button {
                                     let md = ObsidianMemoryVaultEngine.renderObsidianMarkdown(note: note, backlinks: backlinkNotes)
                                     UIPasteboard.general.string = md
+                                    sheetToast = "已复制完整 Obsidian .md（含 YAML 与反向链接）"
                                     onToast("已复制完整 Obsidian .md（含 YAML 与反向链接）")
                                 } label: {
                                     Label("复制 .md", systemImage: "doc.on.doc")
@@ -783,11 +786,20 @@ private struct ObsidianNoteDetailSheet: View {
                             }
                         }
                     }
+                } else {
+                    Section {
+                        LXEmptyState(
+                            icon: "doc.questionmark",
+                            title: "未找到这篇笔记",
+                            message: "笔记可能已被删除或尚未建立，可关闭后返回记忆库查看。"
+                        )
+                    }
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle(note?.title ?? "原子笔记")
             .navigationBarTitleDisplayMode(.inline)
+            .lxToast($sheetToast)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("关闭") { dismiss() }

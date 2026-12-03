@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import NaturalLanguage
 import Network
@@ -90,6 +91,27 @@ public struct RelayedClipboardItem: Codable, Equatable, Identifiable {
     public let extractedCode: String?
     public let senderDevice: String
     public let createdAt: Int
+
+    public init(id: Int, pairCode: String, contentText: String, category: String, extractedCode: String?, senderDevice: String, createdAt: Int) {
+        self.id = id
+        self.pairCode = pairCode
+        self.contentText = contentText
+        self.category = category
+        self.extractedCode = extractedCode
+        self.senderDevice = senderDevice
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
+        pairCode = try c.decodeIfPresent(String.self, forKey: .pairCode) ?? ""
+        contentText = try c.decodeIfPresent(String.self, forKey: .contentText) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? "text"
+        extractedCode = try c.decodeIfPresent(String.self, forKey: .extractedCode)
+        senderDevice = try c.decodeIfPresent(String.self, forKey: .senderDevice) ?? "Remote"
+        createdAt = try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? Int(Date().timeIntervalSince1970)
+    }
 }
 
 /// 跨屏剪贴板可选端到端加密信封（由匹配码经 HKDF-SHA256 派生 AES-256-GCM 密钥，前缀 `LXRL1:`；明文自动直通兼容网页端）
@@ -262,7 +284,16 @@ public final class ClipboardRelayService {
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("跨屏秒传失败，请检查后端连接")
         }
-        let rawItem = try JSONDecoder().decode(RelayedClipboardItem.self, from: data)
+        let decodedItem = try JSONDecoder().decode(RelayedClipboardItem.self, from: data)
+        let rawItem = RelayedClipboardItem(
+            id: decodedItem.id,
+            pairCode: decodedItem.pairCode.isEmpty ? code : decodedItem.pairCode,
+            contentText: decodedItem.contentText.isEmpty ? wireText : decodedItem.contentText,
+            category: decodedItem.category,
+            extractedCode: decodedItem.extractedCode,
+            senderDevice: decodedItem.senderDevice.isEmpty ? senderDevice : decodedItem.senderDevice,
+            createdAt: decodedItem.createdAt
+        )
         guard let item = Self.importable(rawItem, pairCode: code) else {
             throw CloudBackendError.badRequest("接力内容校验或解密失败，未保存")
         }
@@ -328,7 +359,9 @@ public final class ClipboardRelayService {
                 do {
                     let (bytes, resp) = try await streamSession.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                        try? await Task.sleep(nanoseconds: 4_000_000_000)
+                        let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        let waitSec: UInt64 = codeStatus == 429 ? 15 : 5
+                        try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
                         continue
                     }
                     struct SSEWrapper: Decodable { let items: [RelayedClipboardItem] }
@@ -351,8 +384,12 @@ public final class ClipboardRelayService {
                             await onUpdate(opened)
                         }
                     }
+                    // 兼容无服务器边缘节点（Cloudflare Worker 单次推流后即关闭 HTTP 200），休眠后再重连防止 429 风暴
+                    if !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
+                    }
                 } catch {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
                 }
             }
         }
@@ -362,6 +399,12 @@ public final class ClipboardRelayService {
 // MARK: - 2. M2 局域网直连同步服务 (LANSyncService —— 基于 Network.framework NWListener/NWConnection + 6 位配对码加密)
 
 /// 同步层三大可插拔实现之二：同 Wi-Fi 双机点对点加密互导（零云端依赖，学 Hamster 仓输入法，使用原生 Network 框架）。
+public struct DiscoveredLANPeer: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let endpoint: NWEndpoint
+}
+
 public final class LANSyncService: SyncService {
     public static let shared = LANSyncService()
 
@@ -370,6 +413,7 @@ public final class LANSyncService: SyncService {
     public var port: UInt16
     private var localVault: [String: [SyncChange]] = [:]
     private var listener: NWListener?
+    private var browser: NWBrowser?
     public private(set) var isListening: Bool = false
     public private(set) var receivedPacketCount: Int = 0
 
@@ -396,7 +440,115 @@ public final class LANSyncService: SyncService {
         return try JSONDecoder().decode([SyncChange].self, from: plain)
     }
 
-    /// 启动局域网 NWListener 监听对端连接，并广播 Bonjour (_lingxi-sync._tcp) 服务实现双机双向加密应答
+    private static let maxFrameBytes = 4 * 1024 * 1024
+
+    /// 4 字节大端长度前缀封帧，避免 TCP 分包截断导致 ChaCha20-Poly1305 解密失败
+    public static func wrapFramed(_ payload: Data) -> Data {
+        var len = UInt32(payload.count).bigEndian
+        var out = Data(bytes: &len, count: 4)
+        out.append(payload)
+        return out
+    }
+
+    /// 拆解 4 字节大端长度前缀帧（供测试与协议校验复用）
+    public static func unwrapFramed(_ framed: Data) -> Data? {
+        guard framed.count >= 4 else { return nil }
+        let length = framed.prefix(4).withUnsafeBytes { Int(UInt32(bigEndian: $0.load(as: UInt32.self))) }
+        guard length > 0, length <= maxFrameBytes, framed.count == 4 + length else { return nil }
+        return Data(framed.dropFirst(4))
+    }
+
+    /// 获取本机 Wi-Fi (en0/en1) 的局域网 IPv4 地址，便于另一台设备直填
+    public static func currentLocalWiFiIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var fallback: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let interface = current.pointee
+            let family = interface.ifa_addr?.pointee.sa_family
+            if family == UInt8(AF_INET), let addr = interface.ifa_addr {
+                let name = String(cString: interface.ifa_name)
+                var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(
+                    addr,
+                    socklen_t(interface.ifa_addr.pointee.sa_len),
+                    &hostBuffer,
+                    socklen_t(hostBuffer.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                ) == 0 {
+                    let ip = String(cString: hostBuffer)
+                    if !ip.isEmpty && ip != "127.0.0.1" && !ip.hasPrefix("169.254.") {
+                        if name == "en0" { return ip }
+                        if fallback == nil && (name.hasPrefix("en") || name.hasPrefix("bridge")) {
+                            fallback = ip
+                        }
+                    }
+                }
+            }
+            ptr = interface.ifa_next
+        }
+        return fallback
+    }
+
+    /// 扫描同一 Wi-Fi 下开启了「允许对方连接」的灵犀设备（Bonjour `_lingxi-sync._tcp`）
+    public func startBrowsingPeers(onUpdate: @escaping ([DiscoveredLANPeer]) -> Void) {
+        stopBrowsingPeers()
+        let descriptor = NWBrowser.Descriptor.bonjour(type: "_lingxi-sync._tcp", domain: nil)
+        let params = NWParameters.tcp
+        let browser = NWBrowser(for: descriptor, using: params)
+        browser.browseResultsChangedHandler = { results, _ in
+            let peers: [DiscoveredLANPeer] = results.compactMap { result in
+                guard case .service(let name, _, _, _) = result.endpoint else { return nil }
+                return DiscoveredLANPeer(id: name, name: name, endpoint: result.endpoint)
+            }.sorted { $0.name < $1.name }
+            DispatchQueue.main.async { onUpdate(peers) }
+        }
+        browser.start(queue: DispatchQueue(label: "com.lingxi.lan.browser"))
+        self.browser = browser
+    }
+
+    public func stopBrowsingPeers() {
+        browser?.cancel()
+        browser = nil
+    }
+
+    private static func receiveExact(_ conn: NWConnection, count: Int, buffer: Data = Data(), completion: @escaping (Data?) -> Void) {
+        if buffer.count >= count {
+            completion(Data(buffer.prefix(count)))
+            return
+        }
+        let remaining = count - buffer.count
+        conn.receive(minimumIncompleteLength: 1, maximumLength: min(remaining, 65_536)) { chunk, _, isComplete, error in
+            if error != nil {
+                completion(nil)
+                return
+            }
+            var next = buffer
+            if let chunk, !chunk.isEmpty { next.append(chunk) }
+            if next.count >= count {
+                completion(Data(next.prefix(count)))
+            } else if isComplete {
+                completion(nil)
+            } else {
+                receiveExact(conn, count: count, buffer: next, completion: completion)
+            }
+        }
+    }
+
+    private static func receiveFramed(_ conn: NWConnection, completion: @escaping (Data?) -> Void) {
+        receiveExact(conn, count: 4) { header in
+            guard let header, header.count == 4 else { completion(nil); return }
+            let length = header.withUnsafeBytes { Int(UInt32(bigEndian: $0.load(as: UInt32.self))) }
+            guard length > 0, length <= maxFrameBytes else { completion(nil); return }
+            receiveExact(conn, count: length, completion: completion)
+        }
+    }
+
+    /// 启动局域网 NWListener 监听对端连接，并广播 Bonjour (_lingxi-sync._tcp) 服务实现双机双向 LWW 加密互导
     public func startListening() throws {
         stopListening()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
@@ -404,22 +556,32 @@ public final class LANSyncService: SyncService {
         listener.service = NWListener.Service(name: "Lingxi-\(pairCode)", type: "_lingxi-sync._tcp")
         listener.newConnectionHandler = { [weak self] conn in
             conn.start(queue: .global(qos: .userInitiated))
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 2 * 1024 * 1024) { data, _, _, _ in
-                if let self, let data, let incoming = try? self.decodeEncryptedFrame(data) {
-                    _ = self.applyToLocalBuffer(incoming)
-                    _ = SyncEngine.makeFullSyncSource().apply(incoming)
-                    self.receivedPacketCount += incoming.count
-
-                    // 双向互导：将本机合并后的最新同步账本加密回传给对端
-                    let hostRecords = Array(SyncLedgerStore().load().records.values)
-                    if !hostRecords.isEmpty, let replyFrame = try? self.encodeEncryptedFrame(hostRecords) {
-                        conn.send(content: replyFrame, completion: .contentProcessed { _ in
-                            conn.cancel()
-                        })
-                        return
-                    }
+            Self.receiveFramed(conn) { data in
+                guard let self, let data, let incoming = try? self.decodeEncryptedFrame(data) else {
+                    conn.cancel()
+                    return
                 }
-                conn.cancel()
+                let ledgerStore = SyncLedgerStore()
+                let source = SyncEngine.makeFullSyncSource()
+                var ledger = ledgerStore.load()
+                let deviceID = SyncInfra.deviceIdentity().deviceID
+                _ = source.collectChanges(deviceID: deviceID, clock: .shared, ledger: &ledger)
+                let outcome = LWWMergeEngine.merge(local: Array(ledger.records.values), remote: incoming)
+                for c in outcome.toApply { LamportClock.shared.observe(remote: c.lamportTS) }
+                _ = source.apply(outcome.toApply)
+                var mergedLedger = ledger
+                mergedLedger.records = Dictionary(uniqueKeysWithValues: outcome.merged.map { ($0.namespace.rawValue + "/" + $0.key, $0) })
+                ledgerStore.save(mergedLedger)
+                _ = self.applyToLocalBuffer(outcome.merged)
+                self.receivedPacketCount += incoming.count
+
+                if let replyFrame = try? self.encodeEncryptedFrame(outcome.merged) {
+                    conn.send(content: Self.wrapFramed(replyFrame), completion: .contentProcessed { _ in
+                        conn.cancel()
+                    })
+                } else {
+                    conn.cancel()
+                }
             }
         }
         listener.start(queue: .global(qos: .userInitiated))
@@ -433,30 +595,89 @@ public final class LANSyncService: SyncService {
         isListening = false
     }
 
-    /// 通过局域网 TCP 向对端主机双向交换 ChaCha20-Poly1305 加密帧
+    /// 通过局域网 TCP 向对端主机真实双向交换 ChaCha20-Poly1305 长度前缀加密帧（带 10 秒超时与 LWW 合并，不可达时报错而非假成功）
     public func performPeerSync(peerHost: String, peerPort: UInt16, pairCode: String) async throws -> SyncRunReport {
-        self.pairCode = pairCode
-        self.hostEndpoint = peerHost
-        self.port = peerPort
-        let engine = SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource())
-        let report = try await engine.syncNow()
-
-        let ledger = SyncLedgerStore().load()
-        let changes = Array(ledger.records.values)
-        if !changes.isEmpty, let frame = try? encodeEncryptedFrame(changes), let nwPort = NWEndpoint.Port(rawValue: peerPort) {
-            let connection = NWConnection(host: NWEndpoint.Host(peerHost), port: nwPort, using: .tcp)
-            connection.start(queue: .global(qos: .userInitiated))
-            connection.send(content: frame, completion: .contentProcessed { [weak self] _ in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 2 * 1024 * 1024) { replyData, _, _, _ in
-                    if let self, let replyData, let replyChanges = try? self.decodeEncryptedFrame(replyData) {
-                        _ = self.applyToLocalBuffer(replyChanges)
-                        _ = SyncEngine.makeFullSyncSource().apply(replyChanges)
-                    }
-                    connection.cancel()
-                }
-            })
+        let cleanHost = peerHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, let nwPort = NWEndpoint.Port(rawValue: peerPort) else {
+            throw CloudBackendError.badRequest("请输入有效的局域网对端 IP 与端口")
         }
-        return report
+        self.hostEndpoint = cleanHost
+        self.port = peerPort
+        return try await performPeerSync(
+            to: .hostPort(host: NWEndpoint.Host(cleanHost), port: nwPort),
+            displayLabel: "\(cleanHost):\(peerPort)",
+            pairCode: pairCode
+        )
+    }
+
+    /// 通过 Bonjour 发现的 NWEndpoint 或手动地址与对端执行双向加密 LWW 同步
+    public func performPeerSync(to endpoint: NWEndpoint, displayLabel: String, pairCode: String) async throws -> SyncRunReport {
+        self.pairCode = pairCode
+
+        let ledgerStore = SyncLedgerStore()
+        let source = SyncEngine.makeFullSyncSource()
+        var ledger = ledgerStore.load()
+        let deviceID = SyncInfra.deviceIdentity().deviceID
+        let localDelta = source.collectChanges(deviceID: deviceID, clock: .shared, ledger: &ledger)
+        let localRecords = Array(ledger.records.values)
+        let wireFrame = Self.wrapFramed(try encodeEncryptedFrame(localRecords))
+
+        let replyChanges: [SyncChange] = try await withCheckedThrowingContinuation { continuation in
+            let queue = DispatchQueue(label: "com.lingxi.lan.peer.\(UUID().uuidString)")
+            let connection = NWConnection(to: endpoint, using: .tcp)
+            var finished = false
+            func finish(_ result: Result<[SyncChange], Error>) {
+                guard !finished else { return }
+                finished = true
+                connection.cancel()
+                continuation.resume(with: result)
+            }
+            let timeoutItem = DispatchWorkItem {
+                finish(.failure(CloudBackendError.serverError("连接局域网对端超时（\(displayLabel)），请确认对端已开启监听且在同一 Wi-Fi")))
+            }
+            queue.asyncAfter(deadline: .now() + 10, execute: timeoutItem)
+
+            connection.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .ready:
+                    connection.send(content: wireFrame, completion: .contentProcessed { sendErr in
+                        if let sendErr {
+                            timeoutItem.cancel()
+                            finish(.failure(CloudBackendError.serverError("局域网发送失败：\(sendErr.localizedDescription)")))
+                            return
+                        }
+                        Self.receiveFramed(connection) { replyData in
+                            timeoutItem.cancel()
+                            guard let self, let replyData else {
+                                finish(.failure(CloudBackendError.serverError("未收到对端回传帧（可能配对码不一致或对端已断开）")))
+                                return
+                            }
+                            do {
+                                let decoded = try self.decodeEncryptedFrame(replyData)
+                                finish(.success(decoded))
+                            } catch {
+                                finish(.failure(CloudBackendError.badRequest("对端加密帧解密失败，请核对两端 6 位配对码是否一致")))
+                            }
+                        }
+                    })
+                case .failed(let err):
+                    timeoutItem.cancel()
+                    finish(.failure(CloudBackendError.serverError("无法连接局域网对端：\(err.localizedDescription)")))
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+        }
+
+        let outcome = LWWMergeEngine.merge(local: localRecords, remote: replyChanges)
+        for c in outcome.toApply { LamportClock.shared.observe(remote: c.lamportTS) }
+        let applied = source.apply(outcome.toApply)
+        var newLedger = ledger
+        newLedger.records = Dictionary(uniqueKeysWithValues: outcome.merged.map { ($0.namespace.rawValue + "/" + $0.key, $0) })
+        ledgerStore.save(newLedger)
+        let conflicts = applyToLocalBuffer(outcome.merged)
+        return SyncRunReport(pushed: max(localDelta.count, localRecords.count), pulled: replyChanges.count, applied: applied, conflicts: conflicts.count)
     }
 
     @discardableResult
@@ -532,6 +753,11 @@ public final class CommunityLexiconService {
         return URLSession(configuration: cfg)
     }()
     private static let customPacksFileName = "lingxi_community_custom_packs.json"
+    private static let remotePacksFileName = "lingxi_community_remote_packs.json"
+    private static let canonicalIDAliases: [String: String] = [
+        "tech_dev": "ai_llm_tech",
+        "business_office": "biz_office"
+    ]
 
     /// 内置离线可用的开源社区 TSV 词包目录（即使未联网也能在 App 内一键订阅并注入引擎）
     public static let builtInPacks: [CommunityLexiconPack] = [
@@ -613,10 +839,20 @@ public final class CommunityLexiconService {
         AppGroup.readJSON([CommunityLexiconPack].self, from: Self.customPacksFileName) ?? []
     }
 
+    public func remotePacks() -> [CommunityLexiconPack] {
+        AppGroup.readJSON([CommunityLexiconPack].self, from: Self.remotePacksFileName) ?? []
+    }
+
     public func allAvailablePacks() -> [CommunityLexiconPack] {
-        let customs = customPacks()
-        let builtinIDs = Set(Self.builtInPacks.map(\.id))
-        return Self.builtInPacks + customs.filter { !builtinIDs.contains($0.id) }
+        var seen = Set<String>()
+        var result: [CommunityLexiconPack] = []
+        for pack in Self.builtInPacks + customPacks() + remotePacks() {
+            let canonical = Self.canonicalIDAliases[pack.id] ?? pack.id
+            if seen.insert(canonical).inserted {
+                result.append(pack)
+            }
+        }
+        return result
     }
 
     public func subscribedPackIDs() -> Set<String> {
@@ -627,7 +863,7 @@ public final class CommunityLexiconService {
     public func isSubscribed(_ packID: String) -> Bool {
         let subs = subscribedPackIDs()
         if subs.contains(packID) { return true }
-        if packID == "tech_dev" && subs.contains("ai_llm_tech") { return true }
+        if let mapped = Self.canonicalIDAliases[packID], subs.contains(mapped) { return true }
         return false
     }
 
@@ -644,7 +880,7 @@ public final class CommunityLexiconService {
     /// 按词包 ID 订阅（支持单元测试与快捷调用）
     @discardableResult
     public func subscribe(packID: String) -> Int {
-        let normalizedID = (packID == "tech_dev") ? "ai_llm_tech" : packID
+        let normalizedID = Self.canonicalIDAliases[packID] ?? packID
         if let pack = allAvailablePacks().first(where: { $0.id == normalizedID || $0.id == packID }) {
             return subscribe(pack: pack)
         }
@@ -672,7 +908,7 @@ public final class CommunityLexiconService {
         return pack
     }
 
-    /// 一键更新全部已订阅的词库包
+    /// 离线一键重导全部已订阅的词库包
     @discardableResult
     public func updateAllSubscribedPacks() -> Int {
         let subs = subscribedPackIDs()
@@ -683,7 +919,45 @@ public final class CommunityLexiconService {
         return total
     }
 
-    /// 从后端社区词典仓 (`/api/v1/community/packs`) 拉取最新公开词库列表
+    public struct CommunityPackUpdateOutcome: Equatable {
+        public let imported: Int
+        public let refreshedFromURL: Int
+    }
+
+    /// 联网更新全部已订阅的词库包：凡填写了 https:// sourceURL 的词包会先拉取最新 TSV 再合并导入
+    public func updateAllSubscribedPacksOnline() async -> CommunityPackUpdateOutcome {
+        let subs = subscribedPackIDs()
+        var customs = customPacks()
+        var total = 0
+        var refreshed = 0
+        for pack in allAvailablePacks() where subs.contains(pack.id) {
+            var tsvToImport = pack.tsv
+            if let rawURL = pack.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               rawURL.lowercased().hasPrefix("https://"),
+               let url = URL(string: rawURL),
+               let (data, resp) = try? await remoteSession.data(from: url),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               data.count <= 2 * 1024 * 1024,
+               let text = String(data: data, encoding: .utf8),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                tsvToImport = text
+                refreshed += 1
+                if let idx = customs.firstIndex(where: { $0.id == pack.id }) {
+                    customs[idx] = CommunityLexiconPack(
+                        id: pack.id, name: pack.name, category: pack.category, author: pack.author,
+                        version: pack.version, description: pack.description, tsv: text, sourceURL: pack.sourceURL
+                    )
+                }
+            }
+            total += CustomWordStore.importTSV(tsvToImport)
+        }
+        if refreshed > 0 {
+            _ = AppGroup.writeJSON(customs, to: Self.customPacksFileName)
+        }
+        return CommunityPackUpdateOutcome(imported: total, refreshedFromURL: refreshed)
+    }
+
+    /// 从后端社区词典仓 (`/api/v1/community/packs`) 拉取最新公开词库列表（写入独立远端缓存，绝不覆写用户自建自定义词包）
     public func SyncRemotePacksFromServer() async throws -> [CommunityLexiconPack] {
         let baseURL = CloudBackendConfig.load().normalizedBaseURL
         guard let url = URL(string: baseURL + "/api/v1/community/packs") else {
@@ -698,7 +972,7 @@ public final class CommunityLexiconService {
         }
         let wrapper = try JSONDecoder().decode(Wrapper.self, from: data)
         if !wrapper.packs.isEmpty {
-            _ = AppGroup.writeJSON(wrapper.packs, to: Self.customPacksFileName)
+            _ = AppGroup.writeJSON(wrapper.packs, to: Self.remotePacksFileName)
         }
         return wrapper.packs
     }

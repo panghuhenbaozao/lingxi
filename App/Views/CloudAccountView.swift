@@ -193,6 +193,18 @@ struct CloudAccountView: View {
                 .font(.title2.bold())
                 .foregroundStyle(Color(Design.Palette.ink))
                 .submitLabel(.done)
+                .onSubmit {
+                    let clean = appState.cloudConfig.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !clean.isEmpty, appState.isCloudAuthenticated else { return }
+                    Task {
+                        do {
+                            try await CloudBackendClient.shared.updateProfile(username: clean)
+                            await MainActor.run { statusBanner = "昵称已同步到云端" }
+                        } catch {
+                            await MainActor.run { statusBanner = "昵称已保存在本机（云端更新失败：\(error.localizedDescription)）" }
+                        }
+                    }
+                }
             Text(appState.cloudConfig.email.isEmpty ? "已通过 API Key 连接" : appState.cloudConfig.email)
                 .font(.subheadline)
                 .foregroundStyle(Color(Design.Palette.stone))
