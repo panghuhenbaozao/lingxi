@@ -323,8 +323,6 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     // MARK: - 生命周期
 
     deinit {
-        deleteTimer?.invalidate()
-        deleteRepeatTimer?.invalidate()
         undoHideTimer?.invalidate()
         postAppearWorkItem?.cancel()
         translateDebounceWorkItem?.cancel()
