@@ -426,7 +426,7 @@ final class TypingStatsAnalyticsTests: XCTestCase {
         XCTAssertEqual(legacy.quickUndoCount, 0)
 
         // 2. 隐私场景（无痕/密码框/关闭统计）绝不记录质量计数
-        withStore { store in
+        try withStore { store in
             let blocked = [
                 TypingStatsRecordingContext(enabled: false, isIncognito: false, isSecureField: false, scheme: "quanpin"),
                 TypingStatsRecordingContext(enabled: true, isIncognito: true, isSecureField: false, scheme: "quanpin"),
