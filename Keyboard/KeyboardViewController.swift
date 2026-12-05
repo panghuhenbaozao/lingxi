@@ -3,7 +3,7 @@ import Photos
 import UIKit
 
 /// 灵犀输入法容器根视图：实现 `UIInputViewAudioFeedback` 以支持系统原生按键音兜底。
-private final class LingxiInputRootView: UIView, UIInputViewAudioFeedback {
+final class LingxiInputRootView: UIView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
 }
 
@@ -197,7 +197,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }()
 
     /// 宿主输入框轻量内存快照：将拼音连续敲键期间的跨进程同步 XPC IPC 调用从 7 次/键直接降至 0 次/键！
-    private struct HostContextSnapshot {
+    struct HostContextSnapshot {
         var beforeInput: String?
         var selectedText: String?
         var keyboardType: UIKeyboardType = .default
