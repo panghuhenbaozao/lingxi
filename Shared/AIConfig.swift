@@ -758,7 +758,10 @@ enum AIRecentHistoryStore {
     }
 
     static func record(title: String, output: String, prompt: String = "") {
-        guard !LingxiSettings.load().incognitoModeEnabled else { return }
+        guard PrivacyGate.enforce(
+            .recordAIHistory,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+        ) else { return }
         let clean = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clean.count >= 2 else { return }
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1177,6 +1180,23 @@ struct AIConfig: Codable, Equatable {
 
     private static let fileName = "lingxi_ai_config.json"
     static let promptsSyncFileName = "lingxi_ai_prompts_sync.json"
+    private static let cacheLock = NSLock()
+    private static var cached: AIConfig?
+    private static var cachedStamp: String?
+
+    private static func currentCombinedStamp() -> String {
+        let s1 = AppGroup.fileStamp(of: fileName) ?? "-"
+        let s2 = AppGroup.fileStamp(of: promptsSyncFileName) ?? "-"
+        let s3 = AppGroup.fileStamp(of: PersonalStyleDNA.fileName) ?? "-"
+        return "\(s1)|\(s2)|\(s3)"
+    }
+
+    static func invalidateCache() {
+        cacheLock.lock()
+        cached = nil
+        cachedStamp = nil
+        cacheLock.unlock()
+    }
 
     init() {}
 
@@ -1233,11 +1253,21 @@ struct AIConfig: Codable, Equatable {
         monthlyBudgetCNY = max(0, min(10_000, try c.decodeIfPresent(Double.self, forKey: .monthlyBudgetCNY) ?? 0))
     }
 
-    static func load() -> AIConfig {
+    static func load(force: Bool = false) -> AIConfig {
+        let stamp = currentCombinedStamp()
+        cacheLock.lock()
+        if !force, let hit = cached, cachedStamp == stamp {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
         var cfg = AppGroup.readJSON(AIConfig.self, from: fileName) ?? AIConfig()
+        var didMigrate = false
         // 旧版本数据整理成服务列表后立即写盘，之后读取不再迁移
         if cfg.migrateServicesIfNeeded() {
             _ = AppGroup.writeJSON(cfg, to: fileName, protected: true)
+            didMigrate = true
         }
         // 云端 E2EE 拉取的无密钥智脑快照自动增量并集合入，绝不覆盖本地新增条目或 API Key
         if let synced = AppGroup.readJSON(AIPromptsSyncPayload.self, from: promptsSyncFileName) {
@@ -1279,6 +1309,11 @@ struct AIConfig: Codable, Equatable {
            syncedDNA.updatedAt > cfg.styleDNA.updatedAt {
             cfg.styleDNA = syncedDNA
         }
+        let finalStamp = didMigrate ? currentCombinedStamp() : stamp
+        cacheLock.lock()
+        cached = cfg
+        cachedStamp = finalStamp
+        cacheLock.unlock()
         return cfg
     }
 
@@ -1305,7 +1340,14 @@ struct AIConfig: Codable, Equatable {
         persisted.syncActiveServiceFromWorkingCopy()
         let ok = AppGroup.writeJSON(persisted, to: Self.fileName, protected: true)
         if ok {
+            let stamp = Self.currentCombinedStamp()
+            Self.cacheLock.lock()
+            Self.cached = persisted
+            Self.cachedStamp = stamp
+            Self.cacheLock.unlock()
             AppGroupNotifications.post(AppGroupNotifications.aiConfigChanged)
+        } else {
+            Self.invalidateCache()
         }
         return ok
     }

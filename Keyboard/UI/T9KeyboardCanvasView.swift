@@ -461,13 +461,59 @@ final class T9KeyboardCanvasView: UIView {
                 returnTitle: returnTitle,
                 isPressed: pressed
             )
+            cap.onAccessibilityActivate = { [weak self] in
+                self?.accessibilityActivateModel(model)
+            }
         }
+        globeOverlayButton.accessibilityTraits = [.keyboardKey]
+        globeOverlayButton.accessibilityHint = "轻点切换下一输入法"
         if let globeModel = keyModels.first(where: { $0.id == "t9_globe" }) {
             globeOverlayButton.frame = globeModel.rect
             globeOverlayButton.isHidden = false
+            keyViews["t9_globe"]?.isAccessibilityElement = false
             gridHost.bringSubviewToFront(globeOverlayButton)
         } else {
             globeOverlayButton.isHidden = true
+            keyViews["t9_globe"]?.isAccessibilityElement = true
+        }
+
+        let orderedModels = keyModels.sorted {
+            if abs($0.rect.minY - $1.rect.minY) > 6 {
+                return $0.rect.minY < $1.rect.minY
+            }
+            return $0.rect.minX < $1.rect.minX
+        }
+        var elements: [Any] = [leftScroll]
+        for model in orderedModels {
+            if model.id == "t9_globe", !globeOverlayButton.isHidden {
+                elements.append(globeOverlayButton)
+            } else if let cap = keyViews[model.id] {
+                elements.append(cap)
+            }
+        }
+        gridHost.accessibilityElements = elements
+    }
+
+    private func accessibilityActivateModel(_ model: T9KeyModel) {
+        switch model.kind {
+        case .digit(let d, _):
+            onEvent?(.digit(d))
+        case .separatorOrPunct:
+            onEvent?(isComposing ? .segmentSeparator : .insertSymbol("@"))
+        case .mode123:
+            onEvent?(.switchToNumberPad)
+        case .globe:
+            onEvent?(.nextKeyboard)
+        case .langToggle:
+            onEvent?(.toggleLanguage)
+        case .space:
+            onEvent?(.spaceTap)
+        case .backspace:
+            onEvent?(.backspaceTap)
+        case .clearOrComma:
+            onEvent?(isComposing ? .clearComposing : .insertSymbol("，"))
+        case .returnKey:
+            onEvent?(.returnKeyTap)
         }
     }
 
@@ -737,6 +783,8 @@ final class T9KeyboardCanvasView: UIView {
 }
 
 private final class T9KeyCapView: UIView {
+    var onAccessibilityActivate: (() -> Void)?
+
     private let bgView = UIView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
@@ -749,6 +797,8 @@ private final class T9KeyCapView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
+        isAccessibilityElement = true
+        accessibilityTraits = [.keyboardKey]
         bgView.layer.shadowOffset = CGSize(width: 0, height: 1)
         bgView.layer.shadowRadius = 0.6
         addSubview(bgView)
@@ -768,6 +818,12 @@ private final class T9KeyCapView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard let onAccessibilityActivate else { return false }
+        onAccessibilityActivate()
+        return true
     }
 
     override func layoutSubviews() {
@@ -818,6 +874,8 @@ private final class T9KeyCapView: UIView {
             subtitleLabel.text = String(d)
             subtitleLabel.textColor = theme.keyHintText
             subtitleLabel.isHidden = false
+            accessibilityLabel = "数字 \(d)，字母 \(letters)"
+            accessibilityHint = "轻点输入九宫格数字 \(d)，长按输入数字 \(d)"
         case .separatorOrPunct:
             titleLabel.text = isComposing ? "分词" : "@"
             titleLabel.font = .systemFont(ofSize: 15.5, weight: .semibold)
@@ -825,36 +883,52 @@ private final class T9KeyCapView: UIView {
             subtitleLabel.text = isComposing ? "'" : "符号"
             subtitleLabel.textColor = theme.keyHintText
             subtitleLabel.isHidden = false
+            accessibilityLabel = isComposing ? "分词" : "艾特符号"
+            accessibilityHint = isComposing ? "轻点插入分词符" : "轻点输入 @"
         case .mode123:
             titleLabel.text = "123"
             titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
             titleLabel.textColor = theme.keyText
+            accessibilityLabel = "数字面板"
+            accessibilityHint = "轻点切换到数字与符号面板"
         case .globe:
             titleLabel.isHidden = true
             iconView.isHidden = false
             iconView.image = UIImage(systemName: "globe")
             iconView.tintColor = theme.keyText
+            accessibilityLabel = "切换输入法"
+            accessibilityHint = "轻点切换下一输入法"
         case .langToggle:
             titleLabel.text = "中/英"
             titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
             titleLabel.textColor = theme.keyText
+            accessibilityLabel = "中英文切换"
+            accessibilityHint = "轻点切换中文或英文输入"
         case .space:
             titleLabel.text = "灵犀 · 九键"
             titleLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
             titleLabel.textColor = theme.keyHintText
+            accessibilityLabel = "空格"
+            accessibilityHint = "轻点输入空格，长按左右滑动可移动光标"
         case .backspace:
             titleLabel.isHidden = true
             iconView.isHidden = false
             iconView.image = UIImage(systemName: "delete.left")
             iconView.tintColor = theme.keyText
+            accessibilityLabel = "删除"
+            accessibilityHint = "轻点删除前一个字符"
         case .clearOrComma:
             titleLabel.text = isComposing ? "重输" : "，。"
             titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
             titleLabel.textColor = theme.keyText
+            accessibilityLabel = isComposing ? "重输" : "逗号句号"
+            accessibilityHint = isComposing ? "轻点清空当前拼音" : "轻点输入逗号，长按切换常用标点"
         case .returnKey:
             titleLabel.text = returnTitle
             titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
             titleLabel.textColor = isAccent ? theme.accentText : theme.keyText
+            accessibilityLabel = returnTitle
+            accessibilityHint = "轻点执行\(returnTitle)"
         }
         setPressed(isPressed)
         setNeedsLayout()

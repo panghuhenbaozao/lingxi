@@ -21,12 +21,6 @@ private struct KeyModel {
     let isAccent: Bool
 }
 
-enum ShiftState {
-    case lowercase
-    case shifted
-    case capsLocked
-}
-
 /// 纯 UIKit 高性能键盘画布：
 /// - 零延迟触摸反馈与多指快速连打抢先上屏（Rollover Commit）
 /// - 上滑直接输入副字符（如 Q 上滑出 1）
@@ -95,8 +89,26 @@ final class KeyboardCanvasView: UIView {
         let elderCareModeEnabled: Bool
         let themeID: String
         let themeCustomization: ThemeCustomization?
-        let customSwipeUpMap: [String: String]
-        let customSwipeDownMap: [String: String]
+        let customSwipeFingerprint: Int
+    }
+
+    private static func swipeMapFingerprint(up: [String: String], down: [String: String]) -> Int {
+        var acc = up.count &* 0x9E37_79B1 ^ (down.count &* 0x517C_C1B7)
+        for (k, v) in up {
+            var h = Hasher()
+            h.combine(0 as UInt8)
+            h.combine(k)
+            h.combine(v)
+            acc ^= h.finalize()
+        }
+        for (k, v) in down {
+            var h = Hasher()
+            h.combine(1 as UInt8)
+            h.combine(k)
+            h.combine(v)
+            acc ^= h.finalize()
+        }
+        return acc
     }
 
     private var keys: [KeyModel] = []
@@ -150,7 +162,9 @@ final class KeyboardCanvasView: UIView {
         keysContainer.layer.addSublayer(glideTrailLayer)
 
         globeOverlayButton.backgroundColor = .clear
-        globeOverlayButton.accessibilityLabel = "切换输入法"
+        globeOverlayButton.isAccessibilityElement = true
+        globeOverlayButton.accessibilityLabel = "切换键盘"
+        globeOverlayButton.accessibilityTraits = .keyboardKey
         globeOverlayButton.isHidden = true
         globeOverlayButton.addTarget(self, action: #selector(handleGlobeTouchDown), for: .touchDown)
         globeOverlayButton.addTarget(self, action: #selector(handleGlobeTouchEnd), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
@@ -303,8 +317,10 @@ final class KeyboardCanvasView: UIView {
             elderCareModeEnabled: settings.elderCareModeEnabled,
             themeID: theme?.preset.id ?? "",
             themeCustomization: theme?.customization,
-            customSwipeUpMap: settings.customSwipeUpMap,
-            customSwipeDownMap: settings.customSwipeDownMap
+            customSwipeFingerprint: Self.swipeMapFingerprint(
+                up: settings.customSwipeUpMap,
+                down: settings.customSwipeDownMap
+            )
         )
 
         let geometryChanged = (sig != lastLayoutSignature)
@@ -629,6 +645,9 @@ final class KeyboardCanvasView: UIView {
                 keyViews[model.id] = cap
             }
             cap.frame = model.rect
+            cap.onAccessibilityActivate = { [weak self] in
+                self?.triggerAccessibilityActivation(for: model)
+            }
             let isPressed = activeTouches.values.contains { $0.keyID == model.id }
             cap.configure(
                 model: model,
@@ -642,6 +661,50 @@ final class KeyboardCanvasView: UIView {
                 returnTitle: returnTitle,
                 isPressed: isPressed
             )
+        }
+        refreshAccessibilityOrder()
+    }
+
+    private func refreshAccessibilityOrder() {
+        var orderedA11y: [Any] = []
+        orderedA11y.reserveCapacity(keys.count)
+        for model in keys {
+            guard let cap = keyViews[model.id] else { continue }
+            if case .globe = model.kind, !globeOverlayButton.isHidden {
+                cap.isAccessibilityElement = false
+                orderedA11y.append(globeOverlayButton)
+            } else {
+                cap.isAccessibilityElement = true
+                orderedA11y.append(cap)
+            }
+        }
+        keysContainer.accessibilityElements = orderedA11y
+    }
+
+    private func triggerAccessibilityActivation(for model: KeyModel) {
+        switch model.kind {
+        case .character(let primary, _, _, _):
+            onEvent?(.character(primary))
+        case .punctuation(let primary, _):
+            onEvent?(.character(primary))
+        case .shiftOrSegment:
+            if !isEnglishMode && isComposing {
+                onEvent?(.segmentSeparator)
+            } else {
+                onEvent?(.shiftTap)
+            }
+        case .backspace:
+            onEvent?(.backspaceTap)
+        case .mode123:
+            onEvent?(.switchToNumberPad)
+        case .globe:
+            onEvent?(.nextKeyboard)
+        case .langToggle:
+            onEvent?(.toggleLanguage)
+        case .space:
+            onEvent?(.spaceTap)
+        case .returnKey:
+            onEvent?(.returnKeyTap)
         }
     }
 
@@ -862,6 +925,7 @@ final class KeyboardCanvasView: UIView {
         } else {
             globeOverlayButton.isHidden = true
         }
+        refreshAccessibilityOrder()
     }
 
     private func finishTouch(_ touch: UITouch, commit: Bool) {
@@ -1210,6 +1274,8 @@ final class KeyboardCanvasView: UIView {
 // MARK: - 单个按键视图
 
 private final class KeyCapView: UIView {
+    var onAccessibilityActivate: (() -> Void)?
+
     private let bgView = UIView()
     private let primaryLabel = UILabel()
     private let secondaryLabel = UILabel()
@@ -1271,6 +1337,11 @@ private final class KeyCapView: UIView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func accessibilityActivate() -> Bool {
+        onAccessibilityActivate?()
+        return true
     }
 
     override func layoutSubviews() {
@@ -1428,6 +1499,77 @@ private final class KeyCapView: UIView {
         }
 
         setPressed(isPressed)
+        applyAccessibilityMetadata(
+            model: model,
+            showHints: showHints,
+            isEnglishMode: isEnglishMode,
+            isComposing: isComposing,
+            shiftState: shiftState,
+            returnTitle: returnTitle
+        )
+    }
+
+    private func applyAccessibilityMetadata(
+        model: KeyModel,
+        showHints: Bool,
+        isEnglishMode: Bool,
+        isComposing: Bool,
+        shiftState: ShiftState,
+        returnTitle: String
+    ) {
+        isAccessibilityElement = true
+        accessibilityTraits = .keyboardKey
+        accessibilityHint = nil
+
+        switch model.kind {
+        case .character(let primary, let secondary, _, _):
+            if isEnglishMode && shiftState != .lowercase && primary.count == 1 {
+                accessibilityLabel = "\(primary.uppercased())，大写"
+            } else {
+                accessibilityLabel = primary
+            }
+            if showHints, let secondary {
+                let badge = KeyboardSwipeCommand.keycapBadge(for: secondary)
+                accessibilityHint = "上滑输入 \(badge)"
+            }
+        case .punctuation(let primary, _):
+            accessibilityLabel = Self.punctuationAccessibilityName(primary)
+        case .shiftOrSegment:
+            if !isEnglishMode && isComposing {
+                accessibilityLabel = "分词"
+            } else {
+                switch shiftState {
+                case .lowercase: accessibilityLabel = "切换大写"
+                case .shifted: accessibilityLabel = "已切换大写"
+                case .capsLocked: accessibilityLabel = "大写锁定"
+                }
+            }
+        case .backspace:
+            accessibilityLabel = "删除"
+        case .mode123:
+            accessibilityLabel = "数字与符号"
+        case .globe:
+            accessibilityLabel = "切换键盘"
+        case .langToggle:
+            accessibilityLabel = isEnglishMode ? "切换为中文" : "切换为英文"
+        case .space:
+            accessibilityLabel = "空格"
+        case .returnKey:
+            accessibilityLabel = returnTitle
+        }
+    }
+
+    private static func punctuationAccessibilityName(_ symbol: String) -> String {
+        switch symbol {
+        case "，": return "中文逗号"
+        case ",": return "英文逗号"
+        case "。": return "句号"
+        case ".": return "点"
+        case "；", ";": return "分号"
+        case "？", "?": return "问号"
+        case "！", "!": return "感叹号"
+        default: return symbol
+        }
     }
 
     /// 空格触控板激活时实时给出直观光标反馈，抬指后还原。

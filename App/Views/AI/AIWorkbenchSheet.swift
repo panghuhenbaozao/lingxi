@@ -298,7 +298,7 @@ struct AIWorkbenchSheet: View {
                 guard let newItem else { return }
                 Task {
                     if let data = try? await newItem.loadTransferable(type: Data.self),
-                       let img = UIImage(data: data) {
+                       let img = ImageDownsampler.downsample(data: data, maxPixelSize: 1024) {
                         await MainActor.run {
                             attachedImage = img
                             feedback = "已附带图片，输入问题后即可带图提问"
@@ -983,7 +983,7 @@ struct AIWorkbenchSheet: View {
                     self.streamingAnswer = ""
                     self.streamingThought = ""
                     if !Task.isCancelled {
-                        self.chatError = error.localizedDescription
+                        self.chatError = AIErrorPresenter.format(error)
                     }
                 }
             }
@@ -1006,7 +1006,7 @@ struct AIWorkbenchSheet: View {
                 }
             } catch {
                 await MainActor.run {
-                    feedback = "提炼失败：\(error.localizedDescription)"
+                    feedback = "提炼失败：\(AIErrorPresenter.format(error))"
                 }
             }
         }
@@ -1182,7 +1182,7 @@ struct AIWorkbenchSheet: View {
             } catch {
                 await MainActor.run {
                     if !Task.isCancelled {
-                        self.strategistError = error.localizedDescription
+                        self.strategistError = AIErrorPresenter.format(error)
                     }
                 }
             }
@@ -1563,7 +1563,7 @@ struct AIWorkbenchSheet: View {
                 if !Task.isCancelled {
                     await MainActor.run {
                         failedA = true
-                        outA = error.localizedDescription
+                        outA = AIErrorPresenter.format(error)
                     }
                 }
             }
@@ -1606,7 +1606,7 @@ struct AIWorkbenchSheet: View {
                 if !Task.isCancelled {
                     await MainActor.run {
                         failedB = true
-                        outB = error.localizedDescription
+                        outB = AIErrorPresenter.format(error)
                     }
                 }
             }

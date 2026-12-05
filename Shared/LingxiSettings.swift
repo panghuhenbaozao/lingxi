@@ -538,11 +538,37 @@ struct LingxiSettings: Codable, Equatable {
     }
 
     private static let fileName = "lingxi_settings.json"
+    static let backupFileName = "lingxi_settings.json.bak"
     static let customKeymapSyncFileName = "lingxi_custom_keymap.json"
     private static let cacheLock = NSLock()
     private static var cachedValue: LingxiSettings?
     private static var cachedStamp: String?
     private static var lastStampCheckTime: CFAbsoluteTime = 0
+
+    /// 在应用启动读取配置前执行版本化结构迁移；若遇异常格式或更高版本，进入只读安全模式并保留原文件备份。
+    @discardableResult
+    static func runStartupMigration() -> SchemaMigrationStatus {
+        let status = SchemaMigrationEngine.migrateSettingsFileIfNeeded(at: AppGroup.fileURL(fileName))
+        if case .migrated = status {
+            cacheLock.lock()
+            cachedValue = nil
+            cachedStamp = nil
+            lastStampCheckTime = 0
+            cacheLock.unlock()
+        }
+        return status
+    }
+
+    /// 从主文件或 `.bak` 兜底恢复设置（主文件损坏时自动回退上一份有效配置）。
+    static func load(from primaryFileName: String, backupFileName: String) -> LingxiSettings {
+        if let primary = AppGroup.readJSON(LingxiSettings.self, from: primaryFileName) {
+            return primary
+        }
+        if let backup = AppGroup.readJSON(LingxiSettings.self, from: backupFileName) {
+            return backup
+        }
+        return LingxiSettings()
+    }
 
     /// 读取最新设置；高频热路径 6.0s 内直接返回内存缓存（跨进程变更已由 Darwin 通知即时推送刷新；加锁防多线程竞争）。
     static func load(force: Bool = false) -> LingxiSettings {
@@ -563,7 +589,7 @@ struct LingxiSettings: Codable, Equatable {
             cacheLock.unlock()
             return prevCached
         }
-        let loaded = AppGroup.readJSON(LingxiSettings.self, from: fileName) ?? LingxiSettings()
+        let loaded = load(from: fileName, backupFileName: backupFileName)
         cacheLock.lock()
         cachedValue = loaded
         cachedStamp = stamp
@@ -573,11 +599,25 @@ struct LingxiSettings: Codable, Equatable {
     }
 
     @discardableResult
+    func save(to primaryFileName: String, backupFileName: String) -> Bool {
+        if AppGroup.readJSON(LingxiSettings.self, from: primaryFileName) != nil,
+           let previousData = try? Data(contentsOf: AppGroup.fileURL(primaryFileName)) {
+            let backupURL = AppGroup.fileURL(backupFileName)
+            try? previousData.write(to: backupURL, options: [.atomic])
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: backupURL.path
+            )
+        }
+        return AppGroup.writeJSON(self, to: primaryFileName)
+    }
+
+    @discardableResult
     func save(notify: Bool = true) -> Bool {
         if !customSwipeUpMap.isEmpty || !customSwipeDownMap.isEmpty {
             _ = AppGroup.writeJSON(CustomKeymapSyncPayload(up: customSwipeUpMap, down: customSwipeDownMap), to: Self.customKeymapSyncFileName)
         }
-        let ok = AppGroup.writeJSON(self, to: Self.fileName)
+        let ok = save(to: Self.fileName, backupFileName: Self.backupFileName)
         if ok {
             let stamp = AppGroup.fileStamp(of: Self.fileName)
             Self.cacheLock.lock()

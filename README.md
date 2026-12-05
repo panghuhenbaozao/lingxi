@@ -79,10 +79,16 @@
   - **发前冷静室与离线质检仪**、**多步 AI 流水线**、**语气微调与红绿 Diff**、**多语种翻译工作室**、**写作拆解工作室**、**Token 账本与成本估算**。
 - **键盘内 AI 极速闭环**：支持 `@ai` / `/lint` / `/mask` / `/trad` / `/3v` 内联斜杠宏、多草稿切换 (`‹ 1/3 ›`)、生成后 1 键追问与微调（`更短 / 更礼貌 / 更口语 / 更犀利 / 扩写 / 译英`）、14 语种实时边打边译与截屏识图。
 
-### 5. 双后端部署（Python 自托管 + Cloudflare Worker 边缘计算）与 E2EE 跨屏接力
-- **双后端 19/19 全路由严格对齐**：同时提供零依赖 Python 后端 (`Server/lingxi_server.py` + `Server/dashboard.html`) 与无服务器边缘版 (`CloudflareWorker/src/worker.js` + `dashboard.js`)，支持 `ADMIN_TOKEN` 鉴权、滑动窗口限流与自动备份演练。
+### 5. 单生产后端（Cloudflare Worker + D1）与 E2EE 跨屏接力
+- **单一生产后端 + 本地契约参考**：默认云端生产服务为无服务器边缘架构（`CloudflareWorker/src/worker.js` + D1 + `dashboard.js`）；`Server/lingxi_server.py` + `Server/dashboard.html` 作为本地契约测试参考与可选自托管实现，支持 `ADMIN_TOKEN` 鉴权、滑动窗口限流与自动备份演练。
 - **浏览器原生 WebCrypto `LXRL1:` 跨屏接力**：6 位数字匹配码免登录秒传，手机端与电脑浏览器端到端加密互通，中继服务器全程仅见密文。
 - **可插拔三同步实现**：离线 Noop / 局域网 `NWListener` + `ChaCha20-Poly1305` 直连 / 云端 `LXE2` 零知识同步。详见 [全栈架构说明书](docs/ARCHITECTURE_AND_BACKEND.md)。
+
+---
+
+## 文档索引
+
+- [隐私与数据流](docs/PRIVACY.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [设计规范](DESIGN.md) · [3.0 发展报告](docs/LINGXI_3.0_DEVELOPMENT_REPORT.md)
 
 ```bash
 # 启动本地云端后端服务与可视化 Web 控制台 (访问 http://127.0.0.1:8787/dashboard)

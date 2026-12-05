@@ -2,9 +2,28 @@ import Combine
 import SwiftUI
 import UIKit
 
+enum AppModalSheet: String, Identifiable {
+    case permissionsCenter
+    case configurationTransfer
+    case voiceTranslator
+    case screenshotVision
+    case keyboardDataImport
+    case typingStats
+    case account
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class AppState: ObservableObject {
     private var isApplyingAutopilotSettings = false
+    private let settingsSaveDebouncer = MainActorDebouncer(delay: 0.35)
+    private let themeSaveDebouncer = MainActorDebouncer(delay: 0.35)
+    private let aiConfigSaveDebouncer = MainActorDebouncer(delay: 0.35)
+    private var lastPersistedSettings: LingxiSettings
+    private var lastPersistedTheme: ThemeCustomization
+    private var lastPersistedAIConfig: AIConfig
+
     @Published var settings: LingxiSettings {
         didSet {
             guard !isRefreshingState, settings != oldValue else { return }
@@ -18,29 +37,17 @@ final class AppState: ObservableObject {
                 }
                 settings.aiAutopilotPausedKeys = Array(Set(settings.aiAutopilotPausedKeys + changed)).sorted()
             }
-            guard settings.save() else {
-                isRefreshingState = true
-                settings = oldValue
-                isRefreshingState = false
-                globalErrorMessage = "输入设置保存失败，已恢复原值，请检查可用空间后重试。"
-                return
+            settingsSaveDebouncer.schedule { [weak self] in
+                self?.persistSettingsNow()
             }
-            refreshConfigurationDeliveryStatus()
-            scheduleAutoSyncIfNeeded()
         }
     }
     @Published var theme: ThemeCustomization {
         didSet {
             guard !isRefreshingState, theme != oldValue else { return }
-            guard theme.save() else {
-                isRefreshingState = true
-                theme = oldValue
-                isRefreshingState = false
-                globalErrorMessage = "外观保存失败，已恢复原值，请检查可用空间后重试。"
-                return
+            themeSaveDebouncer.schedule { [weak self] in
+                self?.persistThemeNow()
             }
-            refreshConfigurationDeliveryStatus()
-            scheduleAutoSyncIfNeeded()
         }
     }
     @Published var aiConfig: AIConfig {
@@ -54,15 +61,9 @@ final class AppState: ObservableObject {
                 aiConfig = synced
                 isRefreshingState = false
             }
-            guard aiConfig.save() else {
-                isRefreshingState = true
-                aiConfig = oldValue
-                isRefreshingState = false
-                globalErrorMessage = "模型配置保存失败，请检查可用空间后重试；请勿将密钥贴到反馈里。"
-                return
+            aiConfigSaveDebouncer.schedule { [weak self] in
+                self?.persistAIConfigNow()
             }
-            refreshConfigurationDeliveryStatus()
-            scheduleAutoSyncIfNeeded()
         }
     }
     @Published var cloudConfig: CloudBackendConfig {
@@ -88,8 +89,17 @@ final class AppState: ObservableObject {
     @Published var keyboardDataImport = KeyboardDataImportState.load()
     /// 带回的数据显示键盘正在用另一个服务时，询问 App 要不要也切换；不自动切换
     @Published var keyboardServiceSuggestion: KeyboardServiceSuggestion? = nil
-    @Published var showKeyboardDataImport: Bool = false
-    @Published var showTypingStats: Bool = false
+    /// 单一弹窗路由，杜绝多个 `.sheet(isPresented:)` 互相覆盖或吞掉弹窗
+    @Published var activeModalSheet: AppModalSheet? = nil
+
+    var showKeyboardDataImport: Bool {
+        get { activeModalSheet == .keyboardDataImport }
+        set { setModalSheet(.keyboardDataImport, isPresented: newValue) }
+    }
+    var showTypingStats: Bool {
+        get { activeModalSheet == .typingStats }
+        set { setModalSheet(.typingStats, isPresented: newValue) }
+    }
     @Published var secureVaultItems: [SecureVaultItem] = []
     /// true 仅表示已真实连接云端账号（排除本机离线档案）
     @Published var isCloudAuthenticated: Bool = false
@@ -107,12 +117,24 @@ final class AppState: ObservableObject {
     }
     @Published private(set) var configTransferStatus: KeyboardConfigTransfer.Status = .notTransferred
     @Published var requestedTab: Int? = nil
-    @Published var showPermissionsCenter: Bool = false
-    @Published var showConfigurationTransfer: Bool = false
-    @Published var showVoiceTranslator: Bool = false
+    var showPermissionsCenter: Bool {
+        get { activeModalSheet == .permissionsCenter }
+        set { setModalSheet(.permissionsCenter, isPresented: newValue) }
+    }
+    var showConfigurationTransfer: Bool {
+        get { activeModalSheet == .configurationTransfer }
+        set { setModalSheet(.configurationTransfer, isPresented: newValue) }
+    }
+    var showVoiceTranslator: Bool {
+        get { activeModalSheet == .voiceTranslator }
+        set { setModalSheet(.voiceTranslator, isPresented: newValue) }
+    }
     @Published var voiceTranslatorAutoStart: Bool = false
     @Published var voiceTranslatorInitialMode: VoiceTranslateMode? = nil
-    @Published var showScreenshotVision: Bool = false
+    var showScreenshotVision: Bool {
+        get { activeModalSheet == .screenshotVision }
+        set { setModalSheet(.screenshotVision, isPresented: newValue) }
+    }
     @Published var screenshotAutoAnalyze: Bool = false
     @Published var pendingDeleteScreenshotAssetID: String? = nil
     @Published var voiceEngineBannerMessage: String? = nil
@@ -123,7 +145,18 @@ final class AppState: ObservableObject {
     @Published var customBgPreview: UIImage?
     @Published var userAvatarImage: UIImage?
     /// 各 Tab 右上角头像打开的账号页
-    @Published var showAccountSheet: Bool = false
+    var showAccountSheet: Bool {
+        get { activeModalSheet == .account }
+        set { setModalSheet(.account, isPresented: newValue) }
+    }
+
+    private func setModalSheet(_ sheet: AppModalSheet, isPresented: Bool) {
+        if isPresented {
+            activeModalSheet = sheet
+        } else if activeModalSheet == sheet {
+            activeModalSheet = nil
+        }
+    }
     @Published var revealAIServices: Bool = false
     /// 各服务最近一次测试结果（只在 App 内保存）
     @Published var aiServiceHealth: [String: AIServiceHealthRecord] = AIServiceHealthStore.load()
@@ -150,19 +183,87 @@ final class AppState: ObservableObject {
     private var aiConfigDarwinObserver: AppGroupNotifications.Observer?
 
     init() {
-        var recoveryError: String?
-        do { _ = try LingxiBackup.recoverInterruptedRestore(lexicon: UserLexicon()) }
-        catch { recoveryError = "上次恢复未完成，请保留备份并重试：" + error.localizedDescription }
-        self.settings = LingxiSettings.load(force: true)
-        self.theme = ThemeCustomization.load(force: true)
-        self.aiConfig = AIConfig.load()
-        self.cloudConfig = CloudBackendConfig.load()
-        refreshAll()
-        if let recoveryError { globalErrorMessage = recoveryError }
+        var startupErrors: [String] = []
+        do { _ = try LingxiBackup.recoverInterruptedRestore(lexicon: lexicon) }
+        catch { startupErrors.append("上次恢复未完成，请保留备份并重试：" + error.localizedDescription) }
+        let migrationStatus = LingxiSettings.runStartupMigration()
+        if case .safeMode(let reason, _) = migrationStatus {
+            startupErrors.append(L10n.tr("migration.safeMode", fallback: "配置迁移已进入安全保护模式：\(reason)"))
+        }
+        let initialSettings = LingxiSettings.load(force: true)
+        let initialTheme = ThemeCustomization.load(force: true)
+        let initialAIConfig = AIConfig.load()
+        self.settings = initialSettings
+        self.lastPersistedSettings = initialSettings
+        self.theme = initialTheme
+        self.lastPersistedTheme = initialTheme
+        self.aiConfig = initialAIConfig
+        self.lastPersistedAIConfig = initialAIConfig
+        self.cloudConfig = Self.loadNormalizedCloudConfig()
+        refreshCriticalSessionStatus()
+        if !startupErrors.isEmpty {
+            globalErrorMessage = startupErrors.joined(separator: "\n")
+        }
         registerSharedContainerObservers()
         Task { @MainActor [weak self] in
-            self?.runLocalAutopilotIfNeeded(force: false)
+            guard let self else { return }
+            self.refreshDeferredStores()
+            self.runLocalAutopilotIfNeeded(force: false)
         }
+    }
+
+    func flushPendingSaves() {
+        settingsSaveDebouncer.flushNow()
+        themeSaveDebouncer.flushNow()
+        aiConfigSaveDebouncer.flushNow()
+    }
+
+    @discardableResult
+    private func persistSettingsNow() -> Bool {
+        settingsSaveDebouncer.cancel()
+        guard settings.save() else {
+            isRefreshingState = true
+            settings = lastPersistedSettings
+            isRefreshingState = false
+            globalErrorMessage = "输入设置保存失败，已恢复原值，请检查可用空间后重试。"
+            return false
+        }
+        lastPersistedSettings = settings
+        refreshConfigurationDeliveryStatus()
+        scheduleAutoSyncIfNeeded()
+        return true
+    }
+
+    @discardableResult
+    private func persistThemeNow() -> Bool {
+        themeSaveDebouncer.cancel()
+        guard theme.save() else {
+            isRefreshingState = true
+            theme = lastPersistedTheme
+            isRefreshingState = false
+            globalErrorMessage = "外观保存失败，已恢复原值，请检查可用空间后重试。"
+            return false
+        }
+        lastPersistedTheme = theme
+        refreshConfigurationDeliveryStatus()
+        scheduleAutoSyncIfNeeded()
+        return true
+    }
+
+    @discardableResult
+    private func persistAIConfigNow() -> Bool {
+        aiConfigSaveDebouncer.cancel()
+        guard aiConfig.save() else {
+            isRefreshingState = true
+            aiConfig = lastPersistedAIConfig
+            isRefreshingState = false
+            globalErrorMessage = "模型配置保存失败，请检查可用空间后重试；请勿将密钥贴到反馈里。"
+            return false
+        }
+        lastPersistedAIConfig = aiConfig
+        refreshConfigurationDeliveryStatus()
+        scheduleAutoSyncIfNeeded()
+        return true
     }
 
     private func registerSharedContainerObservers() {
@@ -198,21 +299,25 @@ final class AppState: ObservableObject {
 
     /// 共享目录下键盘切换了服务，或快捷指令改了配置：读盘后静默更新，不再反写
     func reloadAIConfigFromDisk() {
+        guard !aiConfigSaveDebouncer.hasPendingWork else { return }
         let disk = AIConfig.load()
         guard disk != aiConfig else { return }
         isRefreshingState = true
         aiConfig = disk
+        lastPersistedAIConfig = disk
         isRefreshingState = false
     }
 
     /// 整体提交一份新配置；返回 false 表示写盘失败、已恢复原值
     @discardableResult
     func commitAIConfig(_ newValue: AIConfig) -> Bool {
-        guard newValue != aiConfig else { return true }
+        guard newValue != aiConfig else {
+            return aiConfigSaveDebouncer.hasPendingWork ? persistAIConfigNow() : true
+        }
         var expected = newValue
         expected.syncActiveServiceFromWorkingCopy()
         aiConfig = newValue
-        return aiConfig == expected
+        return persistAIConfigNow() && aiConfig == expected
     }
 
     @discardableResult
@@ -271,6 +376,7 @@ final class AppState: ObservableObject {
 
     /// 本机交接不等待云端：复制成功只代表待接收，确认由对应批次的键盘回执决定。
     func copySideloadBridgeTokenAndSync() async -> (ok: Bool, message: String) {
+        flushPendingSaves()
         guard let transfer = SideloadConfigBridge.exportLocalTransferToken() else {
             return (false, "无法生成配置口令，资料可能过大或存储不可写；请先备份并重试。")
         }
@@ -301,36 +407,47 @@ final class AppState: ObservableObject {
         let diskSettings = LingxiSettings.load(force: true)
         let diskTheme = ThemeCustomization.load(force: true)
         reloadTypingStatsSummary()
-        guard diskSettings != settings || diskTheme != theme else { return }
+        let shouldSyncSettings = !settingsSaveDebouncer.hasPendingWork && diskSettings != settings
+        let shouldSyncTheme = !themeSaveDebouncer.hasPendingWork && diskTheme != theme
+        guard shouldSyncSettings || shouldSyncTheme else { return }
         isRefreshingState = true
         defer { isRefreshingState = false }
-        if diskSettings != settings {
+        if shouldSyncSettings {
             settings = diskSettings
+            lastPersistedSettings = diskSettings
         }
-        if diskTheme != theme {
+        if shouldSyncTheme {
             theme = diskTheme
+            lastPersistedTheme = diskTheme
             loadCustomBackgroundPreview()
         }
     }
 
-    func refreshAll() {
-        isRefreshingState = true
-        defer { isRefreshingState = false }
-        settings = LingxiSettings.load(force: true)
-        theme = ThemeCustomization.load(force: true)
-        aiConfig = AIConfig.load()
+    private static func loadNormalizedCloudConfig() -> CloudBackendConfig {
         var loadedCloud = CloudBackendConfig.load()
         if loadedCloud.serverBaseURL != loadedCloud.normalizedBaseURL {
             loadedCloud.serverBaseURL = loadedCloud.normalizedBaseURL
             loadedCloud.save()
         }
-        cloudConfig = loadedCloud
+        return loadedCloud
+    }
+
+    /// 首次首帧必需的轻量化会话与键盘配置状态（<5ms 完成）。
+    private func refreshCriticalSessionStatus() {
+        isCloudAuthenticated = CloudBackendClient.shared.isRealCloudAuthenticated
+        isLocalOfflineAccount = CloudBackendClient.shared.isLocalOfflineSession
+        isKeyboardEnabled = checkKeyboardEnabled()
+        keyboardHeartbeat = KeyboardPermissionHeartbeat.load()
+        configTransferState = KeyboardConfigTransfer.load()
+        refreshConfigurationDeliveryStatus()
+    }
+
+    /// 较重的统计、词库、记忆库及图像预览加载：冷启动时延迟到首帧渲染后执行，备份恢复/全量同步时同步调用。
+    private func refreshDeferredStores() {
         TypingStatsStore.shared.reloadFromDisk()
         typingStatsSummary = TypingStatsStore.shared.summary()
         habitProfile = TypingHabitTracker.shared.currentProfile()
         aiInsightReport = AIAutoInsightService.loadCachedReport()
-        isCloudAuthenticated = CloudBackendClient.shared.isRealCloudAuthenticated
-        isLocalOfflineAccount = CloudBackendClient.shared.isLocalOfflineSession
         activeCustomerAPIKey = CloudCredentialStore.loadAPIKey() ?? ""
         clipboardItems = ClipboardStore.items()
         quickPhrases = QuickPhraseStore.load()
@@ -340,12 +457,26 @@ final class AppState: ObservableObject {
         aiUsage = AIUsageLedgerStore.snapshot()
         aiUsageLedger = aiUsage.entries
         keyboardDataImport = KeyboardDataImportState.load()
-        isKeyboardEnabled = checkKeyboardEnabled()
-        keyboardHeartbeat = KeyboardPermissionHeartbeat.load()
-        configTransferState = KeyboardConfigTransfer.load()
         cognitiveStats = AICognitiveMemoryDB.shared.loadStats()
         loadCustomBackgroundPreview()
         loadUserAvatar()
+    }
+
+    func refreshAll() {
+        settingsSaveDebouncer.cancel()
+        themeSaveDebouncer.cancel()
+        aiConfigSaveDebouncer.cancel()
+        isRefreshingState = true
+        defer { isRefreshingState = false }
+        settings = LingxiSettings.load(force: true)
+        lastPersistedSettings = settings
+        theme = ThemeCustomization.load(force: true)
+        lastPersistedTheme = theme
+        aiConfig = AIConfig.load()
+        lastPersistedAIConfig = aiConfig
+        cloudConfig = Self.loadNormalizedCloudConfig()
+        refreshCriticalSessionStatus()
+        refreshDeferredStores()
     }
 
     /// 当已真实登录云端且开启自动同步时，按当前激活的同步层实现（LocalNoop / LAN / E2EE Cloud）防抖触发后台无感同步
@@ -430,8 +561,8 @@ final class AppState: ObservableObject {
     }
 
     private func loadCustomBackgroundPreview() {
-        if let url = theme.customBackgroundURL, let data = try? Data(contentsOf: url) {
-            customBgPreview = UIImage(data: data)
+        if let url = theme.customBackgroundURL {
+            customBgPreview = ImageDownsampler.downsample(url: url, maxPixelSize: 1024, useCache: false)
         } else {
             customBgPreview = nil
         }
@@ -464,11 +595,7 @@ final class AppState: ObservableObject {
 
     private func loadUserAvatar() {
         let url = AppGroup.fileURL(Self.userAvatarFileName)
-        if let data = try? Data(contentsOf: url) {
-            userAvatarImage = UIImage(data: data)
-        } else {
-            userAvatarImage = nil
-        }
+        userAvatarImage = ImageDownsampler.downsample(url: url, maxPixelSize: 512, useCache: false)
     }
 
     // MARK: - 剪贴板与短语操作
@@ -496,6 +623,18 @@ final class AppState: ObservableObject {
 
     func clearUnpinnedClipboard() {
         ClipboardStore.clearUnpinned()
+        reloadClipboard()
+    }
+
+    @discardableResult
+    func clearUnpinnedClipboardReturningRemoved() -> [ClipboardItem] {
+        let removed = ClipboardStore.clearUnpinnedReturningRemoved()
+        reloadClipboard()
+        return removed
+    }
+
+    func restoreClipboardItems(_ items: [ClipboardItem]) {
+        ClipboardStore.restoreItems(items)
         reloadClipboard()
     }
 

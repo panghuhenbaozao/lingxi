@@ -528,7 +528,7 @@ struct AIWritingStudioView: View {
                 }
             } catch {
                 if !Task.isCancelled {
-                    await MainActor.run { digestError = error.localizedDescription }
+                    await MainActor.run { digestError = AIErrorPresenter.format(error) }
                 }
             }
         }
@@ -757,7 +757,7 @@ struct WritingTemplateRunnerSheet: View {
                 }
             } catch {
                 if !Task.isCancelled {
-                    await MainActor.run { errorMsg = error.localizedDescription }
+                    await MainActor.run { errorMsg = AIErrorPresenter.format(error) }
                 }
             }
         }

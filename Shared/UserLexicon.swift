@@ -28,16 +28,48 @@ struct UserLearnRecord: Equatable {
 final class UserLexicon {
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let dbFileName = "user_dict.sqlite"
+    private static let batchFlushInterval: TimeInterval = 0.20
+    private static let maxPendingBatchSize = 16
     static let backupRequiredColumns: [String: Set<String>] = [
         "user_words": ["word", "py", "abbr", "len", "freq", "last_used", "pinned"],
         "bigrams": ["prev_word", "next_word", "freq", "last_used"]
     ]
+
+    private struct PendingWordKey: Hashable {
+        let word: String
+        let py: String
+    }
+
+    private struct PendingWordDelta {
+        let word: String
+        let py: String
+        let abbr: String
+        let t9Abbr: String
+        let len: Int32
+        var count: Int32
+        var lastUsed: TimeInterval
+    }
+
+    private struct PendingBigramKey: Hashable {
+        let prev: String
+        let next: String
+    }
+
+    private struct PendingBigramDelta {
+        let prev: String
+        let next: String
+        var count: Int32
+        var lastUsed: TimeInterval
+    }
 
     private var db: OpaquePointer?
     private let databaseURL: URL
     private var singleAbbrStmt: OpaquePointer?
     private var singleT9Stmt: OpaquePointer?
     private var predictNextStmt: OpaquePointer?
+    private var pendingWords: [PendingWordKey: PendingWordDelta] = [:]
+    private var pendingBigrams: [PendingBigramKey: PendingBigramDelta] = [:]
+    private var pendingFlushWork: DispatchWorkItem?
     private let queue = DispatchQueue(label: "com.lingxi.userlexicon", qos: .userInitiated)
 
     init(databaseURL: URL = AppGroup.fileURL(UserLexicon.dbFileName)) {
@@ -45,21 +77,135 @@ final class UserLexicon {
         openDatabase()
     }
 
-    /// 响应内存警告，执行非阻塞 WAL 检查点并释放 SQLite 缓存页。
+    /// 响应内存警告，先落盘待合并学习事务再执行非阻塞 WAL 检查点并释放 SQLite 缓存页。
     func releaseMemory() {
         queue.async { [weak self] in
-            guard let db = self?.db else { return }
+            guard let self, let db = self.db else { return }
+            self.flushPendingLocked(db: db)
             sqlite3_exec(db, "PRAGMA wal_checkpoint(PASSIVE);", nil, nil, nil)
             sqlite3_db_release_memory(db)
         }
     }
 
+    /// 同步将 200ms 批处理缓冲区中的学习词条与二元搭配落盘。
+    func flush() {
+        queue.sync {
+            guard let db else { return }
+            flushPendingLocked(db: db)
+        }
+    }
+
     deinit {
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        if let db {
+            flushPendingLocked(db: db)
+        }
         if let singleAbbrStmt { sqlite3_finalize(singleAbbrStmt) }
         if let singleT9Stmt { sqlite3_finalize(singleT9Stmt) }
         if let predictNextStmt { sqlite3_finalize(predictNextStmt) }
         if let db {
             sqlite3_close(db)
+        }
+    }
+
+    private func scheduleBatchFlushLocked() {
+        guard pendingFlushWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFlushWork = nil
+            guard let db = self.db else { return }
+            self.flushPendingLocked(db: db)
+        }
+        pendingFlushWork = work
+        queue.asyncAfter(deadline: .now() + Self.batchFlushInterval, execute: work)
+    }
+
+    private func clearPendingLocked() {
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        pendingWords.removeAll(keepingCapacity: false)
+        pendingBigrams.removeAll(keepingCapacity: false)
+    }
+
+    private func flushPendingLocked(db: OpaquePointer) {
+        pendingFlushWork?.cancel()
+        pendingFlushWork = nil
+        guard !pendingWords.isEmpty || !pendingBigrams.isEmpty else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
+            return
+        }
+
+        let wordsBatch = Array(pendingWords.values)
+        let bigramsBatch = Array(pendingBigrams.values)
+        pendingWords.removeAll(keepingCapacity: true)
+        pendingBigrams.removeAll(keepingCapacity: true)
+
+        var ok = true
+        if !wordsBatch.isEmpty {
+            let sql = """
+            INSERT INTO user_words (word, py, abbr, t9_abbr, len, freq, last_used, pinned)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(word, py) DO UPDATE SET
+                freq = user_words.freq + excluded.freq,
+                t9_abbr = excluded.t9_abbr,
+                last_used = MAX(user_words.last_used, excluded.last_used)
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for item in wordsBatch {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, item.word, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 2, item.py, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 3, item.abbr, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 4, item.t9Abbr, -1, Self.sqliteTransient)
+                    sqlite3_bind_int(stmt, 5, item.len)
+                    sqlite3_bind_int(stmt, 6, item.count)
+                    sqlite3_bind_double(stmt, 7, item.lastUsed)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        ok = false
+                        break
+                    }
+                }
+            } else {
+                ok = false
+            }
+        }
+
+        if ok && !bigramsBatch.isEmpty {
+            let sql = """
+            INSERT INTO bigrams (prev_word, next_word, freq, last_used)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(prev_word, next_word) DO UPDATE SET
+                freq = bigrams.freq + excluded.freq,
+                last_used = MAX(bigrams.last_used, excluded.last_used)
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                for item in bigramsBatch {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, item.prev, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 2, item.next, -1, Self.sqliteTransient)
+                    sqlite3_bind_int(stmt, 3, item.count)
+                    sqlite3_bind_double(stmt, 4, item.lastUsed)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        ok = false
+                        break
+                    }
+                }
+            } else {
+                ok = false
+            }
+        }
+
+        if ok {
+            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        } else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
         }
     }
 
@@ -163,6 +309,7 @@ final class UserLexicon {
         let threshold = max(1, minFrequency)
         return queue.sync {
             guard let db else { return [] }
+            flushPendingLocked(db: db)
             if abbrList.count == 1, let cachedStmt = (isT9 ? singleT9Stmt : singleAbbrStmt) {
                 sqlite3_reset(cachedStmt)
                 sqlite3_clear_bindings(cachedStmt)
@@ -229,6 +376,7 @@ final class UserLexicon {
     func contains(word: String, py: String) -> Bool {
         queue.sync {
             guard let db else { return false }
+            flushPendingLocked(db: db)
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT 1 FROM user_words WHERE word = ? AND py = ? LIMIT 1", -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
             defer { sqlite3_finalize(stmt) }
@@ -242,6 +390,7 @@ final class UserLexicon {
         guard LexiconTSVParser.normalizedPersonalPinyin(word: word, pinyin: py) == py else { return false }
         return queue.sync {
             guard let db else { return false }
+            flushPendingLocked(db: db)
             let sql = """
             INSERT INTO user_words (word, py, abbr, t9_abbr, len, freq, last_used, pinned)
             VALUES (?, ?, ?, ?, ?, 1, ?, 1)
@@ -272,25 +421,28 @@ final class UserLexicon {
         let now = Date().timeIntervalSince1970
 
         queue.async { [weak self] in
-            guard let db = self?.db else { return }
-            let sql = """
-            INSERT INTO user_words (word, py, abbr, t9_abbr, len, freq, last_used, pinned)
-            VALUES (?, ?, ?, ?, ?, 1, ?, 0)
-            ON CONFLICT(word, py) DO UPDATE SET
-                freq = freq + 1,
-                t9_abbr = excluded.t9_abbr,
-                last_used = excluded.last_used
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, word, -1, Self.sqliteTransient)
-            sqlite3_bind_text(stmt, 2, py, -1, Self.sqliteTransient)
-            sqlite3_bind_text(stmt, 3, abbr, -1, Self.sqliteTransient)
-            sqlite3_bind_text(stmt, 4, t9Abbr, -1, Self.sqliteTransient)
-            sqlite3_bind_int(stmt, 5, Int32(syllables.count))
-            sqlite3_bind_double(stmt, 6, now)
-            sqlite3_step(stmt)
+            guard let self, let db = self.db else { return }
+            let key = PendingWordKey(word: word, py: py)
+            if var existing = self.pendingWords[key] {
+                existing.count += 1
+                existing.lastUsed = max(existing.lastUsed, now)
+                self.pendingWords[key] = existing
+            } else {
+                self.pendingWords[key] = PendingWordDelta(
+                    word: word,
+                    py: py,
+                    abbr: abbr,
+                    t9Abbr: t9Abbr,
+                    len: Int32(syllables.count),
+                    count: 1,
+                    lastUsed: now
+                )
+            }
+            if (self.pendingWords.count + self.pendingBigrams.count) >= Self.maxPendingBatchSize {
+                self.flushPendingLocked(db: db)
+            } else {
+                self.scheduleBatchFlushLocked()
+            }
         }
         return UserLearnRecord(word: word, py: py, prevWord: prevWord)
     }
@@ -299,6 +451,7 @@ final class UserLexicon {
     func undoLearn(_ record: UserLearnRecord) {
         queue.sync {
             guard let db else { return }
+            flushPendingLocked(db: db)
             // 1. 词频减 1，若减至 0 且未置顶则删除
             var decStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, "UPDATE user_words SET freq = freq - 1 WHERE word = ? AND py = ?", -1, &decStmt, nil) == SQLITE_OK, let decStmt {
@@ -334,26 +487,30 @@ final class UserLexicon {
         }
     }
 
-    /// 记录二元上下文词对。
+    /// 记录二元上下文词对（按 200ms 窗口合并为单事务批量 upsert）。
     func learnBigram(prev: String, next: String) {
         guard !prev.isEmpty, !next.isEmpty, prev.count <= 8, next.count <= 8 else { return }
         let now = Date().timeIntervalSince1970
         queue.async { [weak self] in
-            guard let db = self?.db else { return }
-            let sql = """
-            INSERT INTO bigrams (prev_word, next_word, freq, last_used)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT(prev_word, next_word) DO UPDATE SET
-                freq = freq + 1,
-                last_used = excluded.last_used
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, prev, -1, Self.sqliteTransient)
-            sqlite3_bind_text(stmt, 2, next, -1, Self.sqliteTransient)
-            sqlite3_bind_double(stmt, 3, now)
-            sqlite3_step(stmt)
+            guard let self, let db = self.db else { return }
+            let key = PendingBigramKey(prev: prev, next: next)
+            if var existing = self.pendingBigrams[key] {
+                existing.count += 1
+                existing.lastUsed = max(existing.lastUsed, now)
+                self.pendingBigrams[key] = existing
+            } else {
+                self.pendingBigrams[key] = PendingBigramDelta(
+                    prev: prev,
+                    next: next,
+                    count: 1,
+                    lastUsed: now
+                )
+            }
+            if (self.pendingWords.count + self.pendingBigrams.count) >= Self.maxPendingBatchSize {
+                self.flushPendingLocked(db: db)
+            } else {
+                self.scheduleBatchFlushLocked()
+            }
         }
     }
 
@@ -361,6 +518,9 @@ final class UserLexicon {
     func predictNext(after prevWord: String, limit: Int = 10) -> [String] {
         guard !prevWord.isEmpty else { return [] }
         return queue.sync {
+            if let db {
+                flushPendingLocked(db: db)
+            }
             guard let stmt = predictNextStmt else { return [] }
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
@@ -384,6 +544,7 @@ final class UserLexicon {
         let now = Date().timeIntervalSince1970
         return queue.sync {
             guard let db else { return [:] }
+            flushPendingLocked(db: db)
             let sql = """
             SELECT next_word, freq, last_used
             FROM bigrams
@@ -414,6 +575,7 @@ final class UserLexicon {
     func togglePin(word: String, py: String? = nil) {
         queue.sync {
             guard let db else { return }
+            flushPendingLocked(db: db)
             let sql = py == nil
                 ? "UPDATE user_words SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END WHERE word = ?"
                 : "UPDATE user_words SET pinned = CASE WHEN pinned = 1 THEN 0 ELSE 1 END WHERE word = ? AND py = ?"
@@ -431,6 +593,7 @@ final class UserLexicon {
     func forget(word: String, py: String? = nil) {
         queue.sync {
             guard let db else { return }
+            flushPendingLocked(db: db)
             let sql = py == nil
                 ? "DELETE FROM user_words WHERE word = ?"
                 : "DELETE FROM user_words WHERE word = ? AND py = ?"
@@ -456,6 +619,7 @@ final class UserLexicon {
     func allEntries(limit: Int = 300) -> [UserWordEntry] {
         queue.sync {
             guard let db else { return [] }
+            flushPendingLocked(db: db)
             let sql = """
             SELECT word, py, abbr, freq, last_used, pinned
             FROM user_words
@@ -505,6 +669,7 @@ final class UserLexicon {
         let now = Date().timeIntervalSince1970
         queue.sync {
             guard let db else { return }
+            flushPendingLocked(db: db)
             let sql = """
             INSERT INTO user_words (word, py, abbr, t9_abbr, len, freq, last_used, pinned)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -555,6 +720,7 @@ final class UserLexicon {
 
     func clearAll() {
         queue.sync {
+            clearPendingLocked()
             guard let db else { return }
             sqlite3_exec(db, "DELETE FROM user_words; DELETE FROM bigrams;", nil, nil, nil)
         }
@@ -564,7 +730,8 @@ final class UserLexicon {
     func pruneStaleEntries(now: TimeInterval = Date().timeIntervalSince1970) {
         let cutoff = now - 150.0 * 86400.0
         queue.async { [weak self] in
-            guard let db = self?.db else { return }
+            guard let self, let db = self.db else { return }
+            self.flushPendingLocked(db: db)
             var stmt1: OpaquePointer?
             if sqlite3_prepare_v2(db, "DELETE FROM user_words WHERE pinned = 0 AND freq <= 1 AND last_used < ?", -1, &stmt1, nil) == SQLITE_OK, let stmt1 {
                 sqlite3_bind_double(stmt1, 1, cutoff)
@@ -599,6 +766,7 @@ final class UserLexicon {
     func checkpointForBackup() {
         queue.sync {
             guard let db else { return }
+            flushPendingLocked(db: db)
             sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
         }
     }
@@ -606,6 +774,7 @@ final class UserLexicon {
     func backupData() throws -> Data {
         try queue.sync {
             guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
+            flushPendingLocked(db: db)
             return try SQLiteSnapshot.capture(db)
         }
     }
@@ -613,6 +782,7 @@ final class UserLexicon {
     /// SQLite backup API preserves live connections and includes uncheckpointed WAL data.
     func restore(data: Data) throws {
         try queue.sync {
+            clearPendingLocked()
             guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
             try SQLiteSnapshot.restore(data, to: db, requiredTables: ["user_words", "bigrams"], requiredColumns: Self.backupRequiredColumns)
             sqlite3_exec(db, "ALTER TABLE user_words ADD COLUMN t9_abbr TEXT NOT NULL DEFAULT '';", nil, nil, nil)

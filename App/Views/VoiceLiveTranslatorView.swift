@@ -173,14 +173,14 @@ final class VoiceLiveTranslatorController: ObservableObject {
                         // 忽略主动停止时的取消错误
                         let ns = error as NSError
                         if self.isRecording && ns.code != 216 && ns.code != 203 {
-                            self.errorText = "识别中断：\(error.localizedDescription)"
+                            self.errorText = AIErrorPresenter.format(error)
                             self.stop(runFinalTranslate: !self.transcript.isEmpty, aiConfig: aiConfig)
                         }
                     }
                 }
             }
         } catch {
-            errorText = "麦克风启动失败：\(error.localizedDescription)"
+            errorText = "麦克风启动未完成：\(AIErrorPresenter.format(error))"
             stop(runFinalTranslate: false)
             restoreBackgroundEngineIfNeeded()
         }
@@ -310,7 +310,7 @@ final class VoiceLiveTranslatorController: ObservableObject {
                 // 新的语音片段到来，自然取消旧任务
             } catch {
                 self.isTranslating = false
-                self.errorText = "转换失败：\(error.localizedDescription)"
+                self.errorText = AIErrorPresenter.format(error)
             }
         }
     }

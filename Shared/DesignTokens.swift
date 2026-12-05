@@ -45,7 +45,7 @@ enum Design {
         /// 卡片内部次级控件 / 输入框 / 胶囊底色
         static let surface = dynamic(light: "#F4F5F7", dark: "#2C2C2E")
         static let surfaceSoft = dynamic(light: "#ECEEF2", dark: "#3A3A3C")
-        static let hairline = dynamic(light: "#E6E8ED", dark: "#38383A")
+        static let hairline = dynamic(light: "#E6E8ED", dark: "#3A3A3E")
         static let hairlineSoft = dynamic(light: "#F0F1F4", dark: "#2C2C2E")
         static let ink = dynamic(light: "#111214", dark: "#F5F5F7")
         static let inkStrong = dynamic(light: "#000000", dark: "#FFFFFF")
@@ -104,5 +104,26 @@ enum Design {
         static let lg: CGFloat = 20
         static let xl: CGFloat = 24
         static let xxl: CGFloat = 32
+    }
+
+    enum TypeScale {
+        static let display = Font.largeTitle.weight(.bold)
+        static let title = Font.title2.weight(.bold)
+        static let headline = Font.headline
+        static let body = Font.body
+        static let callout = Font.callout
+        static let footnote = Font.footnote
+        static let caption = Font.caption
+        static let mono = Font.system(.body, design: .monospaced)
+    }
+
+    enum Motion {
+        static let press = Animation.spring(response: 0.18, dampingFraction: 0.86)
+        static let appear = Animation.spring(response: 0.32, dampingFraction: 0.88)
+        static let toast = Animation.easeOut(duration: 0.22)
+    }
+
+    enum HitTarget {
+        static let minimum: CGFloat = 44
     }
 }

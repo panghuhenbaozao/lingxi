@@ -543,7 +543,10 @@ enum AIUsageLedgerStore {
 
     static func append(_ entry: AIUsageLedgerEntry, fileName: String = AIUsageLedgerStore.fileName,
                        legacyFileName: String = AIUsageLedgerStore.legacyFileName) {
-        guard !LingxiSettings.load().incognitoModeEnabled else { return }
+        guard PrivacyGate.enforce(
+            .recordAIUsage,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+        ) else { return }
         lock.lock()
         defer { lock.unlock() }
         let now = max(Date(), entry.date)

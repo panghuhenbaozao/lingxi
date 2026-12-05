@@ -87,7 +87,9 @@ struct LingxiApp: App {
                     }
                 }
                 .onChange(of: scenePhase) { newPhase in
-                    if newPhase == .active {
+                    if newPhase == .inactive || newPhase == .background {
+                        appState.flushPendingSaves()
+                    } else if newPhase == .active {
                         appState.refreshAll()
                         appState.scheduleAutoSyncIfNeeded()
                         LiveLocationLexiconService.shared.autoRefreshIfStale()

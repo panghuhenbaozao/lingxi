@@ -379,18 +379,24 @@ public final class SyncEngine {
             pulled.append(contentsOf: conflicts.map { $0.serverRecord })
         }
 
-        // 3. 按命名空间分页拉取（游标持久化，中断续传）：
+        // 3. 按命名空间分页拉取（游标持久化，中断续传 + 停滞游标/最大页数熔断防死循环）：
         // 命名空间集合 = 数据源监视集合 ∪ 账本已见集合（全新设备账本为空也能拉到全部远端数据）
         var namespaces = Set(source.watchedNamespaces.map { $0.rawValue })
         namespaces.formUnion(ledger.records.keys.map { String($0.split(separator: "/")[0]) })
-        for entry in namespaces {
+        let maxPagesPerNamespace = 500
+        for entry in namespaces.sorted() {
             let ns = SyncNamespace(rawValue: entry)
             var cursor = ledger.cursors[entry] ?? 0
-            while true {
+            var pagesFetched = 0
+            while pagesFetched < maxPagesPerNamespace {
                 let page = try await sync.pull(namespace: ns, since: cursor)
+                pagesFetched += 1
                 pulled.append(contentsOf: page.changes)
-                cursor = page.nextCursor
-                if !page.hasMore { break }
+                let advanced = page.nextCursor > cursor
+                if advanced {
+                    cursor = page.nextCursor
+                }
+                if !page.hasMore || !advanced { break }
             }
             ledger.cursors[entry] = cursor
         }

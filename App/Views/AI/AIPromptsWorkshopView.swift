@@ -594,7 +594,7 @@ struct BuiltinSkillDetailSheet: View {
                 }
             } catch {
                 await MainActor.run {
-                    testError = error.localizedDescription
+                    testError = AIErrorPresenter.format(error)
                     isTesting = false
                 }
             }
@@ -890,7 +890,7 @@ struct CustomPromptEditorSheet: View {
                 }
             } catch {
                 await MainActor.run {
-                    authoringError = error.localizedDescription
+                    authoringError = AIErrorPresenter.format(error)
                     isAuthoring = false
                 }
             }
@@ -919,7 +919,7 @@ struct CustomPromptEditorSheet: View {
                 }
             } catch {
                 await MainActor.run {
-                    dryRunError = error.localizedDescription
+                    dryRunError = AIErrorPresenter.format(error)
                     isDryRunning = false
                 }
             }

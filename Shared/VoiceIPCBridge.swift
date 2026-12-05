@@ -163,6 +163,7 @@ enum VoiceIPCBridge {
         req.httpMethod = "GET"
         req.assumesHTTP3Capable = false
         do {
+            NetworkAuditTracker.record(.voiceLocal)
             let (data, resp) = try await fastSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return VoiceProbeResult(state: nil, channel: "none", detail: "后台语音未启动")
@@ -219,6 +220,7 @@ enum VoiceIPCBridge {
         req.httpMethod = "GET"
         req.assumesHTTP3Capable = false
         do {
+            NetworkAuditTracker.record(.voiceLocal)
             let (data, resp) = try await fastSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return readStateFromShared()

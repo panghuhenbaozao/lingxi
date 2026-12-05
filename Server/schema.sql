@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS sync_records (
 
 CREATE INDEX IF NOT EXISTS idx_sync_pull
     ON sync_records(user_id, namespace, lamport_ts, device_id);
+CREATE INDEX IF NOT EXISTS idx_sync_pull_seq
+    ON sync_records(user_id, namespace, server_seq);
 
 -- 5. 每设备同步水位表 (sync_state)
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -235,4 +237,11 @@ CREATE TABLE IF NOT EXISTS community_lexicons (
     description TEXT NOT NULL DEFAULT '',
     tsv         TEXT NOT NULL,
     created_at  INTEGER NOT NULL
+);
+
+-- 14. 服务端持久化元数据（如自动生成的实例级 256-bit JWT 签名密钥）
+CREATE TABLE IF NOT EXISTS server_meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
 );

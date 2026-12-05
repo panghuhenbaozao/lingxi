@@ -18,11 +18,27 @@ enum ObsidianMemoryVaultEngine {
 
     // MARK: - 1. Obsidian [[Wikilink]] & #Tag 解析器
 
+    private static let wikilinkRegex = try? NSRegularExpression(
+        pattern: #"\[\[([^\[\]\|#]+?)(?:#[^\[\]\|]*)?(?:\|[^\[\]]*)?\]\]"#
+    )
+    private static let hashtagRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[\s，。；、])#([\u4e00-\u9fffA-Za-z0-9_\-]{1,18})"#
+    )
+    private static let isoLock = NSLock()
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    private static func formatISO8601(_ date: Date) -> String {
+        isoLock.lock()
+        let formatted = isoFormatter.string(from: date)
+        isoLock.unlock()
+        return formatted
+    }
+
     /// 从 Markdown 正文中提取所有 `[[目标笔记]]` 或 `[[目标笔记|别名]]` 的真实目标标题（保序去重）
     static func parseWikilinks(in markdown: String) -> [String] {
         guard markdown.contains("[[") else { return [] }
         let ns = markdown as NSString
-        guard let regex = try? NSRegularExpression(pattern: #"\[\[([^\[\]\|#]+?)(?:#[^\[\]\|]*)?(?:\|[^\[\]]*)?\]\]"#) else {
+        guard let regex = wikilinkRegex else {
             return []
         }
         let matches = regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length))
@@ -42,7 +58,7 @@ enum ObsidianMemoryVaultEngine {
     static func parseHashtags(in markdown: String) -> [String] {
         guard markdown.contains("#") else { return [] }
         let ns = markdown as NSString
-        guard let regex = try? NSRegularExpression(pattern: #"(?:^|[\s，。；、])#([\u4e00-\u9fffA-Za-z0-9_\-]{1,18})"#) else {
+        guard let regex = hashtagRegex else {
             return []
         }
         let matches = regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length))
@@ -60,8 +76,7 @@ enum ObsidianMemoryVaultEngine {
     // MARK: - 2. 真实 Obsidian YAML Frontmatter `.md` 渲染与整库导出
 
     static func renderObsidianMarkdown(note: ObsidianVaultNote, backlinks: [ObsidianVaultNote] = []) -> String {
-        let iso = ISO8601DateFormatter()
-        let updatedStr = iso.string(from: Date(timeIntervalSince1970: TimeInterval(note.updatedAt)))
+        let updatedStr = formatISO8601(Date(timeIntervalSince1970: TimeInterval(note.updatedAt)))
         let escapedTags = note.tags.map { tag -> String in
             let clean = tag.replacingOccurrences(of: "\"", with: "")
             return "\"\(clean)\""
@@ -112,7 +127,7 @@ enum ObsidianMemoryVaultEngine {
         var out: [String] = [
             "# 灵犀 Obsidian 风格个人自学习记忆库 (Lingxi LLM Wiki)",
             "",
-            "> 导出时间：\(ISO8601DateFormatter().string(from: Date())) · 共 \(notes.count) 篇原子笔记 · \(links.count) 条双向链接",
+            "> 导出时间：\(formatISO8601(Date())) · 共 \(notes.count) 篇原子笔记 · \(links.count) 条双向链接",
             "",
             "## index.md · 知识图谱总目录 (MOC)",
         ]

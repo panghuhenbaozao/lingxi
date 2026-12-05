@@ -684,7 +684,7 @@ struct AIMultiModelCouncilView: View {
                                 }
                             }
                         } catch {
-                            let errDesc = Task.isCancelled ? nil : error.localizedDescription
+                            let errDesc = Task.isCancelled ? nil : AIErrorPresenter.format(error, serviceName: seat.config.activeServiceName)
                             await MainActor.run {
                                 if let idx = seatStates.firstIndex(where: { $0.id == seat.id }) {
                                     seatStates[idx].errorMessage = errDesc
@@ -763,7 +763,7 @@ struct AIMultiModelCouncilView: View {
             } catch {
                 if !Task.isCancelled {
                     await MainActor.run {
-                        showToast("主席融合失败：\(error.localizedDescription)", isError: true)
+                        showToast("主席融合：\(AIErrorPresenter.format(error))", isError: true)
                     }
                 }
             }

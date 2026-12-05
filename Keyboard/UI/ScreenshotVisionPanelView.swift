@@ -22,6 +22,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
 
     private let aiClient = AIClient(timeout: 40)
     private var streamTask: Task<Void, Never>?
+    private var auxTask: Task<Void, Never>?
     private var generationGate = AIGenerationGate()
 
     private var theme: ResolvedTheme?
@@ -78,6 +79,17 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
 
     deinit {
         streamTask?.cancel()
+        auxTask?.cancel()
+    }
+
+    /// 关闭或切离面板时安全终止截屏读取、OCR、AI 流式请求与相册删除任务。
+    func cancelActiveWork() {
+        generationGate.invalidate()
+        streamTask?.cancel()
+        streamTask = nil
+        auxTask?.cancel()
+        auxTask = nil
+        retryButton.setTitle("重识", for: .normal)
     }
 
     /// 内存吃紧且面板隐藏时释放已缓存的截屏位图，守住键盘 50MB Jetsam 红线。
@@ -453,7 +465,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let processed: (UIImage, Data)? = autoreleasepool {
                     guard let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
-                          let lowMemImg = UIImage(data: jpeg) else {
+                          let lowMemImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
                         return nil
                     }
                     return (lowMemImg, jpeg)
@@ -541,7 +553,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                         let processed: (UIImage, Data)? = autoreleasepool {
                             guard let img,
                                   let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68),
-                                  let lowMemImg = UIImage(data: jpeg) else {
+                                  let lowMemImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
                                 return nil
                             }
                             return (lowMemImg, jpeg)
@@ -720,7 +732,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                     if ocrText.isEmpty {
                         await MainActor.run {
                             guard self.generationGate.accepts(genID) else { return }
-                            self.outputTextView.text = "⚠️ 视觉识图失败：\(error.localizedDescription)"
+                            self.outputTextView.text = "⚠️ \(AIErrorPresenter.format(error))"
                             self.retryButton.setTitle("重试", for: .normal)
                             self.refreshNoticeBar()
                             self.updateButtonsEnabled()
@@ -783,7 +795,8 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                         guard self.generationGate.accepts(genID) else { return }
                         // 即使 AI 网络失败，仍保留端侧 OCR 文字方便用户直接复制
                         self.generatedText = ocrText
-                        self.outputTextView.text = "⚠️ AI 调用失败（\(error.localizedDescription)）。\n\n已保留端侧提取原文：\n\(ocrText)"
+                        let errSummary = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
+                        self.outputTextView.text = "⚠️ \(errSummary)\n\n已保留端侧提取原文：\n\(ocrText)"
                         self.retryButton.setTitle("重试", for: .normal)
                         self.refreshNoticeBar()
                         self.updateButtonsEnabled()
@@ -830,18 +843,22 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             refreshNoticeBar()
             return
         }
-        Task { [weak self] in
+        auxTask?.cancel()
+        auxTask = Task { [weak self] in
             do {
                 try await PHPhotoLibrary.shared().performChanges {
                     PHAssetChangeRequest.deleteAssets(assets)
                 }
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self?.capturedAssetID = nil
                     self?.deletionStatusNotice = "✓ 已手动删除相册原截屏"
                     self?.sourceSubLabel.text = self?.deletionStatusNotice
                     self?.refreshNoticeBar()
                 }
+            } catch is CancellationError {
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self?.onOpenHostDeleteAsset?(assetID)
                 }

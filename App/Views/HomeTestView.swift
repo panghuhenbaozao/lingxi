@@ -27,12 +27,11 @@ struct HomeTestView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    if let voiceNotice = appState.voiceEngineBannerMessage, !voiceNotice.isEmpty {
-                        voiceWarmupBanner(voiceNotice)
-                    }
                     if let profile = signingProfile,
                        profile.healthLevel() == .expiringSoon || profile.healthLevel() == .expired {
                         signingExpiryBanner(profile)
+                    } else if let voiceNotice = appState.voiceEngineBannerMessage, !voiceNotice.isEmpty {
+                        voiceWarmupBanner(voiceNotice)
                     }
                     introduction
                     if !appState.isKeyboardEnabled { setupCard }
@@ -144,7 +143,7 @@ struct HomeTestView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color(Design.Palette.stone))
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: Design.HitTarget.minimum, minHeight: Design.HitTarget.minimum)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭语音引擎状态提示")

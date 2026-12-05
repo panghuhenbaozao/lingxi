@@ -56,6 +56,10 @@ final class VoiceInputPanelView: UIView {
     // Tier 2: 后台语音桥接监听（App Group 已通时复用）
     private var stateObserver: AppGroupNotifications.Observer?
     private var bridgePollTimer: Timer?
+    private var bridgePollTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
+    private var hostStartTask: Task<Void, Never>?
+    private var bridgeStopTask: Task<Void, Never>?
 
     // UI 控件
     private let modeScroll = LingxiScrollView()
@@ -97,6 +101,10 @@ final class VoiceInputPanelView: UIView {
 
     deinit {
         bridgePollTimer?.invalidate()
+        bridgePollTask?.cancel()
+        probeTask?.cancel()
+        hostStartTask?.cancel()
+        bridgeStopTask?.cancel()
         liveTranslateDebounceTask?.cancel()
         liveTranslateStreamTask?.cancel()
         speechRequest?.endAudio()
@@ -311,6 +319,16 @@ final class VoiceInputPanelView: UIView {
     }
 
     func teardownWebAudio() {
+        bridgePollTimer?.invalidate()
+        bridgePollTimer = nil
+        bridgePollTask?.cancel()
+        bridgePollTask = nil
+        probeTask?.cancel()
+        probeTask = nil
+        hostStartTask?.cancel()
+        hostStartTask = nil
+        bridgeStopTask?.cancel()
+        bridgeStopTask = nil
         webCaptureEngine?.teardown()
         webCaptureEngine = nil
     }
@@ -358,6 +376,14 @@ final class VoiceInputPanelView: UIView {
         isPollingBridge = false
         bridgePollTimer?.invalidate()
         bridgePollTimer = nil
+        bridgePollTask?.cancel()
+        bridgePollTask = nil
+        probeTask?.cancel()
+        probeTask = nil
+        hostStartTask?.cancel()
+        hostStartTask = nil
+        bridgeStopTask?.cancel()
+        bridgeStopTask = nil
         liveTranslateDebounceTask?.cancel()
         if !runFinalTranslate {
             liveTranslateStreamTask?.cancel()
@@ -365,7 +391,7 @@ final class VoiceInputPanelView: UIView {
         switch captureSource {
         case .hostBridge:
             let cmd = VoiceIPCCommand(action: .stop, modeRaw: mode.rawValue)
-            Task { _ = await VoiceIPCBridge.sendCommandToHost(cmd) }
+            bridgeStopTask = Task { _ = await VoiceIPCBridge.sendCommandToHost(cmd) }
         case .webKitDirect:
             _ = webCaptureEngine?.stopCapture()
             stopSpeechRecognizer(finish: runFinalTranslate)
@@ -619,8 +645,9 @@ final class VoiceInputPanelView: UIView {
             updateRecordButtonStyle()
             refreshDisplays()
             let cmd = VoiceIPCCommand(action: .stop, modeRaw: mode.rawValue)
-            Task { [weak self] in
-                if let st = await VoiceIPCBridge.sendCommandToHost(cmd) {
+            bridgeStopTask?.cancel()
+            bridgeStopTask = Task { [weak self] in
+                if let st = await VoiceIPCBridge.sendCommandToHost(cmd), !Task.isCancelled {
                     await MainActor.run { self?.applyHostState(st) }
                 }
             }
@@ -686,9 +713,10 @@ final class VoiceInputPanelView: UIView {
                 }
             } catch is CancellationError {
             } catch {
+                let errText = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
                 await MainActor.run {
                     self.statusMessage = "⚠️ 已录到 \(String(format: "%.1f", durationSec))s 语音，但云端语音接口报错"
-                    self.resultTextView.text = "✓ 键盘内已成功录到 \(String(format: "%.1f", durationSec)) 秒声音！\n原因：当前模型（\(cfg.activeModelName)）不支持直接上传 WAV 音频（\(error.localizedDescription)），且尚未开启苹果本机「语音识别」权限。\n\n立即可用解法：\n1. 点下方「全屏同传」授予一次苹果「语音识别」权限（之后回键盘内即可实时免费出字 + 用任意模型翻译！）；\n2. 或切换 Gemini 视觉/音频模型直接云端秒识别。"
+                    self.resultTextView.text = "✓ 键盘内已成功录到 \(String(format: "%.1f", durationSec)) 秒声音！\n原因：当前模型（\(cfg.activeModelName)）不支持直接上传 WAV 音频（\(errText)），且尚未开启苹果本机「语音识别」权限。\n\n立即可用解法：\n1. 点下方「全屏同传」授予一次苹果「语音识别」权限（之后回键盘内即可实时免费出字 + 用任意模型翻译！）；\n2. 或切换 Gemini 视觉/音频模型直接云端秒识别。"
                     self.resultTextView.textColor = self.theme?.keyText ?? .label
                     self.setNeedsLayout()
                 }
@@ -765,8 +793,9 @@ final class VoiceInputPanelView: UIView {
                 }
             } catch is CancellationError {
             } catch {
+                let errText = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
                 await MainActor.run {
-                    self.statusMessage = "⚠️ 翻译失败：\(error.localizedDescription)"
+                    self.statusMessage = "⚠️ 翻译失败：\(errText)"
                     self.refreshDisplays()
                 }
             }
@@ -778,10 +807,12 @@ final class VoiceInputPanelView: UIView {
     private func probeHostVoiceEngine() {
         guard !isProbing else { return }
         isProbing = true
-        Task { [weak self] in
+        probeTask?.cancel()
+        probeTask = Task { [weak self] in
             let res = await VoiceIPCBridge.probeHostEngine()
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.isProbing = false
                 self.hostEngineWarm = res.isWarm
                 if let st = res.state, st.isRecording {
@@ -801,11 +832,14 @@ final class VoiceInputPanelView: UIView {
         refreshDisplays()
 
         let modeRaw = mode.rawValue
-        Task { [weak self] in
+        hostStartTask?.cancel()
+        hostStartTask = Task { [weak self] in
             guard let self else { return }
             let cmd = VoiceIPCCommand(action: .start, modeRaw: modeRaw)
             let updated = await VoiceIPCBridge.sendCommandToHost(cmd)
-            await MainActor.run {
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
                 if let updated, updated.engineWarm, updated.isRecording {
                     self.hostEngineWarm = true
                     self.captureSource = .hostBridge
@@ -826,14 +860,18 @@ final class VoiceInputPanelView: UIView {
 
     private func startBridgePollTimer() {
         bridgePollTimer?.invalidate()
+        bridgePollTask?.cancel()
+        bridgePollTask = nil
         isPollingBridge = false
         let timer = Timer(timeInterval: 0.20, repeats: true) { [weak self] _ in
             guard let self, !self.isPollingBridge else { return }
             self.isPollingBridge = true
-            Task { [weak self] in
+            self.bridgePollTask?.cancel()
+            self.bridgePollTask = Task { [weak self] in
                 let st = await VoiceIPCBridge.fetchStateFromHost()
-                await MainActor.run {
-                    guard let self else { return }
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
                     self.isPollingBridge = false
                     if let st {
                         self.applyHostState(st)
@@ -1026,7 +1064,8 @@ final class VoiceInputPanelView: UIView {
         statusMessage = "已清空 · 点左下「🎙️ 开始说话」重新录入"
         if hostEngineWarm {
             let cmd = VoiceIPCCommand(action: .clear, modeRaw: mode.rawValue)
-            Task { _ = await VoiceIPCBridge.sendCommandToHost(cmd) }
+            bridgeStopTask?.cancel()
+            bridgeStopTask = Task { _ = await VoiceIPCBridge.sendCommandToHost(cmd) }
         }
         refreshDisplays()
     }

@@ -398,7 +398,7 @@ struct AITranslationStudioView: View {
                 }
             } catch {
                 if !Task.isCancelled, generationGate.accepts(requestID) {
-                    await MainActor.run { if generationGate.accepts(requestID) { errorMsg = error.localizedDescription } }
+                    await MainActor.run { if generationGate.accepts(requestID) { errorMsg = AIErrorPresenter.format(error) } }
                 }
             }
         }
@@ -427,7 +427,7 @@ struct AITranslationStudioView: View {
                 let finalOut = AITextSanitizer.clean(acc, streaming: false)
                 await MainActor.run { if generationGate.accepts(requestID) { backTranslatedText = finalOut } }
             } catch {
-                await MainActor.run { if generationGate.accepts(requestID), !Task.isCancelled { feedback = "回译失败：\(error.localizedDescription)" } }
+                await MainActor.run { if generationGate.accepts(requestID), !Task.isCancelled { feedback = "回译：\(AIErrorPresenter.format(error))" } }
             }
         }
     }
@@ -455,7 +455,7 @@ struct AITranslationStudioView: View {
                 let finalOut = AITextSanitizer.clean(acc, streaming: false)
                 await MainActor.run { if generationGate.accepts(requestID) { idiomNotes = finalOut } }
             } catch {
-                await MainActor.run { if generationGate.accepts(requestID), !Task.isCancelled { feedback = "解析失败：\(error.localizedDescription)" } }
+                await MainActor.run { if generationGate.accepts(requestID), !Task.isCancelled { feedback = AIErrorPresenter.format(error) } }
             }
         }
     }

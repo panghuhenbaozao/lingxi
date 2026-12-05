@@ -10,6 +10,10 @@ struct LocalDiagnosticsView: View {
     @State private var reminderEnabled = SigningReminderService.isEnabled
     @State private var reminderStatusMessage: String?
     @State private var isUpdatingReminder = false
+    @State private var memoryMB: Double = 0
+    @State private var perfSummaries: [PerfSummary] = []
+    @State private var auditDenials: [PrivacyAuditEntry] = []
+    @State private var networkSnapshot = NetworkAuditSnapshot(totalExternalCount: 0, countsByCategory: [:])
 
     private var signingHealth: ProvisioningProfileInfo.HealthLevel {
         signingProfile?.healthLevel() ?? .unknown
@@ -127,6 +131,48 @@ struct LocalDiagnosticsView: View {
             } footer: {
                 Text("截图或描述问题时，请先遮挡输入原文、口令与个人资料。语音和截图能力受系统、权限及后台状态影响，需要在实际设备验证。")
             }
+            Section {
+                LabeledContent("当前内存占用", value: String(format: "%.1f MB", memoryMB))
+                LabeledContent("本次会话外网请求", value: "\(networkSnapshot.totalExternalCount) 次")
+                    .accessibilityIdentifier("diagnostics.externalRequests")
+                ForEach(NetworkAuditCategory.allCases.filter { networkSnapshot.count(for: $0) > 0 }) { cat in
+                    LabeledContent("· \(cat.displayName)", value: "\(networkSnapshot.count(for: cat)) 次")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                }
+                if perfSummaries.isEmpty {
+                    Text("暂无本次会话耗时采样")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                } else {
+                    ForEach(perfSummaries) { item in
+                        LabeledContent(item.metric, value: String(format: "P50 %.1fms · P95 %.1fms (%d)", item.p50Ms, item.p95Ms, item.count))
+                    }
+                }
+                if auditDenials.isEmpty {
+                    Text("最近无隐私门禁拦截记录")
+                        .font(.footnote)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                } else {
+                    ForEach(auditDenials) { entry in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.action.displayName)
+                                .font(.footnote.weight(.medium))
+                            Text(PrivacyGate.message(for: entry.reason))
+                                .font(.caption)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                        }
+                    }
+                    Button("清空门禁记录") {
+                        PrivacyGate.clearAudit()
+                        auditDenials = []
+                    }
+                }
+            } header: {
+                Text("性能与隐私门禁")
+            } footer: {
+                Text("仅统计本机内存与耗时摘要，门禁记录不含任何输入内容。")
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("本机诊断与支持")
@@ -152,7 +198,7 @@ struct LocalDiagnosticsView: View {
         } else {
             signingSummary = "no-embedded-mobileprovision"
         }
-        report = """
+        let rawReport = """
         Lingxi local diagnostics
         Version: \(version) (\(build))
         System: \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)
@@ -166,7 +212,13 @@ struct LocalDiagnosticsView: View {
         Input scheme: \(appState.settings.inputScheme.rawValue)
         Layout: \(appState.settings.layoutMode.rawValue)
         Incognito: \(appState.settings.incognitoModeEnabled)
+        Session external requests: \(netSnap.totalExternalCount)
         No input text, clipboard content, credentials, team name, endpoint or account ID included.
         """
+        report = Redactor.redact(rawReport)
+        memoryMB = Perf.currentMemoryMB()
+        perfSummaries = Perf.allSummaries()
+        auditDenials = PrivacyGate.recentDenials(limit: 10)
+        networkSnapshot = netSnap
     }
 }

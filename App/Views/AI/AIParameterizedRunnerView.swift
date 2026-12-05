@@ -414,7 +414,7 @@ struct AIParameterizedRunnerView: View {
             } catch {
                 if !Task.isCancelled, generationGate.accepts(requestID) {
                     await MainActor.run {
-                        showToast("生成失败：\(error.localizedDescription)", isError: true)
+                        showToast(AIErrorPresenter.format(error), isError: true)
                     }
                 }
             }

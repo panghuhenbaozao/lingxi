@@ -11,14 +11,19 @@ permissions:
 jobs:
   build-and-test:
     runs-on: macos-15-intel
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Structural Guardrails
+        run: python3 Tools/ci_guardrails.py
+
       - name: Verify Pinyin Dictionary, Prototype & Cloud Backend Server
         run: |
           python3 Tools/verify_swift_integrity.py
+          node --check CloudflareWorker/src/worker.js
           python3 -m unittest discover -s Tests -p 'test_*.py'
           python3 Tools/engine_prototype.py
           python3 Server/lingxi_server.py --self-test
@@ -29,6 +34,14 @@ jobs:
           brew install xcodegen
           xcodegen generate
           xcodebuild -version
+
+      - name: Cache DerivedData for Tests
+        uses: actions/cache@v4
+        with:
+          path: build-test
+          key: ${{ runner.os }}-deriveddata-${{ hashFiles('project.yml', 'App/**/*.swift', 'Keyboard/**/*.swift', 'Shared/**/*.swift', 'Tests/**/*.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-deriveddata-
 
       - name: Run Unit Tests (LingxiTests)
         run: |
@@ -81,10 +94,21 @@ jobs:
           test -d build/Payload/Lingxi.app/PlugIns/LingxiKeyboard.appex
           test -f build/Payload/Lingxi.app/PlugIns/LingxiKeyboard.appex/pinyin.sqlite
           test -f build/Payload/Lingxi.app/PlugIns/LingxiKeyboard.appex/supplement_lexicon.tsv
+          DICT_BYTES=$(stat -f%z build/Payload/Lingxi.app/PlugIns/LingxiKeyboard.appex/pinyin.sqlite)
+          if [ "$DICT_BYTES" -gt 62914560 ]; then
+            echo "::error::pinyin.sqlite exceeds 60MB budget ($DICT_BYTES bytes)"
+            exit 1
+          fi
           cd build
           zip -r -q Lingxi-unsigned.ipa Payload
+          IPA_BYTES=$(stat -f%z Lingxi-unsigned.ipa)
+          if [ "$IPA_BYTES" -gt 83886080 ]; then
+            echo "::warning::Lingxi-unsigned.ipa exceeds 80MB budget ($IPA_BYTES bytes)"
+          fi
+          shasum -a 256 Lingxi-unsigned.ipa > Lingxi-unsigned.ipa.sha256
+          cat Lingxi-unsigned.ipa.sha256
           python3 ../Tools/verify_ipa.py Lingxi-unsigned.ipa
-          ls -lh Lingxi-unsigned.ipa
+          ls -lh Lingxi-unsigned.ipa Lingxi-unsigned.ipa.sha256
 
       - name: Upload Test Results and Build Logs
         if: always()
@@ -102,7 +126,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Lingxi-unsigned-ipa
-          path: build/Lingxi-unsigned.ipa
+          path: |
+            build/Lingxi-unsigned.ipa
+            build/Lingxi-unsigned.ipa.sha256
           retention-days: 30
 
       - name: Publish Unsigned IPA to GitHub Release (latest)

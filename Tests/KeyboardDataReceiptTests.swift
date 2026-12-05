@@ -86,7 +86,8 @@ final class KeyboardDataReceiptTests: XCTestCase {
         XCTAssertEqual(url.host, "keyboard-data")
         XCTAssertEqual(KeyboardDataReceipt.token(from: url), token)
         XCTAssertNil(KeyboardDataReceipt.callbackURL(for: "LXRECEIPT2:" + String(repeating: "a", count: 9_000)))
-        XCTAssertNil(KeyboardDataReceipt.token(from: KeyboardDataReceipt.importURL))
+        let importURL = try XCTUnwrap(KeyboardDataReceipt.importURL)
+        XCTAssertNil(KeyboardDataReceipt.token(from: importURL))
     }
 
     func testImportedReceiptsCanBeMergedTwiceWithoutDoubling() throws {

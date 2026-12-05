@@ -482,28 +482,33 @@ enum MandarinTone: Int, CaseIterable, Identifiable {
 }
 
 enum PinyinToneClassifier {
+    private static let cacheLock = NSLock()
     private static var cache: [Character: Int] = [:]
 
     /// 返回汉字的主读音声调（1=阴平, 2=阳平, 3=上声, 4=去声, 0=轻声/非汉字）。
     static func tone(for word: String) -> Int {
         guard word.count == 1, let ch = word.first else { return 0 }
-        if let hit = cache[ch] { return hit }
+        cacheLock.lock()
+        let hit = cache[ch]
+        cacheLock.unlock()
+        if let hit { return hit }
         let latin = String(ch).applyingTransform(.toLatin, reverse: false) ?? ""
         let detected = detectToneFromMarkedPinyin(latin)
+        cacheLock.lock()
         if cache.count < 4096 { cache[ch] = detected }
+        cacheLock.unlock()
         return detected
     }
 
     static func detectToneFromMarkedPinyin(_ marked: String) -> Int {
-        let firstSet = CharacterSet(charactersIn: "āēīōūǖ")
-        let secondSet = CharacterSet(charactersIn: "áéíóúǘ")
-        let thirdSet = CharacterSet(charactersIn: "ǎěǐǒǔǚ")
-        let fourthSet = CharacterSet(charactersIn: "àèìòùǜ")
         for scalar in marked.unicodeScalars {
-            if firstSet.contains(scalar) { return 1 }
-            if secondSet.contains(scalar) { return 2 }
-            if thirdSet.contains(scalar) { return 3 }
-            if fourthSet.contains(scalar) { return 4 }
+            switch scalar {
+            case "ā", "ē", "ī", "ō", "ū", "ǖ": return 1
+            case "á", "é", "í", "ó", "ú", "ǘ": return 2
+            case "ǎ", "ě", "ǐ", "ǒ", "ǔ", "ǚ": return 3
+            case "à", "è", "ì", "ò", "ù", "ǜ": return 4
+            default: break
+            }
         }
         return 0
     }

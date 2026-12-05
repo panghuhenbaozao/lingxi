@@ -38,11 +38,14 @@ enum PromptVariableEngine {
         "当前日期", "当前时间", "当前城市", "当前场景", "剪贴板"
     ]
 
+    private static let variableRegex = try? NSRegularExpression(
+        pattern: #"\{\{([^{}\n]{1,120})\}\}"#
+    )
+
     /// 从任意模板文本中按出现顺序提取需要用户填写/选择的去重变量列表
     static func extractVariables(from template: String) -> [PromptVariableSpec] {
         guard template.contains("{{") else { return [] }
-        let pattern = #"\{\{([^{}\n]{1,120})\}\}"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = variableRegex else { return [] }
         let ns = template as NSString
         let matches = regex.matches(in: template, range: NSRange(location: 0, length: ns.length))
 
@@ -101,19 +104,15 @@ enum PromptVariableEngine {
         now: Date = Date()
     ) -> String {
         guard template.contains("{{") else { return template }
-        let pattern = #"\{\{([^{}\n]{1,120})\}\}"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return template }
+        guard let regex = variableRegex else { return template }
 
-        let dateFmt = DateFormatter()
-        dateFmt.locale = Locale(identifier: "zh_CN")
-        dateFmt.dateFormat = "yyyy年M月d日"
-        let timeFmt = DateFormatter()
-        timeFmt.locale = Locale(identifier: "zh_CN")
-        timeFmt.dateFormat = "HH:mm"
+        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute], from: now)
+        let dateStr = "\(comps.year ?? 0)年\(comps.month ?? 0)月\(comps.day ?? 0)日"
+        let timeStr = String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
 
         let magicMap: [String: String] = [
-            "当前日期": dateFmt.string(from: now),
-            "当前时间": timeFmt.string(from: now),
+            "当前日期": dateStr,
+            "当前时间": timeStr,
             "当前城市": cityName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前所在城市" : cityName,
             "当前场景": sceneTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "自动语境" : sceneTitle,
             "剪贴板": clipboardText.trimmingCharacters(in: .whitespacesAndNewlines),

@@ -1,0 +1,647 @@
+import UIKit
+
+extension KeyboardViewController {
+    // MARK: - 26键事件处理
+
+    func handleCanvasEvent(_ event: KeyboardCanvasView.Event) {
+        switch event {
+        case .character(let ch):
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            handleCharacterInput(ch)
+
+        case .literalSymbol(let symbol):
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            handleCharacterInput(symbol, literal: true)
+
+        case .segmentSeparator:
+            markUserKeystroke()
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            if !rawComposing.isEmpty && rawComposing.last != "'" {
+                rawComposing.append("'")
+                recomputeCandidates()
+            }
+
+        case .shiftTap:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            if !isEnglishMode {
+                isEnglishMode = true
+                shiftState = .shifted
+                clearAllComposing()
+                refreshUI()
+            } else {
+                shiftState = (shiftState == .lowercase) ? .shifted : .lowercase
+                refreshCanvas()
+            }
+
+        case .shiftDoubleTap:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            isEnglishMode = true
+            shiftState = (shiftState == .capsLocked) ? .lowercase : .capsLocked
+            clearAllComposing()
+            refreshUI()
+
+        case .backspaceTap:
+            feedback.triggerKeyFeedback(tone: .delete, settings: settings, hasFullAccess: hasFullAccess)
+            performBackspace(isRepeat: false)
+
+        case .backspaceRepeat:
+            feedback.triggerKeyFeedback(tone: .delete, settings: settings, hasFullAccess: hasFullAccess)
+            performBackspace(isRepeat: true)
+
+        case .backspaceSwipeClear:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            performSwipeDelete()
+
+        case .spaceTap:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            handleSpaceTap()
+
+        case .cursorMove(let steps):
+            feedback.triggerCursorTick(settings: settings)
+            feedback.triggerCursorSound(settings: settings)
+            if steps != 0 && aiPromptDraft == nil {
+                lastSelectionUndo = nil
+                performEdit {
+                    self.textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
+                }
+                invalidateHostContextSnapshot()
+            }
+
+        case .switchToNumberPad:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            commitRawIfNeeded()
+            switchToPanel(.numbers)
+
+        case .nextKeyboard:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            advanceToNextInputMode()
+
+        case .toggleLanguage:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            toggleChineseEnglish()
+
+        case .returnKeyTap:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            handleReturnTap()
+
+        case .sideRailToggleFull:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            settings.handedness = .full
+            settings.save()
+            refreshCanvas()
+
+        case .sideRailSwapHand:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            settings.handedness = (settings.handedness == .left) ? .right : .left
+            settings.save()
+            refreshCanvas()
+
+        case .sideRailClipboard:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            switchToPanel(.clipboard)
+
+        case .sideRailAI:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            openAIPanel(preferredAction: nil, explicitClipboard: nil)
+
+        case .glideCompleted(let touchPoints, let keyCenters, let keyPitch):
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            feedback.triggerCursorSound(settings: settings)
+            handleGlideInput(touchPoints: touchPoints, keyCenters: keyCenters, keyPitch: keyPitch)
+        }
+    }
+
+    private func handleGlideInput(
+        touchPoints: [CGPoint],
+        keyCenters: [Character: CGPoint],
+        keyPitch: CGFloat
+    ) {
+        markUserKeystroke()
+        lastSpaceTapTime = 0
+        guard let engine else { return }
+        clearUndoBuffer()
+
+        // 若上一段滑行或拼音尚未上屏，先自动上屏首候选，实现连续滑行成句
+        if !isEnglishMode && !rawComposing.isEmpty {
+            ensureCandidatesFreshBeforeCommit()
+            if let top = currentCandidates.first {
+                commitCandidate(top)
+            } else {
+                commitRawIfNeeded()
+            }
+        }
+
+        let glideCands = GlideTypingDecoder.decodeTouchPath(
+            touchPoints: touchPoints,
+            keyCenters: keyCenters,
+            keyPitch: keyPitch,
+            engine: engine,
+            isEnglish: isEnglishMode,
+            limit: 12
+        )
+        guard let best = glideCands.first else { return }
+
+        if isEnglishMode {
+            let prevWord = lastCommittedWord
+            TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
+            let actual = insertFinalText(best.word + " ", checkPairing: false)
+            englishComposing = ""
+            currentCandidates = Array(glideCands.dropFirst())
+            lastSelectionUndo = SelectionUndoRecord(
+                committedText: actual,
+                rawComposing: "",
+                prevLastCommittedWord: prevWord,
+                inTranslateBuffer: isTranslateMode,
+                learnRecord: nil,
+                extraLearnRecord: nil
+            )
+            refreshUI()
+        } else {
+            let pyFlat = best.py.replacingOccurrences(of: "'", with: "")
+            rawComposing = pyFlat.isEmpty ? best.word : pyFlat
+            isLastInputFromGlide = true
+            recomputeCandidates()
+            // 确保几何得分最高的滑行候选词排在第 1 位
+            var reordered: [PinyinCandidate] = []
+            var seen = Set<String>()
+            for gc in glideCands {
+                let word = settings.traditionalChineseEnabled ? ChineseScriptConverter.toTraditional(gc.word, variant: settings.traditionalVariant) : gc.word
+                let cand = PinyinCandidate(
+                    word: word,
+                    py: gc.py,
+                    lp: gc.lp,
+                    consumed: rawComposing.count,
+                    isExact: true,
+                    source: .dictionary
+                )
+                if seen.insert(cand.word).inserted {
+                    reordered.append(cand)
+                }
+            }
+            for c in currentCandidates where seen.insert(c.word).inserted {
+                reordered.append(c)
+            }
+            currentCandidates = reordered
+            if isCandidatesExpanded {
+                mountSubpanelIfNeeded(expandedCandidates)
+                expandedCandidates.update(candidates: reordered)
+            }
+            refreshUI()
+        }
+    }
+
+    // MARK: - T9 九宫格事件处理
+
+    func handleT9Event(_ event: T9KeyboardCanvasView.Event) {
+        switch event {
+        case .digit(let d):
+            markUserKeystroke()
+            lastSpaceTapTime = 0
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            clearUndoBuffer()
+            rawComposing.append(d)
+            recomputeCandidates()
+
+        case .segmentSeparator:
+            markUserKeystroke()
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            if !rawComposing.isEmpty && rawComposing.last != "'" {
+                rawComposing.append("'")
+                recomputeCandidates()
+            }
+
+        case .selectSyllable(let syl):
+            markUserKeystroke()
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            lockedT9Syllables.append(syl)
+            recomputeCandidates()
+
+        case .insertSymbol(let sym):
+            markUserKeystroke()
+            lastSpaceTapTime = 0
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            if !rawComposing.isEmpty {
+                ensureCandidatesFreshBeforeCommit()
+                if let top = currentCandidates.first {
+                    commitCandidate(top)
+                } else {
+                    commitRawIfNeeded()
+                }
+            }
+            let converted = SmartPunctuation.convert(
+                sym,
+                style: settings.punctuationStyle,
+                beforeCursor: activeContextBeforeCursor,
+                smartQuotePairing: settings.smartQuotePairing,
+                isEnglishMode: isEnglishMode,
+                field: punctuationField,
+                openDoubleQuote: &openDoubleQuote,
+                openSingleQuote: &openSingleQuote
+            )
+            insertFinalText(converted, checkPairing: true)
+
+        case .backspaceTap:
+            feedback.triggerKeyFeedback(tone: .delete, settings: settings, hasFullAccess: hasFullAccess)
+            performBackspace(isRepeat: false)
+
+        case .backspaceRepeat:
+            feedback.triggerKeyFeedback(tone: .delete, settings: settings, hasFullAccess: hasFullAccess)
+            performBackspace(isRepeat: true)
+
+        case .backspaceSwipeClear:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            performSwipeDelete()
+
+        case .clearComposing:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            clearAllComposing()
+            refreshUI()
+
+        case .spaceTap:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            handleSpaceTap()
+
+        case .cursorMove(let steps):
+            feedback.triggerCursorTick(settings: settings)
+            feedback.triggerCursorSound(settings: settings)
+            if steps != 0 && aiPromptDraft == nil {
+                lastSelectionUndo = nil
+                performEdit {
+                    self.textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
+                }
+                invalidateHostContextSnapshot()
+            }
+
+        case .switchToNumberPad:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            commitRawIfNeeded()
+            switchToPanel(.numbers)
+
+        case .nextKeyboard:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            advanceToNextInputMode()
+
+        case .toggleLanguage:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            toggleChineseEnglish()
+
+        case .returnKeyTap:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            handleReturnTap()
+
+        case .sideRailToggleFull:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            settings.handedness = .full
+            settings.save()
+            refreshCanvas()
+
+        case .sideRailSwapHand:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            settings.handedness = (settings.handedness == .left) ? .right : .left
+            settings.save()
+            refreshCanvas()
+
+        case .sideRailClipboard:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            switchToPanel(.clipboard)
+
+        case .sideRailAI:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            openAIPanel(preferredAction: nil, explicitClipboard: nil)
+        }
+    }
+
+    private func toggleChineseEnglish() {
+        commitRawIfNeeded()
+        englishComposing = ""
+        isEnglishMode.toggle()
+        shiftState = .lowercase
+        if isEnglishMode {
+            autoCapitalizeIfNeeded()
+        }
+        updatePreferredHeight()
+        refreshUI()
+    }
+
+    func handleNumberPadEvent(_ event: NumberPadView.Event) {
+        switch event {
+        case .insertText(let str):
+            markUserKeystroke()
+            lastSpaceTapTime = 0
+            feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+            // Number/symbol panel keys are explicit choices, including the decimal point.
+            insertFinalText(str, checkPairing: true)
+            updateIdleSuggestions()
+        case .backspace:
+            markUserKeystroke()
+            feedback.triggerKeyFeedback(tone: .delete, settings: settings, hasFullAccess: hasFullAccess)
+            performBackspace(isRepeat: false)
+            updateIdleSuggestions()
+        case .space:
+            markUserKeystroke()
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            insertFinalText(" ", checkPairing: false)
+        case .returnKey:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            handleReturnTap()
+        case .backToLetters:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            switchToPanel(.letters)
+        case .openSymbols:
+            feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+            switchToPanel(.emoji)
+        }
+    }
+
+    func handleToolbarAction(_ action: TopToolbarView.Action) {
+        feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+        switch action {
+        case .toggleAI:
+            if activePanel == .ai {
+                aiPromptDraft = nil
+                switchToPanel(.letters)
+            } else if let draft = aiPromptDraft {
+                commitRawIfNeeded()
+                aiPromptDraft = nil
+                switchToPanel(.ai)
+                aiPanel.prepare(
+                    theme: resolvedTheme,
+                    hasFullAccess: hasFullAccess,
+                    beforeCursor: textDocumentProxy.documentContextBeforeInput ?? "",
+                    clipboardText: nil,
+                    preferredAction: nil,
+                    preservedDraft: draft
+                )
+            } else {
+                openAIPanel(preferredAction: nil, explicitClipboard: nil)
+            }
+        case .toggleTranslateMode:
+            toggleTranslateMode()
+        case .openScreenshotAI:
+            handleOpenScreenshotAI()
+        case .analyzeDetectedScreenshot:
+            if let pending = pendingDetectedScreenshot {
+                pendingDetectedScreenshot = nil
+                switchToPanel(.screenshot, autoPrepareScreenshot: false)
+                screenshotPanel.presentDetectedScreenshot(
+                    image: pending.image,
+                    jpegData: pending.jpegData,
+                    sourceLabel: pending.sourceLabel,
+                    assetID: pending.assetID,
+                    fromPasteboard: pending.fromPasteboard,
+                    theme: resolvedTheme,
+                    settings: settings,
+                    hasFullAccess: hasFullAccess,
+                    autoStart: true
+                )
+            } else {
+                handleOpenScreenshotAI()
+            }
+        case .dismissDetectedScreenshot:
+            pendingDetectedScreenshot = nil
+            refreshToolbar()
+        case .openVoiceTranslator:
+            handleOpenInKeyboardVoicePanel()
+        case .cycleTranslateTarget:
+            cycleTranslateTargetLanguage()
+        case .toggleTranslateTone:
+            settings.translateFormalTone.toggle()
+            settings.save()
+            translateErrorText = nil
+            if !translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                triggerTranslation(immediately: true)
+            } else {
+                refreshToolbar()
+            }
+        case .commitTranslatedText:
+            commitTranslatedOutput()
+        case .commitTranslateSource:
+            commitTranslateSourceOutput()
+        case .toggleEmoji:
+            commitRawIfNeeded()
+            switchToPanel(activePanel == .emoji ? .letters : .emoji)
+        case .toggleClipboard:
+            switchToPanel(activePanel == .clipboard ? .letters : .clipboard)
+        case .toggleEditPad:
+            switchToPanel(activePanel == .editPad ? .letters : .editPad)
+        case .toggleQuickSettings:
+            switchToPanel(activePanel == .quickSettings ? .letters : .quickSettings)
+        case .toggleLayoutQuick:
+            clearAllComposing()
+            if settings.layoutMode == .qwerty26 {
+                settings.layoutMode = .t9Nine
+                if settings.inputScheme.isWubi {
+                    settings.inputScheme = .quanpin
+                }
+            } else {
+                settings.layoutMode = .qwerty26
+            }
+            settings.save()
+            updatePreferredHeight()
+            refreshUI()
+        case .undoDelete:
+            restoreUndoBuffer()
+        case .insertOTP(let code):
+            insertFinalText(code, checkPairing: false, recordTypingStats: false)
+            pasteMonitor.dismissCurrent()
+            refreshToolbar()
+        case .pasteCaptured(let text):
+            insertFinalText(text, checkPairing: false, recordTypingStats: false)
+            pasteMonitor.dismissCurrent()
+            refreshToolbar()
+        case .directPasteFallback:
+            if !ConcealedPasteboard.isConcealed(),
+               let text = UIPasteboard.general.string, !text.isEmpty {
+                handleCapturedPasteFromToolbar(text)
+            }
+        case .askAIForClipboard(let text):
+            openAIPanel(preferredAction: .replyClipboard, explicitClipboard: text)
+        case .clipboardIntentAI(let intent, let text):
+            pasteMonitor.dismissCurrent()
+            if let customInst = intent.customInstruction {
+                switchToPanel(.ai)
+                aiPanel.runDirectInstruction(
+                    title: intent.badge,
+                    instruction: customInst,
+                    sourceText: text,
+                    replaceCount: 0,
+                    theme: resolvedTheme,
+                    hasFullAccess: hasFullAccess
+                )
+            } else {
+                openAIPanel(preferredAction: intent.action, explicitClipboard: text)
+            }
+        case .selectionQuickAI(let title, let instruction):
+            let sel = (textDocumentProxy.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sel.isEmpty else { return }
+            switchToPanel(.ai)
+            aiPanel.runDirectInstruction(
+                title: title,
+                instruction: instruction,
+                sourceText: sel,
+                replaceCount: 1,
+                theme: resolvedTheme,
+                hasFullAccess: hasFullAccess
+            )
+        case .selectionLocalTransform(let transform):
+            let sel = textDocumentProxy.selectedText ?? ""
+            guard !sel.isEmpty else { return }
+            let transformed = transform.apply(to: sel)
+            guard transformed != sel else { return }
+            setUndoBuffer(text: sel, wasComposing: false)
+            KeyboardVibrator.shared.mediumTap()
+            performEdit {
+                self.textDocumentProxy.insertText(transformed)
+            }
+            invalidateHostContextSnapshot()
+            refreshUI()
+        case .executeInlineAICommand(let match):
+            if let offline = match.offlineMacro {
+                commitRawIfNeeded()
+                let originalFull = String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(match.fullMatchCount))
+                let transformed: String
+                switch offline {
+                case .lintFix:
+                    transformed = OfflineTextLinter.autoFix(match.command)
+                case .privacyMask:
+                    transformed = AIPrivacyShield.sanitize(match.command, customTerms: AIConfig.load().privacyCustomTerms).sanitizedText
+                case .toggleTraditional:
+                    let trad = ChineseScriptConverter.toTraditional(match.command, variant: settings.traditionalVariant)
+                    transformed = (trad != match.command)
+                        ? trad
+                        : ChineseScriptConverter.toSimplified(match.command, normalizeRegionalTerms: true)
+                case .cleanURL:
+                    let res = LinkPrivacyCleaner.clean(match.command)
+                    transformed = res.extractedCleanURL ?? res.cleanedText
+                case .platformSafe:
+                    transformed = OfflineTextLinter.autoReplacePlatformRisks(match.command)
+                }
+                if !transformed.isEmpty {
+                    setUndoBuffer(text: originalFull.isEmpty ? match.command : originalFull, wasComposing: false)
+                    KeyboardVibrator.shared.mediumTap()
+                    performEdit {
+                        for _ in 0..<match.fullMatchCount {
+                            self.textDocumentProxy.deleteBackward()
+                        }
+                        self.textDocumentProxy.insertText(transformed)
+                    }
+                    invalidateHostContextSnapshot()
+                    refreshUI()
+                }
+                return
+            }
+            switchToPanel(.ai)
+            if match.isThreeVariants {
+                aiPanel.runThreeVariantsDirect(
+                    sourceText: match.command,
+                    replaceCount: match.fullMatchCount,
+                    theme: resolvedTheme,
+                    hasFullAccess: hasFullAccess
+                )
+            } else {
+                let defaultInst = "请严格按用户的直接指令完成写作或回答，只直接输出可直接发送的结果正文，不要多余解释与引号。"
+                aiPanel.runDirectInstruction(
+                    title: match.actionTitle,
+                    instruction: match.systemInstruction ?? defaultInst,
+                    sourceText: match.command,
+                    replaceCount: match.fullMatchCount,
+                    theme: resolvedTheme,
+                    hasFullAccess: hasFullAccess,
+                    preferFast: match.preferFast,
+                    preferDeep: match.preferDeep,
+                    routeOverride: match.route,
+                    featureTag: match.featureTag
+                )
+            }
+        case .tapComposingSyllable(let idx):
+            enterRetroactiveSyllableEdit(at: idx)
+        case .askAIForWord(let word):
+            switchToPanel(.ai)
+            aiPanel.runDirectInstruction(
+                title: "换更高级说法",
+                instruction: "请给「\(word)」提供3个更得体、高级或生动的中文替换说法或完整例句，简洁直接。",
+                sourceText: word,
+                replaceCount: 0,
+                theme: resolvedTheme,
+                hasFullAccess: hasFullAccess
+            )
+        case .saveWordAsPhrase(let word):
+            QuickPhraseStore.add(title: String(word.prefix(6)), content: word, category: "常用")
+            refreshToolbar()
+        case .dismissClipboardBanner:
+            pasteMonitor.dismissCurrent()
+            refreshToolbar()
+        case .forgetWord(let word, let py):
+            engine?.userLexicon.forget(word: word, py: py.isEmpty ? nil : py)
+            learningQueue.async { AICognitiveMemoryDB.shared.forgetVocab(word: word) }
+            engine?.invalidateCache()
+            recomputeCandidates()
+        case .pinWord(let word, let py):
+            if !py.isEmpty {
+                engine?.userLexicon.learn(word: word, py: py)
+                engine?.userLexicon.togglePin(word: word, py: py)
+                engine?.invalidateCache()
+                recomputeCandidates()
+            }
+        case .pickFirstChar(let ch), .pickLastChar(let ch):
+            commitPickedSingleCharacter(ch)
+        case .sendAIPrompt:
+            commitRawIfNeeded()
+            let question = (aiPromptDraft ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            aiPromptDraft = nil
+            guard !question.isEmpty else {
+                switchToPanel(.ai)
+                return
+            }
+            switchToPanel(.ai)
+            aiPanel.runCustomQuestion(
+                question,
+                theme: resolvedTheme,
+                hasFullAccess: hasFullAccess,
+                beforeCursor: textDocumentProxy.documentContextBeforeInput ?? ""
+            )
+        case .cancelAIPrompt:
+            aiPromptDraft = nil
+            clearAllComposing()
+            switchToPanel(.ai)
+        case .exitIncognito:
+            settings.incognitoModeEnabled = false
+            settings.save()
+            KeyboardVibrator.shared.mediumTap()
+            refreshUI()
+        case .coolDownImpulse(let draft):
+            commitRawIfNeeded()
+            if hasFullAccess && AIConfig.load().isConfigured {
+                switchToPanel(.ai)
+                aiPanel.runDirectInstruction(
+                    title: "🧊 保底线降火",
+                    instruction: CommunicationGuardEngine.coolingSystemPrompt,
+                    sourceText: draft,
+                    replaceCount: draft.count,
+                    theme: resolvedTheme,
+                    hasFullAccess: hasFullAccess
+                )
+            } else {
+                let report = CommunicationGuardEngine.analyzeEmotion(draft)
+                if let calm = report.quickCalmSuggestions.first {
+                    setUndoBuffer(text: draft, wasComposing: false)
+                    for _ in 0..<draft.count {
+                        textDocumentProxy.deleteBackward()
+                    }
+                    insertFinalText(calm, checkPairing: false)
+                    KeyboardVibrator.shared.mediumTap()
+                    refreshUI()
+                } else {
+                    openAIPanel(preferredAction: .polish, explicitClipboard: nil)
+                }
+            }
+        case .dismissSuggestions:
+            isCandidatesExpanded = false
+            currentCandidates = []
+            lastCommittedWord = nil
+            refreshUI()
+        case .dismissKeyboard:
+            dismissKeyboard()
+        }
+    }
+}

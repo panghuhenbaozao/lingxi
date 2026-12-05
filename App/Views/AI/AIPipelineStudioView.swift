@@ -416,7 +416,7 @@ struct PipelineRunnerSheet: View {
                     currentPayload = finalStepOut
                 } catch {
                     if !Task.isCancelled {
-                        await MainActor.run { errorMsg = "第 \(idx + 1) 步「\(step.name)」失败：\(error.localizedDescription)" }
+                        await MainActor.run { errorMsg = "第 \(idx + 1) 步「\(step.name)」— \(AIErrorPresenter.format(error))" }
                     }
                     return
                 }

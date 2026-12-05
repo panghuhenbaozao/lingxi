@@ -279,8 +279,12 @@ final class LiveInputDockView: UIView {
             aiDraftContainer.isHidden = true
 
             let combinedSource = tr.sourceText + (tr.liveComposing.isEmpty ? "" : "[\(tr.liveComposing)]")
-            let hasForeign = tr.sourceText.range(of: "[A-Za-z]", options: .regularExpression) != nil
-            let hasChinese = tr.sourceText.range(of: "[\\u4e00-\\u9fff]", options: .regularExpression) != nil
+            let hasForeign = tr.sourceText.unicodeScalars.contains {
+                ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A)
+            }
+            let hasChinese = tr.sourceText.unicodeScalars.contains {
+                $0.value >= 0x4E00 && $0.value <= 0x9FFF
+            }
             let dirTitle: String
             if hasForeign && !hasChinese {
                 dirTitle = "外→中"

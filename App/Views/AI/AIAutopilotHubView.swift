@@ -387,7 +387,7 @@ struct AIAutopilotHubView: View {
                             case .failure(let err):
                                 let ns = err as NSError
                                 if !(ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) {
-                                    showFeedback("导出失败：\(err.localizedDescription)", isError: true)
+                                    showFeedback("导出失败：\(Redactor.redact(err.localizedDescription))", isError: true)
                                 }
                             }
                         }

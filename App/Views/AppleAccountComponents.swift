@@ -253,7 +253,7 @@ struct AppleStyleSignInSheet: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: BiometricAuthHelper.biometrySymbolName())
-                                    .font(.system(size: 18, weight: .semibold))
+                                    .font(.headline.weight(.semibold))
                                 Text("用\(BiometricAuthHelper.biometryDisplayName())一键登录")
                                     .font(.subheadline.weight(.semibold))
                             }
@@ -270,7 +270,7 @@ struct AppleStyleSignInSheet: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "person.badge.key.fill")
-                                    .font(.system(size: 17, weight: .semibold))
+                                    .font(.headline.weight(.semibold))
                                 Text("用 iCloud 钥匙串通行密钥登录")
                                     .font(.subheadline.weight(.semibold))
                             }
@@ -336,16 +336,16 @@ struct AppleStyleSignInSheet: View {
                                 SecureField("输入专属 API Key（lx_live_...）", text: $apiKey)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
-                                    .font(.system(size: 15, design: .monospaced))
+                                    .font(.subheadline.monospaced())
                                     .padding(.horizontal, 16)
-                                    .frame(height: 48)
+                                    .frame(minHeight: 48)
                             } else {
                                 if mode == .register {
                                     TextField("昵称（显示在头像旁）", text: $username)
                                         .textContentType(.nickname)
-                                        .font(.system(size: 15))
+                                        .font(.subheadline)
                                         .padding(.horizontal, 16)
-                                        .frame(height: 48)
+                                        .frame(minHeight: 48)
                                     Divider().padding(.leading, 16)
                                 }
                                 TextField("邮箱地址", text: $email)
@@ -353,9 +353,9 @@ struct AppleStyleSignInSheet: View {
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .keyboardType(.emailAddress)
-                                    .font(.system(size: 15))
+                                    .font(.subheadline)
                                     .padding(.horizontal, 16)
-                                    .frame(height: 48)
+                                    .frame(minHeight: 48)
                                 Divider().padding(.leading, 16)
                                 SecureField(mode == .register ? "设置密码（至少 6 位）" : "密码", text: $password)
                                     .textContentType(mode == .register ? UITextContentType.newPassword : UITextContentType.password)
@@ -363,9 +363,9 @@ struct AppleStyleSignInSheet: View {
                                     .onSubmit {
                                         if canSubmit { Task { await submitEmailOrKeyAction() } }
                                     }
-                                    .font(.system(size: 15))
+                                    .font(.subheadline)
                                     .padding(.horizontal, 16)
-                                    .frame(height: 48)
+                                    .frame(minHeight: 48)
                             }
                         }
                         .background(Color(.secondarySystemGroupedBackground))

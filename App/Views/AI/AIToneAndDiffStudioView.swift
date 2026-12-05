@@ -394,7 +394,7 @@ struct AIToneAndDiffStudioView: View {
                             }
                         } catch {
                             if !Task.isCancelled {
-                                await MainActor.run { errors[style.id] = error.localizedDescription }
+                                await MainActor.run { errors[style.id] = AIErrorPresenter.format(error) }
                             }
                         }
                     }
@@ -578,7 +578,7 @@ struct AIToneAndDiffStudioView: View {
                 }
             } catch {
                 if !Task.isCancelled {
-                    await MainActor.run { tuneError = error.localizedDescription }
+                    await MainActor.run { tuneError = AIErrorPresenter.format(error) }
                 }
             }
         }

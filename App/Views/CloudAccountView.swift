@@ -76,7 +76,7 @@ struct CloudAccountView: View {
             guard let newItem else { return }
             Task {
                 let data = try? await newItem.loadTransferable(type: Data.self)
-                let image = data.flatMap { UIImage(data: $0) }
+                let image = data.flatMap { ImageDownsampler.downsample(data: $0, maxPixelSize: 512) }
                 await MainActor.run {
                     selectedAvatarItem = nil
                     if let image {

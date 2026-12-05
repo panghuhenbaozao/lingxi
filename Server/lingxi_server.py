@@ -36,6 +36,38 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+class ConsentRequiredError(Exception):
+    """Raised when a user has not explicitly opted into typing analytics."""
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when the HTTP request body exceeds the configured byte cap."""
+
+
+class InvalidJSONBodyError(ValueError):
+    """Raised when a JSON request body cannot be decoded or parsed."""
+
+
+class InvalidAppleTokenError(PermissionError):
+    """Raised when Sign in with Apple identityToken fails verification."""
+
+
+class InvalidWebAuthnAssertionError(PermissionError):
+    """Raised when WebAuthn assertion checks fail."""
+
+
+class ConflictError(Exception):
+    """Raised on resource conflict such as duplicate credential registration."""
+
+
+class AmbiguousAccountError(Exception):
+    """Raised when a non-unique username matches multiple accounts during login."""
+
+
+class BatchTooLargeError(ValueError):
+    """Raised when a batch array exceeds the endpoint maximum."""
+
+
 SERVER_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = SERVER_DIR / "schema.sql"
 DASHBOARD_HTML_PATH = SERVER_DIR / "dashboard.html"
@@ -46,6 +78,15 @@ PBKDF2_ITERATIONS = 100_000
 ACCESS_TOKEN_TTL_SECONDS = 3600 * 24
 REFRESH_TOKEN_TTL_SECONDS = 3600 * 24 * 30
 REPLAY_WINDOW_SECONDS = 300  # L3: 5 分钟防重放时间窗
+MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
+MAX_AUTH_BODY_BYTES = 256 * 1024
+MAX_SYNC_PUSH_CHANGES = 200
+MAX_TYPING_EVENTS_BATCH = 100
+MAX_API_USAGE_BATCH = 100
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_RSA_SHA256_DIGESTINFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
+_APPLE_JWKS_LOCK = threading.Lock()
+_APPLE_JWKS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
 
 
 def detect_lan_ip() -> str:
@@ -153,6 +194,134 @@ def _b64url_decode(text: str) -> bytes:
 
 def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _normalize_jwt_token(raw_token: str) -> Optional[str]:
+    trimmed = raw_token.strip()
+    if not trimmed:
+        return None
+    if len(trimmed.split(".")) == 3:
+        return trimmed
+    try:
+        padded = trimmed + ("=" * ((4 - len(trimmed) % 4) % 4))
+        std_b64 = padded.replace("-", "+").replace("_", "/")
+        decoded = base64.b64decode(std_b64.encode("ascii"), validate=True).decode("utf-8").strip()
+        if len(decoded.split(".")) == 3:
+            return decoded
+    except Exception:
+        return None
+    return None
+
+
+def _fetch_apple_jwks(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    global _APPLE_JWKS_CACHE
+    inline_json = os.environ.get("LINGXI_APPLE_JWKS_JSON", "").strip()
+    if inline_json:
+        try:
+            parsed = json.loads(inline_json)
+            keys = parsed.get("keys", []) if isinstance(parsed, dict) else []
+            return keys if isinstance(keys, list) else []
+        except Exception as exc:
+            raise InvalidAppleTokenError("Apple JWKS 配置解析失败") from exc
+    now = time.time()
+    with _APPLE_JWKS_LOCK:
+        cached_at, cached_keys = _APPLE_JWKS_CACHE
+        if not force_refresh and cached_keys and (now - cached_at) < 3600:
+            return cached_keys
+    req = urllib.request.Request(
+        "https://appleid.apple.com/auth/keys",
+        headers={"Accept": "application/json", "User-Agent": f"LingxiCloud/{SERVER_VERSION}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        keys = data.get("keys", []) if isinstance(data, dict) else []
+        if not isinstance(keys, list):
+            keys = []
+    except Exception as exc:
+        raise InvalidAppleTokenError("无法获取 Apple 公钥以校验身份令牌") from exc
+    with _APPLE_JWKS_LOCK:
+        _APPLE_JWKS_CACHE = (now, keys)
+    return keys
+
+
+def verify_rs256_jwk(jwk: Dict[str, Any], signing_input: bytes, sig_bytes: bytes) -> bool:
+    """Pure-Python RFC 8017 §8.2.2 RSASSA-PKCS1-v1_5 SHA-256 verification."""
+    try:
+        n = int.from_bytes(_b64url_decode(str(jwk["n"])), "big")
+        e = int.from_bytes(_b64url_decode(str(jwk["e"])), "big")
+        k = (n.bit_length() + 7) // 8
+        if k < 128 or e < 3 or (e & 1) == 0:
+            return False
+        if len(sig_bytes) != k:
+            return False
+        s = int.from_bytes(sig_bytes, "big")
+        if s >= n:
+            return False
+        em = pow(s, e, n).to_bytes(k, "big")
+        t = _RSA_SHA256_DIGESTINFO_PREFIX + hashlib.sha256(signing_input).digest()
+        ps_len = k - len(t) - 3
+        if ps_len < 8:
+            return False
+        expected = b"\x00\x01" + (b"\xff" * ps_len) + b"\x00" + t
+        return hmac.compare_digest(em, expected)
+    except Exception:
+        return False
+
+
+def verify_apple_identity_token(identity_token_raw: str, claimed_user: str = "") -> Dict[str, Any]:
+    jwt = _normalize_jwt_token(identity_token_raw)
+    if not jwt:
+        raise InvalidAppleTokenError("缺少或格式无效的 Apple identityToken")
+    parts = jwt.split(".")
+    try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        sig_bytes = _b64url_decode(parts[2])
+    except Exception as exc:
+        raise InvalidAppleTokenError("Apple identityToken 解析失败") from exc
+    if not isinstance(header, dict) or header.get("alg") != "RS256":
+        raise InvalidAppleTokenError("Apple identityToken 仅支持 RS256 签名算法")
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid.strip():
+        raise InvalidAppleTokenError("Apple identityToken 缺少有效 kid")
+    if not isinstance(payload, dict) or payload.get("iss") != "https://appleid.apple.com":
+        raise InvalidAppleTokenError("Apple identityToken 签发方无效")
+    now = int(time.time())
+    exp = payload.get("exp")
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or exp < now - 30:
+        raise InvalidAppleTokenError("Apple identityToken 已过期")
+    iat = payload.get("iat")
+    if iat is not None and (not isinstance(iat, (int, float)) or isinstance(iat, bool) or iat > now + 300):
+        raise InvalidAppleTokenError("Apple identityToken 签发时间无效")
+    sub = payload.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        raise InvalidAppleTokenError("Apple identityToken 缺少用户主体 sub")
+    sub = sub.strip()
+    claimed = claimed_user.strip()
+    if claimed and not hmac.compare_digest(claimed, sub):
+        raise InvalidAppleTokenError("Apple 用户标识与签名令牌主体不匹配")
+    allowed_aud_raw = os.environ.get("LINGXI_APPLE_CLIENT_ID", "").strip()
+    if allowed_aud_raw:
+        allowed_auds = {a.strip() for a in allowed_aud_raw.split(",") if a.strip()}
+        aud = str(payload.get("aud") or "").strip()
+        if not aud or aud not in allowed_auds:
+            raise InvalidAppleTokenError("Apple identityToken 受众 (aud) 不匹配")
+
+    keys = _fetch_apple_jwks(force_refresh=False)
+    jwk = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid and k.get("kty") == "RSA"), None)
+    if not jwk and not os.environ.get("LINGXI_APPLE_JWKS_JSON", "").strip():
+        with _APPLE_JWKS_LOCK:
+            cached_at = _APPLE_JWKS_CACHE[0]
+        if (time.time() - cached_at) >= 60:
+            keys = _fetch_apple_jwks(force_refresh=True)
+            jwk = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid and k.get("kty") == "RSA"), None)
+    if not jwk:
+        raise InvalidAppleTokenError("未匹配到对应的 Apple 公钥")
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    if not verify_rs256_jwk(jwk, signing_input, sig_bytes):
+        raise InvalidAppleTokenError("Apple identityToken RSA-SHA256 验签失败")
+    return payload
 
 
 def hash_password(password: str, salt_hex: Optional[str] = None) -> str:
@@ -468,7 +637,7 @@ p{{margin:0 0 18px;font-size:13.5px;color:var(--mut);text-align:center;line-heig
 <p>\u51ed\u8bc1\u901a\u8fc7 iOS \u7cfb\u7edf\u9762\u5bb9 ID \u52a0\u5bc6\u4fdd\u5b58\u4e8e\u60a8\u7684 Apple ID iCloud \u94a5\u5319\u4e32\uff0c\u76f4\u8fde\u7075\u7280\u81ea\u6258\u7ba1\u4e91\u7aef\u8bcd\u5e93\u3002</p>
 <input id="nick" class="in" placeholder="\u6635\u79f0\uff08\u9996\u6b21\u521b\u5efa\u65f6\u53ef\u9009\u586b\uff0c\u5982\uff1a\u6211\u7684 iPhone\uff09" maxlength="24"/>
 <button class="btn btn-apple" onclick="doRegister()">\uf8ff \u9996\u6b21\u4f7f\u7528\uff1a\u7528 Apple ID \u521b\u5efa\u901a\u884c\u5bc6\u94a5\u5e76\u767b\u5f55</button>
-<button class="btn btn-sub" onclick="doLogin()">\ud83d\udd11 \u5df2\u6709\u901a\u884c\u5bc6\u94a5\uff1a\u5237\u9762\u5bb9 ID \u76f4\u63a5\u767b\u5f55</button>
+<button class="btn btn-sub" onclick="doLogin()">\U0001f511 \u5df2\u6709\u901a\u884c\u5bc6\u94a5\uff1a\u5237\u9762\u5bb9 ID \u76f4\u63a5\u767b\u5f55</button>
 <div id="st" class="msg">\u9996\u6b21\u767b\u5f55\u8bf7\u70b9\u4e0a\u65b9\u9ed1\u8272\u6309\u94ae\uff0c\u8001\u7528\u6237\u70b9\u84dd\u8272\u6309\u94ae</div>
 </div><script>
 const RP_ID = {json.dumps(rp_id)};
@@ -546,13 +715,34 @@ class LingxiDatabase:
     def __init__(self, db_path: Path, jwt_secret: Optional[str] = None) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        secret = jwt_secret or os.environ.get("LINGXI_JWT_SECRET") or "lingxi-dev-hmac-secret-change-in-prod"
-        self.jwt_secret = secret
-        self.jwt = JWTCodec(secret)
         self.limiter = SlidingWindowRateLimiter()
         self.relay_hub = ClipboardRelayHub()
         self._lock = threading.RLock()
         self._init_schema()
+        secret = self._resolve_or_init_jwt_secret(jwt_secret)
+        self.jwt_secret = secret
+        self.jwt = JWTCodec(secret)
+
+    def _resolve_or_init_jwt_secret(self, explicit_secret: Optional[str]) -> str:
+        if explicit_secret and explicit_secret.strip():
+            return explicit_secret.strip()
+        env_secret = os.environ.get("LINGXI_JWT_SECRET", "").strip()
+        if env_secret:
+            return env_secret
+        now = int(time.time())
+        generated = secrets.token_hex(32)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO server_meta (key, value, updated_at) VALUES ('jwt_secret', ?, ?)",
+                    (generated, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT value FROM server_meta WHERE key = 'jwt_secret'").fetchone()
+                return str(row["value"]) if row else generated
+            finally:
+                conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
@@ -561,6 +751,16 @@ class LingxiDatabase:
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
+
+    def _has_analytics_consent(self, conn: sqlite3.Connection, user_id: str) -> bool:
+        row = conn.execute("SELECT analytics_opt_in FROM users WHERE id = ?", (user_id,)).fetchone()
+        return bool(row and int(row["analytics_opt_in"] or 0) == 1)
+
+    def _require_analytics_consent(self, conn: sqlite3.Connection, user_id: str) -> None:
+        if not self._has_analytics_consent(conn, user_id):
+            raise ConsentRequiredError(
+                "未开启打字分析授权（typing_analytics），服务端已拒绝接收；请先在设置中显式授权"
+            )
 
     def _init_schema(self) -> None:
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -577,6 +777,8 @@ class LingxiDatabase:
                     "ALTER TABLE typing_habit_events ADD COLUMN confusion_json TEXT NOT NULL DEFAULT '{}'",
                     "ALTER TABLE user_typing_profiles ADD COLUMN confusion_matrix_json TEXT NOT NULL DEFAULT '{}'",
                     "ALTER TABLE user_typing_profiles ADD COLUMN domain_affinity_json TEXT NOT NULL DEFAULT '{}'",
+                    "CREATE TABLE IF NOT EXISTS server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS idx_sync_pull_seq ON sync_records(user_id, namespace, server_seq)",
                 ]:
                     try:
                         conn.execute(alter_sql)
@@ -806,13 +1008,22 @@ class LingxiDatabase:
         acc = account.strip()
         if not acc or not password:
             raise ValueError("请输入账号与密码")
+        acc_lower = acc.lower()
         with self._lock:
             conn = self._connect()
             try:
                 user_row = conn.execute(
-                    "SELECT * FROM users WHERE email = ? OR username = ?",
-                    (acc.lower(), acc),
+                    "SELECT * FROM users WHERE lower(email) = ? LIMIT 1",
+                    (acc_lower,),
                 ).fetchone()
+                if not user_row:
+                    matches = conn.execute(
+                        "SELECT * FROM users WHERE lower(username) = ? LIMIT 2",
+                        (acc_lower,),
+                    ).fetchall()
+                    if len(matches) > 1:
+                        raise AmbiguousAccountError("存在多个同名昵称，请使用完整邮箱地址登录")
+                    user_row = matches[0] if matches else None
                 if not user_row or not user_row["password_hash"]:
                     raise PermissionError("账号不存在或密码错误")
                 if not verify_password(password, user_row["password_hash"]):
@@ -823,10 +1034,9 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
-    def sign_in_with_apple(self, identity_token_b64: str, apple_user: str, device_id: str = "ios-default") -> Dict[str, Any]:
-        apple_sub = apple_user.strip() or (_sha256_hex(identity_token_b64)[:24] if identity_token_b64.strip() else "")
-        if not apple_sub:
-            raise ValueError("缺少有效 Apple 身份凭证")
+    def sign_in_with_apple(self, identity_token_b64: str, apple_user: str = "", device_id: str = "ios-default") -> Dict[str, Any]:
+        verified_claims = verify_apple_identity_token(identity_token_b64, apple_user)
+        apple_sub = str(verified_claims["sub"]).strip()
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -912,7 +1122,7 @@ class LingxiDatabase:
                     raw_api_key, api_key_hash, api_key_prefix = self._generate_api_key("lx_live_")
                     e2ee_salt = secrets.token_hex(32)
                     clean_name = username.strip() or "Apple 用户"
-                    clean_email = email.strip().lower() or f"apple_{hw_id[:8]}@icloud.lingxi.ime"
+                    clean_email = email.strip().lower() or f"apple_{hw_id[:16]}@icloud.lingxi.ime"
                     conn.execute(
                         """
                         INSERT INTO users
@@ -923,7 +1133,7 @@ class LingxiDatabase:
                         (user_id, clean_email, clean_name, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
                     )
                     conn.execute(
-                        "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
+                        "INSERT INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
                         (cred_key, user_id, pub_b64, "Apple Face ID Hardware Key", now),
                     )
                     conn.execute(
@@ -983,6 +1193,12 @@ class LingxiDatabase:
                     raise ValueError("\u8ba4\u8bc1\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u8bd5")
                 conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
 
+                existing_cred = conn.execute(
+                    "SELECT cred_id FROM passkey_credentials WHERE cred_id = ?", (credential_id,)
+                ).fetchone()
+                if existing_cred:
+                    raise ConflictError("\u8be5\u901a\u884c\u5bc6\u94a5\u51ed\u8bc1\u5df2\u6ce8\u518c\uff0c\u4e0d\u53ef\u8986\u76d6")
+
                 user_id = str(uuid.uuid4())
                 uname = (username or "Apple \u7528\u6237").strip() or "Apple \u7528\u6237"
                 pseudo_email = f"apple_{secrets.token_hex(5)}@icloud.lingxi.ime"
@@ -998,7 +1214,7 @@ class LingxiDatabase:
                     (user_id, pseudo_email, uname, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
                 )
                 conn.execute(
-                    "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
                     (credential_id, user_id, public_key_spki_b64, "Apple iCloud Passkey", now),
                 )
                 user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -1016,8 +1232,9 @@ class LingxiDatabase:
         authenticator_data_b64: str,
         signature_b64: str,
         device_id: str = "ios-passkey",
+        request_host: str = "",
     ) -> Dict[str, Any]:
-        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/verify`\uff1a\u6821\u9a8c\u6311\u6218\u4e0e ECDSA \u7b7e\u540d\u540e\u767b\u5f55\u3002"""
+        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/verify`\uff1a\u6821\u9a8c\u6311\u6218\u3001WebAuthn L2 \u5b89\u5168\u58f0\u660e\u4e0e ECDSA \u7b7e\u540d\u540e\u767b\u5f55\u3002"""
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -1042,6 +1259,21 @@ class LingxiDatabase:
                     raise ValueError(f"clientDataJSON \u89e3\u7801\u5931\u8d25: {exc}") from exc
                 if client_data.get("challenge") != ch_row["challenge"]:
                     raise PermissionError("\u6311\u6218\u6821\u9a8c\u5931\u8d25")
+                if client_data.get("type") != "webauthn.get":
+                    raise InvalidWebAuthnAssertionError("WebAuthn clientData.type \u65e0\u6548")
+
+                clean_host = (request_host or "").strip()
+                host_no_port = clean_host.split(":")[0].lower() if clean_host else ""
+                rp_id = (os.environ.get("LINGXI_RP_ID") or host_no_port or "localhost").strip().lower()
+                allowed_origins = {f"https://{rp_id}"}
+                if clean_host:
+                    allowed_origins.add(f"https://{clean_host}")
+                if rp_id in ("localhost", "127.0.0.1", "::1", "[::1]"):
+                    if clean_host:
+                        allowed_origins.add(f"http://{clean_host}")
+                    allowed_origins.add(f"http://{rp_id}")
+                if str(client_data.get("origin") or "") not in allowed_origins:
+                    raise InvalidWebAuthnAssertionError("WebAuthn origin \u4e0d\u5339\u914d")
 
                 try:
                     auth_data = _b64url_decode(authenticator_data_b64)
@@ -1049,6 +1281,14 @@ class LingxiDatabase:
                     pub_point = parse_spki_ec_p256_point(_b64url_decode(cred_row["public_key_spki_b64"]))
                 except Exception as exc:
                     raise ValueError(f"\u7b7e\u540d\u6216\u516c\u94a5\u89e3\u6790\u5931\u8d25: {exc}") from exc
+
+                if len(auth_data) < 37:
+                    raise InvalidWebAuthnAssertionError("authenticatorData \u957f\u5ea6\u4e0d\u8db3")
+                expected_rp_id_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+                if not hmac.compare_digest(auth_data[:32], expected_rp_id_hash):
+                    raise InvalidWebAuthnAssertionError("WebAuthn rpIdHash \u6821\u9a8c\u5931\u8d25")
+                if (auth_data[32] & 0x01) == 0:
+                    raise InvalidWebAuthnAssertionError("WebAuthn \u7f3a\u5c11\u7528\u6237\u5b58\u5728 (UP) \u6807\u5fd7")
 
                 client_hash = hashlib.sha256(client_data_bytes).digest()
                 signed = auth_data + client_hash
@@ -1102,8 +1342,8 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
-    def rotate_password_and_e2ee_salt(self, user_id: str, new_password: str) -> Dict[str, str]:
-        """L2 密钥轮换：修改密码并生成新 E2EE 盐值，供客户端触发全量密文重加密任务。"""
+    def rotate_password_and_e2ee_salt(self, user_id: str, new_password: str) -> Dict[str, Any]:
+        """L2 密钥轮换：修改密码、吊销全部历史刷新会话并生成新 E2EE 盐值，供客户端触发全量密文重加密任务。"""
         if len(new_password) < 6:
             raise ValueError("新密码长度不能少于 6 位")
         now = int(time.time())
@@ -1116,8 +1356,15 @@ class LingxiDatabase:
                     "UPDATE users SET password_hash = ?, e2ee_salt = ?, updated_at = ? WHERE id = ?",
                     (new_hash, new_salt, now, user_id),
                 )
+                conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
                 conn.commit()
-                return {"ok": True, "e2eeSalt": new_salt, "newE2eeSalt": new_salt, "rotatedAt": str(now)}
+                return {
+                    "ok": True,
+                    "e2eeSalt": new_salt,
+                    "newE2eeSalt": new_salt,
+                    "rotatedAt": str(now),
+                    "sessionsRevoked": True,
+                }
             finally:
                 conn.close()
 
@@ -1132,7 +1379,13 @@ class LingxiDatabase:
             else:
                 payload = self.jwt.decode(token)
                 if payload and payload.get("sub"):
-                    return str(payload["sub"])
+                    sub_uid = str(payload["sub"])
+                    conn = self._connect()
+                    try:
+                        row = conn.execute("SELECT id FROM users WHERE id = ?", (sub_uid,)).fetchone()
+                        return str(row["id"]) if row else None
+                    finally:
+                        conn.close()
 
         if candidate_key:
             key_hash = _sha256_hex(candidate_key)
@@ -1293,10 +1546,10 @@ class LingxiDatabase:
             try:
                 rows = conn.execute(
                     """
-                    SELECT namespace, record_key, ciphertext_b64, lamport_ts, device_id, tombstone, schema_version
+                    SELECT namespace, record_key, ciphertext_b64, lamport_ts, device_id, tombstone, schema_version, server_seq
                     FROM sync_records
-                    WHERE user_id = ? AND namespace = ? AND lamport_ts > ?
-                    ORDER BY lamport_ts ASC, device_id ASC
+                    WHERE user_id = ? AND namespace = ? AND server_seq > ?
+                    ORDER BY server_seq ASC
                     LIMIT ?
                     """,
                     (user_id, namespace, since, limit + 1),
@@ -1306,10 +1559,14 @@ class LingxiDatabase:
                 sliced = rows[:limit]
                 changes = []
                 next_cursor = since
+                max_lamport = 0
                 for r in sliced:
                     ts = int(r["lamport_ts"])
-                    if ts > next_cursor:
-                        next_cursor = ts
+                    seq = int(r["server_seq"])
+                    if seq > next_cursor:
+                        next_cursor = seq
+                    if ts > max_lamport:
+                        max_lamport = ts
                     changes.append(
                         {
                             "namespace": r["namespace"],
@@ -1321,7 +1578,7 @@ class LingxiDatabase:
                             "schemaVersion": int(r["schema_version"]),
                         }
                     )
-                if next_cursor > since:
+                if max_lamport > 0:
                     conn.execute(
                         """
                         INSERT INTO sync_state (user_id, device_id, namespace, last_seen_lamport, updated_at)
@@ -1330,7 +1587,7 @@ class LingxiDatabase:
                             last_seen_lamport = MAX(sync_state.last_seen_lamport, excluded.last_seen_lamport),
                             updated_at = excluded.updated_at
                         """,
-                        (user_id, device_id, namespace, next_cursor, now),
+                        (user_id, device_id, namespace, max_lamport, now),
                     )
                     conn.commit()
                 return {
@@ -1431,6 +1688,7 @@ class LingxiDatabase:
         with self._lock:
             conn = self._connect()
             try:
+                self._require_analytics_consent(conn, user_id)
                 for d in digests:
                     started_raw = d.get("startedAt", now)
                     started_at = int(started_raw) if isinstance(started_raw, (int, float)) else now
@@ -1511,6 +1769,7 @@ class LingxiDatabase:
         with self._lock:
             conn = self._connect()
             try:
+                self._require_analytics_consent(conn, user_id)
                 conn.execute(
                     """
                     INSERT INTO ai_api_usage_logs
@@ -1852,6 +2111,7 @@ class LingxiDatabase:
         with self._lock:
             conn = self._connect()
             try:
+                self._require_analytics_consent(conn, user_id)
                 conn.execute(
                     """
                     INSERT INTO user_typing_profiles (user_id, domain_affinity_json, updated_at)
@@ -2279,6 +2539,7 @@ class LingxiDatabase:
             login = self.login_user("architect@lingxi.im", "lingxi-demo-2026", "iphone-16-pro")
             uid = login["userID"]
 
+        self.record_consent(uid, "typing_analytics", True)
         self.sync_push(
             uid,
             [
@@ -2394,7 +2655,21 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         origin = os.environ.get("LINGXI_CORS_ORIGIN", "*").strip()
         return origin if origin else "*"
 
-    def _send_json(self, status: int, data: Any) -> None:
+    def _resolve_request_id(self) -> str:
+        cached = getattr(self, "_cached_request_id", None)
+        if cached:
+            return cached
+        incoming = (self.headers.get("X-Request-Id") or "").strip() if hasattr(self, "headers") else ""
+        rid = incoming if REQUEST_ID_PATTERN.match(incoming) else uuid.uuid4().hex
+        self._cached_request_id = rid
+        return rid
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Request-Id", self._resolve_request_id())
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+
+    def _send_json(self, status: int, data: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2405,6 +2680,10 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature",
         )
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -2413,18 +2692,95 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
+        )
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_error_json(self, status: int, code: str, message: str) -> None:
-        self._send_json(status, {"error": {"code": code, "message": message}})
+    def _send_error_json(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        extra_fields: Optional[Dict[str, Any]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        err_obj: Dict[str, Any] = {"code": code, "message": message}
+        if extra_fields:
+            err_obj.update(extra_fields)
+        self._send_json(status, {"error": err_obj}, extra_headers=extra_headers)
 
-    def _read_raw_and_json_body(self) -> Tuple[bytes, Dict[str, Any]]:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
+    def _handle_internal_error(self) -> None:
+        self._send_error_json(
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "服务端内部错误，请稍后重试",
+            extra_fields={"requestId": self._resolve_request_id()},
+        )
+
+    def _send_payload_too_large(self, message: str) -> None:
+        # RFC 7230 §6.6 graceful close: flush 413 response, half-close write side, and drain
+        # buffered request bytes so the client reads the JSON body before teardown (avoids TCP RST).
+        self.close_connection = True
+        self._send_error_json(
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            "PAYLOAD_TOO_LARGE",
+            message,
+            extra_headers={"Connection": "close"},
+        )
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+        conn = getattr(self, "connection", None)
+        if conn is not None:
+            prev_timeout = conn.gettimeout()
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                conn.settimeout(0.2)
+                drained = 0
+                while drained < 512 * 1024:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def _read_raw_and_json_body(self, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> Tuple[bytes, Dict[str, Any]]:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise InvalidJSONBodyError("无效的 Content-Length 请求头") from exc
+        if length < 0:
+            raise InvalidJSONBodyError("Content-Length 不能为负数")
+        if length > max_bytes:
+            raise PayloadTooLargeError("请求体超过大小限制")
+        if length == 0:
             return b"", {}
         raw = self.rfile.read(length)
-        return raw, json.loads(raw.decode("utf-8"))
+        if len(raw) > max_bytes:
+            raise PayloadTooLargeError("请求体超过大小限制")
+        if not raw.strip():
+            return raw, {}
+        try:
+            return raw, json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise InvalidJSONBodyError("请求体不是有效的 JSON") from exc
 
     def _verify_l3_request_signature_if_present(self, raw_body: bytes) -> bool:
         """L3 传输防重放签名校验：HMAC-SHA256(body || ts || nonce)，5 分钟窗防重放。"""
@@ -2489,9 +2845,11 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         return user_id
 
     def do_OPTIONS(self) -> None:
+        self._cached_request_id = None
         self._send_json(HTTPStatus.OK, {"ok": True})
 
     def do_GET(self) -> None:
+        self._cached_request_id = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -2590,6 +2948,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
                 self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+                self._send_security_headers()
                 self.end_headers()
                 try:
                     items = self.db.pull_clipboard_relay(code, 0)
@@ -2664,19 +3023,40 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.FORBIDDEN, "FORBIDDEN", str(exc))
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", str(exc))
-        except Exception as exc:
-            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", str(exc))
+        except Exception:
+            self._handle_internal_error()
 
     def do_POST(self) -> None:
+        self._cached_request_id = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
         try:
-            raw_body, body = self._read_raw_and_json_body()
+            body_limit = MAX_AUTH_BODY_BYTES if path.startswith("/api/v1/auth/") else MAX_REQUEST_BODY_BYTES
+            raw_body, body = self._read_raw_and_json_body(max_bytes=body_limit)
 
             if not self._verify_l3_request_signature_if_present(raw_body):
                 self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_SIGNATURE_OR_REPLAY", "L3 签名校验失败或命中 5 分钟防重放拦截")
                 return
+
+            if path in (
+                "/api/v1/auth/passkey/challenge",
+                "/api/v1/auth/passkey/register",
+                "/api/v1/auth/passkey/verify",
+                "/api/v1/auth/apple-device",
+                "/api/v1/auth/register",
+                "/api/v1/auth/login",
+                "/api/v1/auth/apple",
+                "/api/v1/auth/refresh",
+            ):
+                if not self.db.limiter.allow(f"auth_ip:{path}:{self._client_ip()}", max_calls=30, window_seconds=60):
+                    self._send_error_json(
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        "RATE_LIMITED",
+                        "认证请求过于频繁，请 1 分钟后再试",
+                        extra_headers={"Retry-After": "60"},
+                    )
+                    return
 
             if path == "/api/v1/dashboard/seed-demo":
                 if not self._require_admin_if_configured():
@@ -2740,6 +3120,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/v1/auth/passkey/verify":
+                req_host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}"
                 session = self.db.verify_passkey(
                     challenge_id=str(body.get("challengeID", "")),
                     credential_id=str(body.get("credentialID", "")),
@@ -2747,6 +3128,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                     authenticator_data_b64=str(body.get("authenticatorData", "")),
                     signature_b64=str(body.get("signature", "")),
                     device_id=str(body.get("deviceID", "ios-passkey")),
+                    request_host=req_host,
                 )
                 callback_payload = _b64url_encode(json.dumps(session, ensure_ascii=False).encode("utf-8"))
                 self._send_json(HTTPStatus.OK, {**session, "callbackPayload": callback_payload})
@@ -2791,9 +3173,6 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/apple":
                 apple_user = str(body.get("user") or "").strip()
                 identity_token = str(body.get("identityToken", "")).strip()
-                if not apple_user and not identity_token:
-                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "缺少 Apple 身份标识")
-                    return
                 session = self.db.sign_in_with_apple(
                     identity_token_b64=identity_token,
                     apple_user=apple_user,
@@ -2843,6 +3222,8 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 changes = body.get("changes", [])
                 if not isinstance(changes, list):
                     raise ValueError("changes 必须为数组")
+                if len(changes) > MAX_SYNC_PUSH_CHANGES:
+                    raise BatchTooLargeError(f"单次同步变更条数不能超过 {MAX_SYNC_PUSH_CHANGES} 条")
                 conflicts = self.db.sync_push(user_id, changes)
                 self._send_json(HTTPStatus.OK, {"conflicts": conflicts, "accepted": len(changes) - len(conflicts)})
                 return
@@ -2854,18 +3235,33 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 if not self.db.limiter.allow(f"telemetry:{user_id}", max_calls=120, window_seconds=3600):
                     self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "上报频率超限 (60~120次/时)")
                     return
-                digests = body.get("digests", [body] if "committedChars" in body else [])
-                if not isinstance(digests, list):
+                raw_events = body.get("events", body.get("digests", [body] if "committedChars" in body else []))
+                if not isinstance(raw_events, list):
                     raise ValueError("digests 必须为数组")
-                profile = self.db.ingest_typing_events(user_id, digests)
-                self._send_json(HTTPStatus.OK, {"ingested": len(digests), "profile": profile})
+                if len(raw_events) > MAX_TYPING_EVENTS_BATCH:
+                    raise BatchTooLargeError(f"单次上报事件不能超过 {MAX_TYPING_EVENTS_BATCH} 条")
+                profile = self.db.ingest_typing_events(user_id, raw_events)
+                self._send_json(HTTPStatus.OK, {"ingested": len(raw_events), "profile": profile})
                 return
 
             if path == "/api/v1/analytics/api-usage":
                 user_id = self._require_auth()
                 if not user_id:
                     return
-                profile = self.db.ingest_api_usage(user_id, body)
+                raw_logs = body.get("logs")
+                if raw_logs is not None:
+                    if not isinstance(raw_logs, list):
+                        raise ValueError("logs 必须为数组")
+                    if len(raw_logs) > MAX_API_USAGE_BATCH:
+                        raise BatchTooLargeError(f"单次 API 用量上报不能超过 {MAX_API_USAGE_BATCH} 条")
+                    profile: Dict[str, Any] = {}
+                    for log_item in raw_logs:
+                        if isinstance(log_item, dict):
+                            profile = self.db.ingest_api_usage(user_id, log_item)
+                    if not profile:
+                        profile = self.db.get_typing_habit_profile(user_id)
+                else:
+                    profile = self.db.ingest_api_usage(user_id, body)
                 self._send_json(HTTPStatus.OK, {"recorded": True, "profile": profile})
                 return
 
@@ -2878,14 +3274,31 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知接口: {path}")
+        except AmbiguousAccountError as exc:
+            self._send_error_json(HTTPStatus.CONFLICT, "AMBIGUOUS_ACCOUNT", str(exc))
+        except ConflictError as exc:
+            self._send_error_json(HTTPStatus.CONFLICT, "CREDENTIAL_EXISTS", str(exc))
+        except InvalidAppleTokenError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_APPLE_TOKEN", str(exc))
+        except InvalidWebAuthnAssertionError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_WEBAUTHN_ASSERTION", str(exc))
+        except PayloadTooLargeError as exc:
+            self._send_payload_too_large(str(exc))
+        except InvalidJSONBodyError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_JSON", str(exc))
+        except BatchTooLargeError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "BATCH_TOO_LARGE", str(exc))
+        except ConsentRequiredError as exc:
+            self._send_error_json(HTTPStatus.FORBIDDEN, "CONSENT_REQUIRED", str(exc))
         except PermissionError as exc:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "AUTH_FAILED", str(exc))
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", str(exc))
-        except Exception as exc:
-            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", str(exc))
+        except Exception:
+            self._handle_internal_error()
 
     def do_DELETE(self) -> None:
+        self._cached_request_id = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -2917,10 +3330,11 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知接口: {path}")
-        except Exception as exc:
-            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", str(exc))
+        except Exception:
+            self._handle_internal_error()
 
     def do_PATCH(self) -> None:
+        self._cached_request_id = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -2942,8 +3356,12 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知接口: {path}")
-        except Exception as exc:
-            self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", str(exc))
+        except PayloadTooLargeError as exc:
+            self._send_payload_too_large(str(exc))
+        except InvalidJSONBodyError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_JSON", str(exc))
+        except Exception:
+            self._handle_internal_error()
 
 
 def create_server(
@@ -3008,6 +3426,23 @@ def run_self_test() -> None:
             api_key = reg["apiKey"]
             bearer = {"Authorization": f"Bearer {access_token}"}
             api_key_hdr = {"X-API-Key": api_key}
+
+            # 2.5 分析上报默认 fail-closed：未显式授权必须 403 CONSENT_REQUIRED
+            code, consent_blocked = request_json(
+                "POST",
+                "/api/v1/analytics/typing-events",
+                {"digests": [{"durationSeconds": 5, "committedChars": 1, "committedWords": 1}]},
+                headers=api_key_hdr,
+            )
+            assert code == 403, f"Analytics without consent must return 403, got {code}: {consent_blocked}"
+            assert consent_blocked.get("error", {}).get("code") == "CONSENT_REQUIRED"
+            code, consent_res = request_json(
+                "POST",
+                "/api/v1/compliance/consent",
+                {"scope": "typing_analytics", "granted": True, "policyVersion": "2026.11-v1"},
+                headers=bearer,
+            )
+            assert code == 200 and consent_res["granted"] is True
 
             # 3. L4 跨租户隔离权限测试：尝试读取其他 user_id 必须返回 403 Forbidden
             code, cross_err = request_json("GET", "/api/v1/auth/me?user_id=other-tenant-uuid", headers=bearer)

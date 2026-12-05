@@ -280,6 +280,7 @@ public final class ClipboardRelayService {
             "senderDevice": senderDevice
         ])
 
+        NetworkAuditTracker.record(.relay)
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("跨屏秒传失败，请检查后端连接")
@@ -357,6 +358,7 @@ public final class ClipboardRelayService {
                 req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 req.timeoutInterval = 30
                 do {
+                    NetworkAuditTracker.record(.relay)
                     let (bytes, resp) = try await streamSession.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -408,36 +410,95 @@ public struct DiscoveredLANPeer: Identifiable, Hashable {
 public final class LANSyncService: SyncService {
     public static let shared = LANSyncService()
 
-    public var pairCode: String
+    private let stateLock = NSLock()
+    private var _pairCode: String
+    public var pairCode: String {
+        get {
+            stateLock.lock()
+            let v = _pairCode
+            stateLock.unlock()
+            return v
+        }
+        set {
+            stateLock.lock()
+            _pairCode = newValue
+            stateLock.unlock()
+        }
+    }
     public var hostEndpoint: String
     public var port: UInt16
     private var localVault: [String: [SyncChange]] = [:]
     private var listener: NWListener?
     private var browser: NWBrowser?
-    public private(set) var isListening: Bool = false
-    public private(set) var receivedPacketCount: Int = 0
+    private var _isListening: Bool = false
+    public var isListening: Bool {
+        stateLock.lock()
+        let v = _isListening
+        stateLock.unlock()
+        return v
+    }
+    private var _receivedPacketCount: Int = 0
+    public var receivedPacketCount: Int {
+        stateLock.lock()
+        let v = _receivedPacketCount
+        stateLock.unlock()
+        return v
+    }
 
     public init(pairCode: String = ClipboardRelayService.generateSixDigitCode(), hostEndpoint: String = "127.0.0.1", port: UInt16 = 18787) {
-        self.pairCode = pairCode
+        self._pairCode = pairCode
         self.hostEndpoint = hostEndpoint
         self.port = port
     }
 
-    /// 由 6 位配对码经 HKDF-SHA256 派生局域网会话密钥（ChaCha20-Poly1305 密封）
-    public var pairingSymmetricKey: SymmetricKey {
-        SyncCrypto.deriveSyncKey(from: Data(("lingxi-lan-pair.v1|" + pairCode).utf8))
+    /// 由指定 6 位配对码经 HKDF-SHA256 派生局域网会话密钥（ChaCha20-Poly1305 密封）
+    public static func symmetricKey(forPairCode code: String) -> SymmetricKey {
+        SyncCrypto.deriveSyncKey(from: Data(("lingxi-lan-pair.v1|" + code).utf8))
     }
 
-    /// 将同步批次用 6 位配对码派生的密钥加密为局域网传输帧
-    public func encodeEncryptedFrame(_ changes: [SyncChange]) throws -> Data {
+    /// 由当前默认 6 位配对码经 HKDF-SHA256 派生局域网会话密钥（ChaCha20-Poly1305 密封）
+    public var pairingSymmetricKey: SymmetricKey {
+        Self.symmetricKey(forPairCode: pairCode)
+    }
+
+    /// 将同步批次用配对码派生的密钥加密为局域网传输帧
+    public func encodeEncryptedFrame(_ changes: [SyncChange], pairCode overrideCode: String? = nil) throws -> Data {
         let plain = try JSONEncoder().encode(changes)
-        return try SyncCrypto.sealChaChaPoly(plain, key: pairingSymmetricKey)
+        let key = overrideCode.map(Self.symmetricKey(forPairCode:)) ?? pairingSymmetricKey
+        return try SyncCrypto.sealChaChaPoly(plain, key: key)
     }
 
     /// 解密局域网对端发来的同步帧
-    public func decodeEncryptedFrame(_ frame: Data) throws -> [SyncChange] {
-        let plain = try SyncCrypto.openChaChaPoly(frame, key: pairingSymmetricKey)
+    public func decodeEncryptedFrame(_ frame: Data, pairCode overrideCode: String? = nil) throws -> [SyncChange] {
+        let key = overrideCode.map(Self.symmetricKey(forPairCode:)) ?? pairingSymmetricKey
+        let plain = try SyncCrypto.openChaChaPoly(frame, key: key)
         return try JSONDecoder().decode([SyncChange].self, from: plain)
+    }
+
+    private final class LANCancelBridge {
+        private let lock = NSLock()
+        private var isCancelled = false
+        private var onCancelHandler: (() -> Void)?
+
+        func bind(_ handler: @escaping () -> Void) {
+            lock.lock()
+            if isCancelled {
+                lock.unlock()
+                handler()
+                return
+            }
+            onCancelHandler = handler
+            lock.unlock()
+        }
+
+        func trigger() {
+            lock.lock()
+            isCancelled = true
+            let handler = onCancelHandler
+            onCancelHandler = nil
+            lock.unlock()
+            handler?()
+        }
     }
 
     private static let maxFrameBytes = 4 * 1024 * 1024
@@ -552,12 +613,19 @@ public final class LANSyncService: SyncService {
     public func startListening() throws {
         stopListening()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let listenerPairCode = pairCode
         let listener = try NWListener(using: .tcp, on: nwPort)
-        listener.service = NWListener.Service(name: "Lingxi-\(pairCode)", type: "_lingxi-sync._tcp")
+        listener.service = NWListener.Service(name: "Lingxi-\(listenerPairCode)", type: "_lingxi-sync._tcp")
         listener.newConnectionHandler = { [weak self] conn in
-            conn.start(queue: .global(qos: .userInitiated))
+            let inboundQueue = DispatchQueue(label: "com.lingxi.lan.inbound.\(UUID().uuidString)")
+            let inboundTimeout = DispatchWorkItem {
+                conn.cancel()
+            }
+            inboundQueue.asyncAfter(deadline: .now() + 15, execute: inboundTimeout)
+            conn.start(queue: inboundQueue)
             Self.receiveFramed(conn) { data in
-                guard let self, let data, let incoming = try? self.decodeEncryptedFrame(data) else {
+                inboundTimeout.cancel()
+                guard let self, let data, let incoming = try? self.decodeEncryptedFrame(data, pairCode: listenerPairCode) else {
                     conn.cancel()
                     return
                 }
@@ -573,9 +641,11 @@ public final class LANSyncService: SyncService {
                 mergedLedger.records = Dictionary(uniqueKeysWithValues: outcome.merged.map { ($0.namespace.rawValue + "/" + $0.key, $0) })
                 ledgerStore.save(mergedLedger)
                 _ = self.applyToLocalBuffer(outcome.merged)
-                self.receivedPacketCount += incoming.count
+                self.stateLock.lock()
+                self._receivedPacketCount += incoming.count
+                self.stateLock.unlock()
 
-                if let replyFrame = try? self.encodeEncryptedFrame(outcome.merged) {
+                if let replyFrame = try? self.encodeEncryptedFrame(outcome.merged, pairCode: listenerPairCode) {
                     conn.send(content: Self.wrapFramed(replyFrame), completion: .contentProcessed { _ in
                         conn.cancel()
                     })
@@ -584,15 +654,20 @@ public final class LANSyncService: SyncService {
                 }
             }
         }
-        listener.start(queue: .global(qos: .userInitiated))
+        listener.start(queue: DispatchQueue(label: "com.lingxi.lan.listener"))
+        stateLock.lock()
         self.listener = listener
-        self.isListening = true
+        self._isListening = true
+        stateLock.unlock()
     }
 
     public func stopListening() {
-        listener?.cancel()
+        stateLock.lock()
+        let active = listener
         listener = nil
-        isListening = false
+        _isListening = false
+        stateLock.unlock()
+        active?.cancel()
     }
 
     /// 通过局域网 TCP 向对端主机真实双向交换 ChaCha20-Poly1305 长度前缀加密帧（带 10 秒超时与 LWW 合并，不可达时报错而非假成功）
@@ -612,7 +687,7 @@ public final class LANSyncService: SyncService {
 
     /// 通过 Bonjour 发现的 NWEndpoint 或手动地址与对端执行双向加密 LWW 同步
     public func performPeerSync(to endpoint: NWEndpoint, displayLabel: String, pairCode: String) async throws -> SyncRunReport {
-        self.pairCode = pairCode
+        let sessionPairCode = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let ledgerStore = SyncLedgerStore()
         let source = SyncEngine.makeFullSyncSource()
@@ -620,54 +695,78 @@ public final class LANSyncService: SyncService {
         let deviceID = SyncInfra.deviceIdentity().deviceID
         let localDelta = source.collectChanges(deviceID: deviceID, clock: .shared, ledger: &ledger)
         let localRecords = Array(ledger.records.values)
-        let wireFrame = Self.wrapFramed(try encodeEncryptedFrame(localRecords))
+        let wireFrame = Self.wrapFramed(try encodeEncryptedFrame(localRecords, pairCode: sessionPairCode))
+        let cancelBridge = LANCancelBridge()
 
-        let replyChanges: [SyncChange] = try await withCheckedThrowingContinuation { continuation in
-            let queue = DispatchQueue(label: "com.lingxi.lan.peer.\(UUID().uuidString)")
-            let connection = NWConnection(to: endpoint, using: .tcp)
-            var finished = false
-            func finish(_ result: Result<[SyncChange], Error>) {
-                guard !finished else { return }
-                finished = true
-                connection.cancel()
-                continuation.resume(with: result)
-            }
-            let timeoutItem = DispatchWorkItem {
-                finish(.failure(CloudBackendError.serverError("连接局域网对端超时（\(displayLabel)），请确认对端已开启监听且在同一 Wi-Fi")))
-            }
-            queue.asyncAfter(deadline: .now() + 10, execute: timeoutItem)
+        let replyChanges: [SyncChange] = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let queue = DispatchQueue(label: "com.lingxi.lan.peer.\(UUID().uuidString)")
+                let connection = NWConnection(to: endpoint, using: .tcp)
+                let finishLock = NSLock()
+                var finished = false
+                var activeTimeout: DispatchWorkItem?
 
-            connection.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    connection.send(content: wireFrame, completion: .contentProcessed { sendErr in
-                        if let sendErr {
-                            timeoutItem.cancel()
-                            finish(.failure(CloudBackendError.serverError("局域网发送失败：\(sendErr.localizedDescription)")))
-                            return
-                        }
-                        Self.receiveFramed(connection) { replyData in
-                            timeoutItem.cancel()
-                            guard let self, let replyData else {
-                                finish(.failure(CloudBackendError.serverError("未收到对端回传帧（可能配对码不一致或对端已断开）")))
+                func finish(_ result: Result<[SyncChange], Error>) {
+                    finishLock.lock()
+                    if finished {
+                        finishLock.unlock()
+                        return
+                    }
+                    finished = true
+                    let work = activeTimeout
+                    activeTimeout = nil
+                    finishLock.unlock()
+                    work?.cancel()
+                    connection.stateUpdateHandler = nil
+                    connection.cancel()
+                    continuation.resume(with: result)
+                }
+
+                let scheduledTimeout = DispatchWorkItem {
+                    finish(.failure(CloudBackendError.serverError("连接局域网对端超时（\(displayLabel)），请确认对端已开启监听且在同一 Wi-Fi")))
+                }
+                finishLock.lock()
+                activeTimeout = scheduledTimeout
+                finishLock.unlock()
+
+                cancelBridge.bind {
+                    finish(.failure(CancellationError()))
+                }
+                queue.asyncAfter(deadline: .now() + 10, execute: scheduledTimeout)
+
+                connection.stateUpdateHandler = { [weak self] state in
+                    switch state {
+                    case .ready:
+                        connection.send(content: wireFrame, completion: .contentProcessed { sendErr in
+                            if let sendErr {
+                                finish(.failure(CloudBackendError.serverError("局域网发送失败：\(sendErr.localizedDescription)")))
                                 return
                             }
-                            do {
-                                let decoded = try self.decodeEncryptedFrame(replyData)
-                                finish(.success(decoded))
-                            } catch {
-                                finish(.failure(CloudBackendError.badRequest("对端加密帧解密失败，请核对两端 6 位配对码是否一致")))
+                            Self.receiveFramed(connection) { replyData in
+                                guard let self, let replyData else {
+                                    finish(.failure(CloudBackendError.serverError("未收到对端回传帧（可能配对码不一致或对端已断开）")))
+                                    return
+                                }
+                                do {
+                                    let decoded = try self.decodeEncryptedFrame(replyData, pairCode: sessionPairCode)
+                                    finish(.success(decoded))
+                                } catch {
+                                    finish(.failure(CloudBackendError.badRequest("对端加密帧解密失败，请核对两端 6 位配对码是否一致")))
+                                }
                             }
-                        }
-                    })
-                case .failed(let err):
-                    timeoutItem.cancel()
-                    finish(.failure(CloudBackendError.serverError("无法连接局域网对端：\(err.localizedDescription)")))
-                default:
-                    break
+                        })
+                    case .failed(let err):
+                        finish(.failure(CloudBackendError.serverError("无法连接局域网对端：\(err.localizedDescription)")))
+                    case .cancelled:
+                        finish(.failure(CancellationError()))
+                    default:
+                        break
+                    }
                 }
+                connection.start(queue: queue)
             }
-            connection.start(queue: queue)
+        } onCancel: {
+            cancelBridge.trigger()
         }
 
         let outcome = LWWMergeEngine.merge(local: localRecords, remote: replyChanges)
@@ -682,6 +781,8 @@ public final class LANSyncService: SyncService {
 
     @discardableResult
     public func applyToLocalBuffer(_ changes: [SyncChange]) -> [SyncConflict] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         var conflicts: [SyncConflict] = []
         for change in changes {
             var list = localVault[change.namespace.rawValue] ?? []
@@ -701,7 +802,10 @@ public final class LANSyncService: SyncService {
     }
 
     public func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage {
-        let list = (localVault[namespace.rawValue] ?? []).filter { $0.lamportTS > since }
+        stateLock.lock()
+        let snapshot = localVault[namespace.rawValue] ?? []
+        stateLock.unlock()
+        let list = snapshot.filter { $0.lamportTS > since }
         let maxTS = list.map(\.lamportTS).max() ?? since
         return SyncPage(changes: list, nextCursor: maxTS, hasMore: false)
     }

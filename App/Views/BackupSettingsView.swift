@@ -22,6 +22,7 @@ struct BackupSettingsView: View {
     @State private var isImporting = false
     @State private var pendingData: Data?
     @State private var pendingPayload: LingxiBackup.Payload?
+    @State private var pendingDryRun: LingxiBackup.BackupDryRunReport?
     @State private var pendingMeta: LingxiBackup.File?
     @State private var pendingFileName: String = ""
     @State private var importPassword = ""
@@ -126,10 +127,17 @@ struct BackupSettingsView: View {
             }
         }
         .alert("用这份备份覆盖当前数据？", isPresented: $showRestoreConfirm) {
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) {
+                pendingPayload = nil
+                pendingDryRun = nil
+            }
             Button("恢复并覆盖", role: .destructive) { performRestore() }
         } message: {
-            if let meta = pendingMeta {
+            if let report = pendingDryRun {
+                let sizeText = ByteCountFormatter.string(fromByteCount: Int64(report.totalBytes), countStyle: .file)
+                let lexiconNote = report.includesLexicon ? "含个人词库（SQLite 结构已校验）" : "不含个人词库"
+                Text("备份时间：\(Self.backupDateFormatter.string(from: report.createdAt))\n预检通过：\(report.fileCount) 份文件（\(sizeText)），\(lexiconNote)。确认后将覆盖当前全部设置、词库、剪贴板和统计数据，无法撤销。")
+            } else if let meta = pendingMeta {
                 Text("将用 \(Self.backupDateFormatter.string(from: meta.createdAt)) 的备份覆盖当前全部设置、词库、剪贴板和统计数据，无法撤销。建议先导出一份当前数据。")
             } else {
                 Text("当前全部设置、词库、剪贴板和统计数据会被覆盖，无法撤销。")
@@ -394,6 +402,7 @@ struct BackupSettingsView: View {
             importPassword = ""
             pendingData = data
             pendingPayload = nil
+            pendingDryRun = nil
             pendingMeta = meta
             pendingFileName = url.lastPathComponent
         } catch {
@@ -402,17 +411,19 @@ struct BackupSettingsView: View {
         }
     }
 
-    /// 恢复前先完整解密校验密码，通过后才弹覆盖确认，避免确认后才发现密码错误。
+    /// 恢复前先在后台线程执行单次解密 + SQLite/JSON 完整预检（dry-run），通过后才弹覆盖确认，避免确认后才发现密码错误或数据损坏。
     private func validatePassword() {
         guard let data = pendingData, !importPassword.isEmpty, !isValidating else { return }
+        let pwd = importPassword
         isValidating = true
         importError = nil
-        // 先让出一帧把「正在验证…」画出来，再做 PBKDF2 解密校验
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 50_000_000)
             do {
-                let payload = try LingxiBackup.decrypt(data: data, password: importPassword)
-                pendingPayload = payload
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try LingxiBackup.dryRunAndDecrypt(data: data, password: pwd)
+                }.value
+                pendingPayload = result.payload
+                pendingDryRun = result.report
                 showRestoreConfirm = true
             } catch {
                 importError = error.localizedDescription
@@ -439,6 +450,7 @@ struct BackupSettingsView: View {
     private func resetImportState() {
         pendingData = nil
         pendingPayload = nil
+        pendingDryRun = nil
         pendingMeta = nil
         pendingFileName = ""
         importPassword = ""

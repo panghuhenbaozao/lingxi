@@ -66,7 +66,7 @@ final class WebKitAudioCaptureEngine: NSObject, WKUIDelegate, WKNavigationDelega
         self.webView = wv
         self.isPageReady = false
 
-        let secureOrigin = URL(string: "https://lingxi-ime.pages.dev/")!
+        let secureOrigin = URL(string: "https://lingxi-ime.pages.dev/")
         wv.loadHTMLString(Self.captureHTML, baseURL: secureOrigin)
     }
 

@@ -556,9 +556,15 @@ final class AICognitiveMemoryDB {
         cachedPromptBlockAt = 0
     }
 
+    private func allowsCognitiveWrite(isIncognito: Bool? = nil) -> Bool {
+        let incognito = isIncognito ?? LingxiSettings.load().incognitoModeEnabled
+        return PrivacyGate.enforce(.learnWord, in: PrivacyContext(isFullAccess: true, isIncognito: incognito))
+    }
+
     // MARK: - 1. 写入打字行为观察（隐私安全聚合指标）
 
-    func recordTypingObservation(_ sample: TypingObservationSample, now: Date = Date()) {
+    func recordTypingObservation(_ sample: TypingObservationSample, now: Date = Date(), isIncognito: Bool? = nil) {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         guard sample.charsCommitted > 0 || sample.backspaceCount > 0 || !sample.fuzzyConfusionKey.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
@@ -625,7 +631,8 @@ final class AICognitiveMemoryDB {
 
     // MARK: - 2. 写入自学习词汇共鸣与 AI 交互反馈
 
-    func recordVocabLearning(word: String, pinyin: String = "", now: Date = Date()) {
+    func recordVocabLearning(word: String, pinyin: String = "", now: Date = Date(), isIncognito: Bool? = nil) {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (clean.count >= 2 || (clean.count == 1 && LexiconTSVParser.isHanWord(clean))),
               clean.count <= 16,
@@ -696,7 +703,8 @@ final class AICognitiveMemoryDB {
         invalidatePromptCacheUnsafe()
     }
 
-    func recordAIInteraction(featureTag: String, scene: String, outcome: String, deltaNote: String = "", now: Date = Date()) {
+    func recordAIInteraction(featureTag: String, scene: String, outcome: String, deltaNote: String = "", now: Date = Date(), isIncognito: Bool? = nil) {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         lock.lock()
         defer { lock.unlock() }
         openAndMigrateIfNeeded()
@@ -718,7 +726,8 @@ final class AICognitiveMemoryDB {
 
     // MARK: - 3. 长期认知记忆 CRUD（learned_memories）
 
-    func upsertMemory(_ fact: CognitiveMemoryFact) {
+    func upsertMemory(_ fact: CognitiveMemoryFact, isIncognito: Bool? = nil) {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         let cleanContent = fact.content.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanKey = fact.memoryKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanContent.isEmpty, !cleanKey.isEmpty else { return }
@@ -1108,7 +1117,8 @@ final class AICognitiveMemoryDB {
 
     // MARK: - 6. Obsidian 双链知识图谱记忆库 CRUD（vault_notes / vault_links / vault_evolution_log）
 
-    func upsertVaultNote(_ note: ObsidianVaultNote, extraLinks: [(toTitle: String, relation: String)] = []) {
+    func upsertVaultNote(_ note: ObsidianVaultNote, extraLinks: [(toTitle: String, relation: String)] = [], isIncognito: Bool? = nil) {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         let cleanTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSlug = Self.normalizeSlug(note.slug.isEmpty ? cleanTitle : note.slug)
         guard !cleanTitle.isEmpty, !cleanSlug.isEmpty else { return }
@@ -1400,7 +1410,8 @@ final class AICognitiveMemoryDB {
         return true
     }
 
-    func appendEvolutionLog(action: String, noteTitle: String, detail: String, source: String = "ai_llm") {
+    func appendEvolutionLog(action: String, noteTitle: String, detail: String, source: String = "ai_llm", isIncognito: Bool? = nil) {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         lock.lock()
         defer { lock.unlock() }
         openAndMigrateIfNeeded()

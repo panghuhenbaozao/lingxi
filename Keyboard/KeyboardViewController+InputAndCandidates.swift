@@ -1,0 +1,1169 @@
+import UIKit
+
+extension KeyboardViewController {
+    // MARK: - 拼音 / 英文 / 纠错处理核心
+
+    func handleCharacterInput(_ ch: String, literal: Bool = false) {
+        if let swipeCmd = KeyboardSwipeCommand.parse(ch) {
+            executeSwipeCommand(swipeCmd)
+            return
+        }
+        markUserKeystroke()
+        lastSpaceTapTime = 0
+        clearUndoBuffer()
+        lastSelectionUndo = nil
+
+        if isEnglishMode {
+            let converted = SmartPunctuation.convert(ch, style: settings.punctuationStyle,
+                beforeCursor: activeContextBeforeCursor, isEnglishMode: true, field: punctuationField,
+                literal: literal, openDoubleQuote: &openDoubleQuote, openSingleQuote: &openSingleQuote)
+            let styled = applyActiveStylishFont(converted)
+            insertFinalText(styled, checkPairing: true)
+            if ch.count == 1, let s = ch.unicodeScalars.first, CharacterSet.letters.contains(s),
+               settings.stylishFontID == StylishFontStyle.normal.rawValue {
+                englishComposing.append(ch)
+                recomputeEnglishSuggestions()
+            } else {
+                englishComposing = ""
+                updateIdleSuggestions()
+            }
+            if shiftState == .shifted {
+                shiftState = .lowercase
+                refreshCanvas()
+            }
+            return
+        }
+
+        // 双拼 / 五笔下使用大写 `V` 启动工具模式、大写 `U` 启动拆字与笔画反查模式（不与小写 v/u 键冲突）
+        if !isUsingT9Layout && settings.inputScheme != .quanpin && (ch == "V" || ch == "U") && rawComposing.isEmpty {
+            rawComposing = ch
+            recomputeCandidates()
+            return
+        }
+
+        // 若前一次是滑行输入生成的待选词，继续敲普通字母前先保持自然衔接
+        isLastInputFromGlide = false
+
+        // 微软 / 搜狗 / 紫光双拼：分号键 `;` 作为韵母 ing 参与组合
+        if !literal && !isUsingT9Layout && settings.inputScheme.usesSemicolonFinal && ch == ";" && !rawComposing.isEmpty &&
+            !SmartCandidateHelper.isVToolQuery(rawComposing, scheme: settings.inputScheme) {
+            rawComposing.append(";")
+            recomputeCandidates()
+            return
+        }
+
+        // 五笔 86 模式输入流（a-y 4码、四码唯一自动上屏、第5码顶字、空码重敲清空、z 临时拼音与反查）
+        if !isUsingT9Layout && settings.inputScheme.isWubi && !rawComposing.hasPrefix("V") && !rawComposing.hasPrefix("U") {
+            if ch.count == 1, let scalar = ch.unicodeScalars.first, scalar.isASCII, CharacterSet.letters.contains(scalar) {
+                let lower = ch.lowercased()
+                if rawComposing.hasPrefix("z") {
+                    rawComposing.append(lower)
+                    recomputeCandidates()
+                    return
+                }
+                if rawComposing.isEmpty && lower == "z" {
+                    rawComposing = "z"
+                    recomputeCandidates()
+                    return
+                }
+                if let firstChar = lower.first, firstChar >= "a" && firstChar <= "y" {
+                    if wubiEmptyCode {
+                        rawComposing = ""
+                        wubiEmptyCode = false
+                        wubiDisplayBuffer = nil
+                    } else if rawComposing.count >= 4 {
+                        // 第 5 码顶字：先把当前 4 码首候选上屏，再用新码开启下一字
+                        if let top = currentCandidates.first {
+                            commitCandidate(top)
+                        } else {
+                            clearAllComposing()
+                        }
+                    }
+                    rawComposing.append(lower)
+                    recomputeCandidates(allowWubiAutoCommit: true)
+                    return
+                }
+            }
+        }
+
+        // 中文模式下输入字母进入拼音/双拼/V工具组合
+        if ch.count == 1, let scalar = ch.unicodeScalars.first, CharacterSet.letters.contains(scalar) {
+            rawComposing.append(ch.lowercased())
+            recomputeCandidates()
+            return
+        }
+
+        if !rawComposing.isEmpty {
+            let isVToolHead = (settings.inputScheme == .quanpin && rawComposing.lowercased().hasPrefix("v"))
+                || (settings.inputScheme != .quanpin && rawComposing.hasPrefix("V"))
+            let isVToolBody = isVToolHead &&
+                rawComposing.dropFirst().allSatisfy { $0.isNumber || "+-*/%^().=".contains($0) }
+            if isDigitOrMath(ch),
+               (isVToolBody || rawComposing.allSatisfy({ $0.isNumber || "+-*/%^().=".contains($0) })) {
+                rawComposing.append(ch)
+                recomputeCandidates()
+                return
+            }
+            // 中英数零切换混输：全拼拼音串（>=2 字母）中直接敲数字（如 mingtian3dianjian -> 明天3点见）保持组合态
+            if settings.inputScheme == .quanpin && !isUsingT9Layout && ch.count == 1 && ch.allSatisfy(\.isNumber) && !isVToolHead && rawComposing.count >= 2 && rawComposing.contains(where: \.isLetter) {
+                rawComposing.append(ch)
+                recomputeCandidates()
+                return
+            }
+            if wubiEmptyCode {
+                clearAllComposing()
+            } else {
+                ensureCandidatesFreshBeforeCommit()
+                if let top = currentCandidates.first {
+                    commitCandidate(top)
+                } else {
+                    commitRawIfNeeded()
+                }
+            }
+        }
+
+        let finalPunct = SmartPunctuation.convert(
+            ch,
+            style: settings.punctuationStyle,
+            beforeCursor: activeContextBeforeCursor,
+            smartQuotePairing: settings.smartQuotePairing,
+            isEnglishMode: isEnglishMode,
+            field: punctuationField,
+            literal: literal,
+            openDoubleQuote: &openDoubleQuote,
+            openSingleQuote: &openSingleQuote
+        )
+        insertFinalText(finalPunct, checkPairing: true)
+        updateIdleSuggestions()
+    }
+
+    private func isDigitOrMath(_ s: String) -> Bool {
+        s.count == 1 && "0123456789+-*/%^().=".contains(s)
+    }
+
+    func handleSpaceTap() {
+        markUserKeystroke()
+        lastSelectionUndo = nil
+
+        if !isEnglishMode && !rawComposing.isEmpty {
+            let isBareVTool = (rawComposing.lowercased() == "v" && settings.inputScheme == .quanpin)
+                || (rawComposing == "V" && settings.inputScheme != .quanpin)
+            if isBareVTool, CustomWordStore.match(rawInput: rawComposing).isEmpty {
+                clearAllComposing()
+                switchToPanel(.clipboard)
+                return
+            }
+            if wubiEmptyCode {
+                clearAllComposing()
+                refreshUI()
+                return
+            }
+            ensureCandidatesFreshBeforeCommit()
+            if let top = currentCandidates.first {
+                commitCandidate(top)
+            } else {
+                commitRawIfNeeded()
+            }
+            return
+        }
+        englishComposing = ""
+        currentCandidates = []
+
+        if aiPromptDraft != nil {
+            insertFinalText(" ", checkPairing: false)
+            refreshUI()
+            return
+        }
+
+        if isTranslateMode {
+            // 实时翻译模式下按空格自然输入空格（不误断英文句子）；按回车「译·上屏」或点上方「上屏」提交译文
+            if !translateSourceBuffer.isEmpty {
+                insertFinalText(" ", checkPairing: false)
+                refreshUI()
+            }
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        if settings.doubleSpacePeriod,
+           now - lastSpaceTapTime < 0.55,
+           let replacement = SmartPunctuation.doubleSpaceReplacement(
+               beforeCursor: textDocumentProxy.documentContextBeforeInput,
+               style: settings.punctuationStyle, isEnglishMode: isEnglishMode, field: punctuationField) {
+            lastSpaceTapTime = 0
+            performEdit {
+                self.textDocumentProxy.deleteBackward()
+                self.textDocumentProxy.insertText(replacement)
+            }
+            invalidateHostContextSnapshot()
+            refreshUI()
+            return
+        }
+        lastSpaceTapTime = now
+        insertFinalText(" ", checkPairing: false)
+        refreshUI()
+    }
+
+    func handleReturnTap() {
+        let now = CACurrentMediaTime()
+        lastUserKeystrokeTime = now
+        lastSpaceTapTime = 0
+        lastSelectionUndo = nil
+
+        if aiPromptDraft != nil && rawComposing.isEmpty {
+            handleToolbarAction(.sendAIPrompt)
+            return
+        }
+        if !isEnglishMode && !rawComposing.isEmpty {
+            commitRawIfNeeded()
+            return
+        }
+        if isTranslateMode && !translateSourceBuffer.isEmpty {
+            if !translatePreviewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                commitTranslatedOutput()
+            } else {
+                triggerTranslation(immediately: true)
+            }
+            return
+        }
+
+        // 先快照 AI 润色差异，避免在发送临界路径上做磁盘 I/O 阻塞 "\n" 投递
+        let aiOrigSnapshot = lastAIInsertedText
+        let beforeSnapshot = (aiOrigSnapshot != nil)
+            ? textDocumentProxy.documentContextBeforeInput?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+
+        // 发送前彻底清净残留状态，并记录 lastReturnTapTime 供 textDidChange 防吞字保护窗使用
+        lastReturnTapTime = now
+        lastAIInsertedText = nil
+        englishComposing = ""
+        lastCommittedWord = nil
+        currentCandidates = []
+        isCandidatesExpanded = false
+        pendingPhraseSegments.removeAll()
+        openDoubleQuote = false
+        openSingleQuote = false
+        clearMarkedTextIfNeeded()
+
+        // 回车 / 发送键永远直接投递给宿主输入框（微信发送、Safari 搜索、备忘录换行），绝不允许被翻译框或草稿拦截吞掉！
+        performEdit {
+            self.textDocumentProxy.insertText("\n")
+        }
+        invalidateHostContextSnapshot()
+        refreshUI()
+        autoCapitalizeIfNeeded()
+
+        if !settings.incognitoModeEnabled, !isSecureField,
+           let aiOrig = aiOrigSnapshot,
+           let finalBefore = beforeSnapshot,
+           !finalBefore.isEmpty, finalBefore != aiOrig, finalBefore.count <= 400 {
+            DispatchQueue.global(qos: .utility).async {
+                var cfg = AIConfig.load()
+                guard cfg.autoDiffLearnEnabled else { return }
+                AIAutoInsightService.learnFromUserEditDiff(aiOriginal: aiOrig, userFinal: finalBefore, into: &cfg.styleDNA)
+                cfg.save()
+            }
+        }
+    }
+
+    func performBackspace(isRepeat: Bool = false) {
+        markUserKeystroke()
+        lastSpaceTapTime = 0
+        if !rawComposing.isEmpty {
+            lastSelectionUndo = nil
+            // 若刚刚是滑行输入生成的整词，按一次退格直接清空整段滑行拼音（Gboard / 微信输入法同款手感）
+            if isLastInputFromGlide {
+                isLastInputFromGlide = false
+                clearAllComposing()
+                refreshUI()
+                return
+            }
+            rawComposing.removeLast()
+            // 若 T9 锁定音节已超过剩余数字长度，回退最后一个锁
+            let lockedDigits = lockedT9Syllables.reduce(0) { $0 + PinyinSegmenter.t9Code(for: $1).count }
+            if lockedDigits > rawComposing.replacingOccurrences(of: "'", with: "").count, !lockedT9Syllables.isEmpty {
+                lockedT9Syllables.removeLast()
+            }
+            if rawComposing.isEmpty {
+                clearAllComposing()
+                refreshUI()
+            } else {
+                recomputeCandidates()
+            }
+            return
+        }
+
+        // 已上屏后按 ⌫：绝不把旧拼音重新拉回屏幕（避免“打出去的字还在、拼音又回来了”的干扰体验）。
+        // 仅在静默后台撤回刚刚误学的词频记录，然后直接执行标准单字符退格删除。
+        if !isRepeat, let selUndo = lastSelectionUndo, !selUndo.isExpired {
+            lastSelectionUndo = nil
+            habitBuffer.undoLearnCount += 1
+            TypingStatsStore.shared.recordQuickUndo(context: typingStatsContext())
+            if let rec = selUndo.learnRecord {
+                engine?.userLexicon.undoLearn(rec)
+                learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
+            }
+            if let extra = selUndo.extraLearnRecord {
+                engine?.userLexicon.undoLearn(extra)
+                learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
+            }
+            if selUndo.learnRecord != nil || selUndo.extraLearnRecord != nil {
+                invalidateEngineAndCandidateCaches()
+            }
+        }
+        lastSelectionUndo = nil
+
+        if let draft = aiPromptDraft {
+            if !draft.isEmpty {
+                aiPromptDraft = String(draft.dropLast())
+            }
+            refreshUI()
+            return
+        }
+
+        if isTranslateMode && !translateSourceBuffer.isEmpty {
+            translateSourceBuffer.removeLast()
+            if translateSourceBuffer.isEmpty {
+                cancelLiveTranslation()
+                translatePreviewText = ""
+                translateErrorText = nil
+                refreshToolbar()
+            } else {
+                scheduleLiveTranslation(for: translateSourceBuffer)
+            }
+            return
+        }
+
+        if !englishComposing.isEmpty {
+            englishComposing.removeLast()
+            recomputeEnglishSuggestions()
+        }
+        pendingPhraseSegments.removeAll()
+        lastCommittedWord = nil
+        clearMarkedTextIfNeeded()
+        if allowsPersonalLearning { habitBuffer.deleteCount += 1 }
+        TypingStatsStore.shared.recordDelete(count: 1, context: typingStatsContext())
+        performEdit {
+            // 成对括号智能退格连删：先用本地快照检查前字是否为左括号/左引号，仅命中时才发 XPC 查右字，
+            // 将普通退格的跨进程 XPC 次数降低 95% 以上！
+            let cachedLeft: Character? = self.hostSnapshot.isValid
+                ? self.hostSnapshot.beforeInput?.last
+                : self.textDocumentProxy.documentContextBeforeInput?.last
+            if !isRepeat,
+               self.settings.autoPairPunctuation,
+               let left = cachedLeft,
+               "([{（「『《“‘\"'".contains(left),
+               let right = self.textDocumentProxy.documentContextAfterInput?.first,
+               PairedBracketHelper.isMatchingPair(left: left, right: right) {
+                self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1)
+                self.textDocumentProxy.deleteBackward()
+                self.textDocumentProxy.deleteBackward()
+            } else {
+                self.textDocumentProxy.deleteBackward()
+            }
+        }
+        if hostSnapshot.isValid, let cur = hostSnapshot.beforeInput, !cur.isEmpty {
+            hostSnapshot.beforeInput = String(cur.dropLast())
+            hostSnapshot.selectedText = nil
+        } else {
+            invalidateHostContextSnapshot()
+        }
+        if englishComposing.isEmpty && !currentCandidates.isEmpty {
+            currentCandidates = []
+            refreshToolbar()
+        }
+        autoCapitalizeIfNeeded()
+    }
+
+    func performSwipeDelete() {
+        lastSelectionUndo = nil
+
+        if !rawComposing.isEmpty {
+            let cleared = rawComposing
+            clearAllComposing()
+            setUndoBuffer(text: cleared, wasComposing: true)
+            refreshUI()
+            return
+        }
+
+        if let draft = aiPromptDraft, !draft.isEmpty {
+            setUndoBuffer(text: draft, wasComposing: false)
+            aiPromptDraft = ""
+            refreshToolbar()
+            return
+        }
+
+        if isTranslateMode && !translateSourceBuffer.isEmpty {
+            setUndoBuffer(text: translateSourceBuffer, wasComposing: false)
+            cancelLiveTranslation()
+            translateSourceBuffer = ""
+            translatePreviewText = ""
+            translateErrorText = nil
+            refreshToolbar()
+            return
+        }
+
+        englishComposing = ""
+        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else { return }
+        let boundaries: Set<Character> = ["\n", "。", "，", "？", "！", ".", ",", "?", "!", " "]
+        var count = 0
+        var deletedReversed: [Character] = []
+        for ch in before.reversed() {
+            if count > 0 && boundaries.contains(ch) { break }
+            deletedReversed.append(ch)
+            count += 1
+            if count >= 16 { break }
+        }
+        let deleted = String(deletedReversed.reversed())
+        TypingStatsStore.shared.recordDelete(count: count, context: typingStatsContext())
+        performEdit {
+            for _ in 0..<count {
+                self.textDocumentProxy.deleteBackward()
+            }
+        }
+        setUndoBuffer(text: deleted, wasComposing: false)
+        refreshToolbar()
+    }
+
+    func clearAllComposing(clearMarkedInHost: Bool = true) {
+        candidateComputeTask?.cancel()
+        candidateComputeTask = nil
+        candidateGeneration &+= 1
+        if clearMarkedInHost {
+            clearMarkedTextIfNeeded()
+        }
+        composition.clearComposing()
+    }
+
+    private func clearMarkedTextIfNeeded() {
+        guard hasActiveMarkedText else { return }
+        hasActiveMarkedText = false
+        activeMarkedTextLength = 0
+        performEdit {
+            self.textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+            self.textDocumentProxy.unmarkText()
+        }
+    }
+
+    private func recomputeEnglishSuggestions() {
+        guard !englishComposing.isEmpty else {
+            updateIdleSuggestions()
+            return
+        }
+        let kbType = cachedKeyboardType
+        let contextBefore = activeContextBeforeCursor
+        var cands = SmartCandidateHelper.contextCompletions(
+            beforeCursor: contextBefore,
+            isEmailField: kbType == .emailAddress,
+            isURLField: kbType == .URL || kbType == .webSearch,
+            englishPrefix: englishComposing
+        )
+        var seen = Set(cands.map(\.word))
+        if let engine {
+            for (idx, w) in engine.queryEnglish(prefix: englishComposing, limit: 8).enumerated()
+            where seen.insert(w).inserted {
+                cands.append(PinyinCandidate(
+                    word: w,
+                    py: "",
+                    lp: Double(-idx),
+                    consumed: englishComposing.count,
+                    isExact: false,
+                    source: .englishDirect
+                ))
+            }
+        }
+        currentCandidates = cands
+        if isCandidatesExpanded {
+            mountSubpanelIfNeeded(expandedCandidates)
+            expandedCandidates.update(candidates: currentCandidates)
+        }
+        refreshToolbar()
+    }
+
+    func ensureCandidatesFreshBeforeCommit() {
+        guard candidateComputeTask != nil, !rawComposing.isEmpty else { return }
+        recomputeCandidates(allowWubiAutoCommit: false, forceSynchronous: true)
+    }
+
+    private func invalidateEngineAndCandidateCaches() {
+        engine?.invalidateCache()
+        if let candidateService {
+            Task { await candidateService.invalidateCache() }
+        }
+    }
+
+    func recomputeCandidates(allowWubiAutoCommit: Bool = false, forceSynchronous: Bool = false) {
+        let perfToken = Perf.begin("candidate.compute")
+        defer { Perf.end(perfToken) }
+        candidateComputeTask?.cancel()
+        candidateComputeTask = nil
+        candidateGeneration &+= 1
+
+        // 每次输入或退格重算候选时，必须退出音节局部回改态，避免旧句缓存污染新候选选词
+        editingSyllableIndex = nil
+        savedSentenceCandidatesBeforeEdit = []
+        guard !rawComposing.isEmpty else {
+            wubiEmptyCode = false
+            wubiDisplayBuffer = nil
+            uModeDisplayBuffer = nil
+            updateIdleSuggestions()
+            return
+        }
+        guard let engine else {
+            currentTokens = []
+            currentCorrectedHint = nil
+            wubiEmptyCode = false
+            wubiDisplayBuffer = nil
+            uModeDisplayBuffer = nil
+            currentCandidates = [PinyinCandidate(word: rawComposing, py: "", lp: 0, consumed: rawComposing.count, isExact: false, source: .englishDirect)]
+            refreshUI()
+            return
+        }
+
+        let contextBefore = activeContextBeforeCursor
+        var merged: [PinyinCandidate]
+        wubiEmptyCode = false
+        wubiDisplayBuffer = nil
+        uModeDisplayBuffer = nil
+
+        if !isUsingT9Layout && SmartCandidateHelper.isUToolQuery(rawComposing, scheme: settings.inputScheme) {
+            let uRes = engine.queryUMode(raw: rawComposing, limit: 36)
+            currentTokens = []
+            currentCorrectedHint = nil
+            uModeDisplayBuffer = uRes.displayBuffer
+            merged = uRes.candidates
+            let hadUModeHits = !merged.isEmpty
+            // 修复「点 u 不显示字母 / 输 u 开头英文无候选」Bug：
+            // 始终保留原文与英文前缀直出候选（如 u / ui / url / user / update），同时完整保留拆字/笔画命中置顶！
+            var seenU = Set(merged.map(\.word))
+            if seenU.insert(rawComposing).inserted {
+                merged.insert(
+                    PinyinCandidate(
+                        word: rawComposing,
+                        py: "",
+                        lp: hadUModeHits ? -5.0 : 0.0,
+                        consumed: rawComposing.count,
+                        isExact: true,
+                        source: .englishDirect
+                    ),
+                    at: hadUModeHits ? min(1, merged.count) : 0
+                )
+            }
+            if settings.smartEnglishCandidate {
+                for (idx, ew) in engine.queryEnglish(prefix: rawComposing, limit: 6).enumerated()
+                where seenU.insert(ew).inserted {
+                    merged.append(PinyinCandidate(
+                        word: ew,
+                        py: "",
+                        lp: -2.0 - Double(idx) * 0.1,
+                        consumed: rawComposing.count,
+                        isExact: ew.lowercased() == rawComposing.lowercased(),
+                        source: .englishDirect
+                    ))
+                }
+            }
+        } else if isUsingT9Layout {
+            if !forceSynchronous, rawComposing.count >= 8, let service = candidateService {
+                let expectedGen = candidateGeneration
+                let rawSnap = rawComposing
+                let settingsSnap = settings
+                let lockedSnap = lockedT9Syllables
+                let req = CandidateRequest(
+                    raw: rawSnap,
+                    scheme: settingsSnap.inputScheme,
+                    isT9: true,
+                    lockedT9Syllables: lockedSnap,
+                    contextBeforeCursor: contextBefore,
+                    settings: settingsSnap,
+                    limit: 128
+                )
+                candidateComputeTask = Task { [weak self] in
+                    let res = await service.compute(req, generation: expectedGen)
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.candidateGeneration == expectedGen,
+                              self.rawComposing == rawSnap,
+                              self.isUsingT9Layout,
+                              self.lockedT9Syllables == lockedSnap,
+                              self.settings.inputScheme == settingsSnap.inputScheme else {
+                            return
+                        }
+                        self.candidateComputeTask = nil
+                        guard let res else { return }
+                        self.currentTokens = res.tokens
+                        self.t9LeftSyllables = res.leftSyllables
+                        self.currentCorrectedHint = nil
+                        let asyncMerged = self.mergeT9EmojiExtras(into: res.candidates, raw: rawSnap, settings: settingsSnap)
+                        self.applyCandidateResult(asyncMerged, settings: settingsSnap)
+                    }
+                }
+                syncInlineMarkedTextIfEnabled()
+                refreshToolbar()
+                return
+            }
+
+            let res = engine.queryT9(
+                digits: rawComposing,
+                lockedSyllables: lockedT9Syllables,
+                settings: settings,
+                contextBeforeCursor: contextBefore
+            )
+            currentTokens = res.tokens
+            t9LeftSyllables = res.leftSyllables
+            currentCorrectedHint = nil
+            merged = mergeT9EmojiExtras(into: res.candidates, raw: rawComposing, settings: settings)
+        } else if settings.inputScheme.isWubi && !rawComposing.hasPrefix("V") {
+            let res = engine.queryWubi(
+                raw: rawComposing,
+                settings: settings,
+                contextBeforeCursor: contextBefore,
+                limit: 36
+            )
+            currentTokens = []
+            currentCorrectedHint = nil
+            wubiEmptyCode = res.isEmptyCode
+            wubiDisplayBuffer = res.displayBuffer
+            merged = res.candidates
+
+            if allowWubiAutoCommit && res.isUnique4 && settings.wubiAutoCommitUnique4, let only = merged.first {
+                currentCandidates = merged
+                commitCandidate(only)
+                return
+            }
+
+            // 五笔下同样支持自定义短语与首位候选 Emoji 推荐
+            if !res.isTempPinyin {
+                let customMatches = CustomWordStore.match(rawInput: rawComposing)
+                for (idx, entry) in customMatches.enumerated() {
+                    let cand = PinyinCandidate(word: entry.expandedWord, py: "", lp: 15.0 - Double(idx) * 0.1, consumed: rawComposing.count, isExact: true, source: .smartHelper)
+                    if !merged.contains(where: { $0.word == cand.word }) {
+                        merged.insert(cand, at: idx)
+                    }
+                }
+            }
+            if settings.emojiSuggestionEnabled, let topWord = merged.first?.word {
+                var existing = Set(merged.map(\.word))
+                var insertAt = min(4, merged.count)
+                for rec in EmojiCatalog.recommendForTopCandidate(topWord) where existing.insert(rec.word).inserted {
+                    merged.insert(
+                        PinyinCandidate(word: rec.word, py: "", lp: -4.0, consumed: rawComposing.count, isExact: false, source: .smartHelper),
+                        at: min(insertAt, merged.count)
+                    )
+                    insertAt += 1
+                }
+            }
+        } else {
+            let isVTool = SmartCandidateHelper.isVToolQuery(rawComposing, scheme: settings.inputScheme)
+            if !isVTool, !forceSynchronous, rawComposing.count >= 8, let service = candidateService {
+                let expectedGen = candidateGeneration
+                let rawSnap = rawComposing
+                let settingsSnap = settings
+                let req = CandidateRequest(
+                    raw: rawSnap,
+                    scheme: settingsSnap.inputScheme,
+                    isT9: false,
+                    lockedT9Syllables: [],
+                    contextBeforeCursor: contextBefore,
+                    settings: settingsSnap,
+                    limit: 40
+                )
+                candidateComputeTask = Task { [weak self] in
+                    let res = await service.compute(req, generation: expectedGen)
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              !Task.isCancelled,
+                              self.candidateGeneration == expectedGen,
+                              self.rawComposing == rawSnap,
+                              !self.isUsingT9Layout,
+                              self.settings.inputScheme == settingsSnap.inputScheme else {
+                            return
+                        }
+                        self.candidateComputeTask = nil
+                        guard let res else { return }
+                        self.currentTokens = res.tokens
+                        self.currentCorrectedHint = res.correctedHint
+                        let asyncMerged = self.mergePinyinExtras(
+                            base: res.candidates,
+                            raw: rawSnap,
+                            isVTool: false,
+                            settings: settingsSnap,
+                            engine: engine
+                        )
+                        self.applyCandidateResult(asyncMerged, settings: settingsSnap)
+                    }
+                }
+                syncInlineMarkedTextIfEnabled()
+                refreshToolbar()
+                return
+            }
+
+            let baseCandidates: [PinyinCandidate]
+            if isVTool {
+                currentTokens = []
+                currentCorrectedHint = nil
+                baseCandidates = []
+            } else {
+                let res = engine.query(raw: rawComposing, settings: settings, contextBeforeCursor: contextBefore)
+                currentTokens = res.tokens
+                currentCorrectedHint = res.correctedHint
+                baseCandidates = res.candidates
+            }
+            merged = mergePinyinExtras(
+                base: baseCandidates,
+                raw: rawComposing,
+                isVTool: isVTool,
+                settings: settings,
+                engine: engine
+            )
+        }
+
+        applyCandidateResult(merged, settings: settings)
+    }
+
+    private func mergeT9EmojiExtras(into candidates: [PinyinCandidate], raw: String, settings: LingxiSettings) -> [PinyinCandidate] {
+        var merged = candidates
+        // 九宫格 Emoji 推荐温和排在第 5 位（index 4），绝不挤占前 4 个核心中文候选词位！
+        if settings.emojiSuggestionEnabled, let topWord = merged.first?.word {
+            var existing = Set(merged.map(\.word))
+            var insertAt = min(4, merged.count)
+            for rec in EmojiCatalog.recommendForTopCandidate(topWord) where existing.insert(rec.word).inserted {
+                merged.insert(
+                    PinyinCandidate(word: rec.word, py: "", lp: -4.0, consumed: raw.count, isExact: false, source: .smartHelper),
+                    at: min(insertAt, merged.count)
+                )
+                insertAt += 1
+            }
+        }
+        return merged
+    }
+
+    private func mergePinyinExtras(
+        base: [PinyinCandidate],
+        raw: String,
+        isVTool: Bool,
+        settings: LingxiSettings,
+        engine: PinyinEngine
+    ) -> [PinyinCandidate] {
+        var merged = base
+        let enWords = (settings.smartEnglishCandidate && !isVTool) ? engine.queryEnglish(prefix: raw, limit: 4) : []
+        let helperCands = SmartCandidateHelper.extraCandidates(
+            forRawInput: raw,
+            settings: settings,
+            consumedLength: raw.count,
+            englishWords: enWords,
+            topChineseWord: merged.first?.word
+        )
+        var existingWords = Set(merged.map(\.word))
+        var frontInsertIndex = 0
+        // 保护前 4 个核心中文候选词位不被表情/日期打乱，体验看齐微信输入法
+        var emojiInsertIndex = min(4, merged.count)
+        for hc in helperCands where existingWords.insert(hc.word).inserted {
+            if hc.source == .smartHelper && hc.lp > 0 {
+                merged.insert(hc, at: frontInsertIndex)
+                frontInsertIndex += 1
+                emojiInsertIndex = min(frontInsertIndex + 4, merged.count)
+            } else if hc.source == .smartHelper {
+                let idx = min(emojiInsertIndex, merged.count)
+                merged.insert(hc, at: idx)
+                emojiInsertIndex += 1
+            } else {
+                merged.append(hc)
+            }
+        }
+
+        let isBareVTool = (raw.lowercased() == "v" && settings.inputScheme == .quanpin)
+            || (raw == "V" && settings.inputScheme != .quanpin)
+        if isBareVTool && frontInsertIndex == 0 {
+            let toolboxHint = PinyinCandidate(
+                word: "🧰 打开百宝箱（空格）",
+                py: "",
+                lp: 20.0,
+                consumed: 1,
+                isExact: true,
+                source: .smartHelper
+            )
+            merged.insert(toolboxHint, at: 0)
+        }
+        return merged
+    }
+
+    private func applyCandidateResult(_ candidates: [PinyinCandidate], settings: LingxiSettings) {
+        let finalList: [PinyinCandidate]
+        // 若开启繁体中文输出，保持英文/数字/符号不变，对中文候选实时转为繁体（保留五笔编码提示）
+        if settings.traditionalChineseEnabled {
+            finalList = candidates.map { c in
+                let converted = (c.source == .englishDirect) ? c.word : ChineseScriptConverter.toTraditional(c.word, variant: settings.traditionalVariant)
+                return PinyinCandidate(
+                    word: converted,
+                    py: c.py,
+                    lp: c.lp,
+                    consumed: c.consumed,
+                    isExact: c.isExact,
+                    source: c.source,
+                    codeHint: c.codeHint
+                )
+            }
+        } else {
+            finalList = candidates
+        }
+
+        currentCandidates = finalList
+        // 关键零延迟优化：折叠态绝不重建隐藏的展开网格（此前每按一键都在后台重排上百个隐藏按钮！）
+        syncExpandedCandidatesIfVisible()
+        syncInlineMarkedTextIfEnabled()
+        refreshUI()
+    }
+
+    func syncExpandedCandidatesIfVisible() {
+        guard isCandidatesExpanded else { return }
+        mountSubpanelIfNeeded(expandedCandidates)
+        let sylLabels: [String] = currentTokens.count >= 2
+            ? currentTokens.map { $0.lockedSyllable ?? $0.text }
+            : []
+        expandedCandidates.update(
+            candidates: currentCandidates,
+            syllables: sylLabels,
+            activeSyllableIndex: editingSyllableIndex
+        )
+    }
+
+    private func syncInlineMarkedTextIfEnabled() {
+        guard settings.inlineComposingEnabled, aiPromptDraft == nil, !isTranslateMode, !isEnglishMode else {
+            clearMarkedTextIfNeeded()
+            return
+        }
+        let marked: String
+        if candidateComputeTask != nil {
+            marked = rawComposing
+        } else {
+            marked = currentCorrectedHint ?? (currentTokens.isEmpty ? rawComposing : PinyinSegmenter.displayPinyin(for: currentTokens))
+        }
+        guard !marked.isEmpty else {
+            clearMarkedTextIfNeeded()
+            return
+        }
+        hasActiveMarkedText = true
+        activeMarkedTextLength = marked.count
+        performEdit {
+            self.textDocumentProxy.setMarkedText(marked, selectedRange: NSRange(location: marked.utf16.count, length: 0))
+        }
+    }
+
+    func selectCandidate(at index: Int) {
+        guard currentCandidates.indices.contains(index) else { return }
+        markUserKeystroke()
+        lastSpaceTapTime = 0
+        // 选词反馈：一次按键级震动 + 一声音效即可，不再叠加 triggerCursorTick（双震会粘连）。
+        feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
+        feedback.triggerCursorSound(settings: settings)
+        clearUndoBuffer()
+        let cand = currentCandidates[index]
+        if rawComposing.count >= 2 && VModeToolEngine.isPasswordQuery(String(rawComposing.dropFirst())) {
+            skipNextDraftCapture = true
+        }
+        speakSelectedCandidateIfEnabled(cand.word)
+
+        // 点击拼音条音节「免退格局部换字」：把选中的同音单字直接拼回整句第 idx 位并恢复整句首位！
+        if let editIdx = editingSyllableIndex, !savedSentenceCandidatesBeforeEdit.isEmpty {
+            let baseList = savedSentenceCandidatesBeforeEdit
+            editingSyllableIndex = nil
+            savedSentenceCandidatesBeforeEdit = []
+            if let baseSent = baseList.first {
+                var chars = Array(baseSent.word)
+                if editIdx >= 0 && editIdx < chars.count, let newCh = cand.word.first {
+                    chars[editIdx] = newCh
+                    let patchedWord = String(chars)
+                    let patchedCand = PinyinCandidate(
+                        word: patchedWord,
+                        py: baseSent.py,
+                        lp: baseSent.lp + 2.0,
+                        consumed: baseSent.consumed,
+                        isExact: true,
+                        source: baseSent.source
+                    )
+                    var merged = [patchedCand] + baseList.filter { $0.word != patchedWord }
+                    if merged.isEmpty { merged = [patchedCand] }
+                    currentCandidates = merged
+                    isCandidatesExpanded = false
+                    refreshUI()
+                    return
+                }
+            }
+        }
+
+        // 英文模式下点选补全词或滑行替换词，替换掉已输入的前缀或刚滑行上屏的词
+        if isEnglishMode && cand.source == .englishDirect {
+            let expectedPrefix: String
+            if !englishComposing.isEmpty {
+                expectedPrefix = englishComposing
+            } else if let glideUndo = lastSelectionUndo, glideUndo.rawComposing.isEmpty, !glideUndo.committedText.isEmpty {
+                expectedPrefix = glideUndo.committedText
+            } else {
+                expectedPrefix = ""
+            }
+            if !expectedPrefix.isEmpty {
+                let prevWord = lastSelectionUndo?.prevLastCommittedWord
+                englishComposing = ""
+                currentCandidates = []
+                let kbType = textDocumentProxy.keyboardType ?? .default
+                let suppressSpace = (kbType == .emailAddress || kbType == .URL || kbType == .webSearch || cand.word.contains("."))
+                let trailing = suppressSpace ? "" : " "
+                let replacement = cand.word + trailing
+                if aiPromptDraft != nil {
+                    var d = aiPromptDraft ?? ""
+                    let del = InputStabilityGuard.safeEnglishReplacementDeleteLength(expectedPrefix: expectedPrefix, documentBeforeInput: d)
+                    if del > 0 { d.removeLast(del) }
+                    aiPromptDraft = d + replacement
+                    refreshUI()
+                } else if isTranslateMode {
+                    let del = InputStabilityGuard.safeEnglishReplacementDeleteLength(expectedPrefix: expectedPrefix, documentBeforeInput: translateSourceBuffer)
+                    if del > 0 { translateSourceBuffer.removeLast(del) }
+                    appendToTranslateSource(replacement)
+                } else {
+                    let safeDeleteLen = InputStabilityGuard.safeEnglishReplacementDeleteLength(
+                        expectedPrefix: expectedPrefix,
+                        documentBeforeInput: textDocumentProxy.documentContextBeforeInput
+                    )
+                    performEdit {
+                        for _ in 0..<safeDeleteLen {
+                            self.textDocumentProxy.deleteBackward()
+                        }
+                        self.textDocumentProxy.insertText(replacement)
+                    }
+                    invalidateHostContextSnapshot()
+                    let netChars = max(0, replacement.count - safeDeleteLen)
+                    if netChars > 0 {
+                        TypingStatsStore.shared.recordCommit(text: String(replacement.suffix(netChars)), context: typingStatsContext())
+                    }
+                    lastSelectionUndo = SelectionUndoRecord(
+                        committedText: replacement,
+                        rawComposing: "",
+                        prevLastCommittedWord: prevWord,
+                        inTranslateBuffer: false,
+                        learnRecord: nil,
+                        extraLearnRecord: nil
+                    )
+                    refreshToolbar()
+                }
+                return
+            }
+        }
+
+        commitCandidate(cand, candidateRank: index)
+    }
+
+    func commitCandidate(_ cand: PinyinCandidate, candidateRank: Int? = 0) {
+        isCandidatesExpanded = false
+        editingSyllableIndex = nil
+        savedSentenceCandidatesBeforeEdit = []
+        clearUndoBuffer()
+        let isBareVTool = (rawComposing.lowercased() == "v" && settings.inputScheme == .quanpin)
+            || (rawComposing == "V" && settings.inputScheme != .quanpin)
+        if cand.source == .smartHelper && isBareVTool && cand.word.contains("百宝箱") {
+            clearAllComposing()
+            switchToPanel(.clipboard)
+            return
+        }
+        if let rank = candidateRank, cand.source != .smartHelper {
+            TypingStatsStore.shared.recordCandidateRank(rank, context: typingStatsContext())
+        }
+
+        let prevRaw = rawComposing
+        let wasInTranslate = isTranslateMode
+        let prevWord = lastCommittedWord
+        let outputWord = (settings.traditionalChineseEnabled && cand.source != .englishDirect)
+            ? ChineseScriptConverter.toTraditional(cand.word, variant: settings.traditionalVariant)
+            : cand.word
+        // 关键防吞字优化：当直接上屏到宿主输入框时，绝不先发 setMarkedText("") + unmarkText() 再 insertText（3次异步XPC易丢字），
+        // 而是由 insertText 单次原子替换并取消 markedText；仅重定向到 AI 草稿/翻译框时才单独清理宿主 markedText。
+        let replacingMarkedLen: Int
+        if aiPromptDraft == nil && !isTranslateMode {
+            replacingMarkedLen = hasActiveMarkedText ? activeMarkedTextLength : 0
+            hasActiveMarkedText = false
+            activeMarkedTextLength = 0
+        } else {
+            replacingMarkedLen = 0
+            clearMarkedTextIfNeeded()
+        }
+        if isLastInputFromGlide {
+            TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
+            if allowsPersonalLearning { habitBuffer.glideWords += 1 }
+        }
+        if currentCorrectedHint != nil {
+            TypingStatsStore.shared.recordCorrection(context: typingStatsContext())
+            if allowsPersonalLearning { habitBuffer.typoCorrectedCount += 1 }
+        }
+        if allowsPersonalLearning && settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
+            let detected = TypingHabitTracker.detectPinyinConfusions(rawInput: prevRaw, resolvedPinyin: cand.py)
+            habitBuffer.recordConfusions(detected)
+        }
+        let actualInserted = insertFinalText(outputWord, checkPairing: false, replacingMarkedLength: replacingMarkedLen)
+
+        // 若用户选择了带 Emoji 的推荐候选（如「今天好开心😊」或独立「😊」），同步记入 RecentEmojiStore
+        if cand.source == .smartHelper {
+            if isBareVTool || rawComposing.lowercased().hasPrefix("v") {
+                habitBuffer.vModeCount += 1
+            }
+            for scalar in cand.word.unicodeScalars where scalar.properties.isEmojiPresentation {
+                if !settings.incognitoModeEnabled && !isSecureField {
+                    RecentEmojiStore.record(String(scalar))
+                }
+                habitBuffer.emojiPickCount += 1
+                break
+            }
+        }
+
+        var learnedRecord: UserLearnRecord?
+        var combinedLearnRecord: UserLearnRecord?
+        let allowPrivacyLearning = allowsPersonalLearning
+        if allowPrivacyLearning && cand.source != .wubi, !cand.py.isEmpty {
+            let recordBigram = settings.bigramPredictionEnabled && prevWord != nil && (rawComposing.isEmpty || pendingPhraseSegments.isEmpty)
+            let prevForRecord = recordBigram ? prevWord : nil
+            learnedRecord = engine?.userLexicon.learn(word: cand.word, py: cand.py, prevWord: prevForRecord)
+            if let prevForRecord {
+                engine?.userLexicon.learnBigram(prev: prevForRecord, next: cand.word)
+            }
+            if learnedRecord != nil {
+                invalidateEngineAndCandidateCaches()
+                let learnedWord = cand.word
+                let learnedPy = cand.py
+                learningQueue.async {
+                    AICognitiveMemoryDB.shared.recordVocabLearning(word: learnedWord, pinyin: learnedPy)
+                }
+            }
+            pendingPhraseSegments.append((cand.word, cand.py))
+        }
+        lastCommittedWord = cand.word
+
+        let consumed = min(cand.consumed, rawComposing.count)
+        if consumed > 0 && consumed < rawComposing.count {
+            lastSelectionUndo = nil
+            rawComposing.removeFirst(consumed)
+            if rawComposing.hasPrefix("'") { rawComposing.removeFirst() }
+            lockedT9Syllables.removeAll()
+            recomputeCandidates()
+        } else {
+            candidateComputeTask?.cancel()
+            candidateComputeTask = nil
+            candidateGeneration &+= 1
+            rawComposing = ""
+            lockedT9Syllables.removeAll()
+            t9LeftSyllables.removeAll()
+            currentTokens = []
+            currentCorrectedHint = nil
+            wubiEmptyCode = false
+            wubiDisplayBuffer = nil
+            uModeDisplayBuffer = nil
+            isLastInputFromGlide = false
+            if allowPrivacyLearning && cand.source != .wubi && pendingPhraseSegments.count >= 2 {
+                let combinedWord = pendingPhraseSegments.map(\.word).joined()
+                let combinedPy = pendingPhraseSegments.map(\.py).joined(separator: "'")
+                // 对齐 WowType COMPOSED_WORD_MAX_CHARS = 4：仅将 4 字以内分段拼出的新词（人名/术语/成语）收入自造词库
+                if combinedWord.count <= 4 {
+                    combinedLearnRecord = engine?.userLexicon.learn(word: combinedWord, py: combinedPy)
+                    invalidateEngineAndCandidateCaches()
+                    learningQueue.async {
+                        AICognitiveMemoryDB.shared.recordVocabLearning(word: combinedWord, pinyin: combinedPy)
+                    }
+                }
+            }
+            pendingPhraseSegments.removeAll()
+            if !prevRaw.isEmpty && aiPromptDraft == nil {
+                lastSelectionUndo = SelectionUndoRecord(
+                    committedText: actualInserted,
+                    rawComposing: prevRaw,
+                    prevLastCommittedWord: prevWord,
+                    inTranslateBuffer: wasInTranslate,
+                    learnRecord: learnedRecord,
+                    extraLearnRecord: combinedLearnRecord
+                )
+            } else {
+                lastSelectionUndo = nil
+            }
+            updateIdleSuggestions()
+        }
+    }
+
+    func commitRawIfNeeded() {
+        guard !rawComposing.isEmpty else { return }
+        let clean = rawComposing.replacingOccurrences(of: "'", with: "")
+        let willInsertToHost = !clean.isEmpty && aiPromptDraft == nil && !isTranslateMode
+        let replacingMarkedLen = (willInsertToHost && hasActiveMarkedText) ? activeMarkedTextLength : 0
+        clearAllComposing(clearMarkedInHost: !willInsertToHost)
+        if !clean.isEmpty {
+            insertFinalText(clean, checkPairing: false, replacingMarkedLength: replacingMarkedLen)
+        }
+        refreshUI()
+    }
+
+    func updateIdleSuggestions() {
+        guard rawComposing.isEmpty && englishComposing.isEmpty else { return }
+        var suggestions: [PinyinCandidate] = []
+        let kbType = cachedKeyboardType
+        let contextBefore = activeContextBeforeCursor
+
+        // 1. 实时算式求值（同时支持 `125*8=` 与未敲等号的 `125*8`）
+        if aiPromptDraft == nil,
+           let before = hostSnapshot.beforeInput, !before.isEmpty {
+            let tail = String(before.suffix(48))
+            let exprSlice: String
+            if let eqStart = tail.lastIndex(where: { !($0.isNumber || "+-*/%×÷^().=".contains($0)) }) {
+                exprSlice = String(tail[tail.index(after: eqStart)...])
+            } else {
+                exprSlice = tail
+            }
+            if let calc = InlineCalculator.evaluateIfExpression(exprSlice) {
+                let output = exprSlice.hasSuffix("=") ? calc.result : "=\(calc.result)"
+                suggestions.append(PinyinCandidate(word: output, py: "", lp: 10, consumed: 0, isExact: true, source: .smartHelper))
+            }
+        }
+
+        // 2. 上下文邮箱域名与网址前后缀快捷补全（@ -> gmail.com / qq.com / 163.com）
+        if !isSecureField {
+            suggestions.append(contentsOf: SmartCandidateHelper.contextCompletions(
+                beforeCursor: contextBefore,
+                isEmailField: kbType == .emailAddress,
+                isURLField: kbType == .URL || kbType == .webSearch,
+                englishPrefix: ""
+            ))
+        }
+
+        // 3. 中文场景下的 Emoji 推荐与二元上下文下一词预测
+        if !isEnglishMode && !isSecureField, let lastWord = lastCommittedWord {
+            if settings.emojiSuggestionEnabled {
+                for emoji in SmartCandidateHelper.emojiPredictions(forCommittedWord: lastWord) {
+                    suggestions.append(PinyinCandidate(word: emoji, py: "", lp: 2.0, consumed: 0, isExact: false, source: .smartHelper))
+                }
+            }
+            if settings.bigramPredictionEnabled,
+               let nextWords = engine?.predictNext(after: lastWord, userLearning: settings.userLearningEnabled, limit: 10) {
+                for (idx, w) in nextWords.enumerated() {
+                    let word = settings.traditionalChineseEnabled ? ChineseScriptConverter.toTraditional(w, variant: settings.traditionalVariant) : w
+                    suggestions.append(PinyinCandidate(
+                        word: word,
+                        py: "",
+                        lp: Double(-idx),
+                        consumed: 0,
+                        isExact: false,
+                        source: .prediction
+                    ))
+                }
+            }
+        }
+
+        currentCandidates = suggestions
+        refreshUI()
+    }
+
+    func handleLongPressCandidate(at index: Int) {
+        guard currentCandidates.indices.contains(index) else { return }
+        let cand = currentCandidates[index]
+        guard cand.source == .dictionary || cand.source == .userLearned else { return }
+        feedback.triggerCursorTick(settings: settings)
+        feedback.triggerCursorSound(settings: settings)
+        let isPinned = engine?.userLexicon.allEntries(limit: 100)
+            .first(where: { $0.word == cand.word && $0.py == cand.py })?.isPinned ?? false
+        toolbarView.showWordActionBar(word: cand.word, py: cand.py, isPinned: isPinned)
+    }
+}

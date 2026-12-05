@@ -6,6 +6,7 @@ import UIKit
 
 /// 极简悬浮卡片容器（柔和环境阴影 + 0.5px 细边 + 充裕留白）
 struct LXCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -17,12 +18,13 @@ struct LXCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: Design.Radius.card, style: .continuous)
                     .stroke(Color(Design.Palette.hairline), lineWidth: 0.5)
             )
-            .shadow(color: Color.black.opacity(0.035), radius: 10, x: 0, y: 3)
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0 : 0.035), radius: 10, x: 0, y: 3)
     }
 }
 
 /// 极简分组卡片容器（替代厚重 List，提供 Apple / Linear 级净白分组视觉）
 struct LXGroupCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -35,7 +37,7 @@ struct LXGroupCard<Content: View>: View {
             RoundedRectangle(cornerRadius: Design.Radius.card, style: .continuous)
                 .stroke(Color(Design.Palette.hairline), lineWidth: 0.5)
         )
-        .shadow(color: Color.black.opacity(0.03), radius: 8, x: 0, y: 2)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0 : 0.03), radius: 8, x: 0, y: 2)
     }
 }
 

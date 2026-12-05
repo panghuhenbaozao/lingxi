@@ -247,8 +247,22 @@ const CORS = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature"
 };
-const jres = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { "Content-Type": "application/json; charset=utf-8", ...CORS } });
-const eres = (s, c, m) => jres({ error: { code: c, message: m } }, s);
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_AUTH_BODY_BYTES = 256 * 1024;
+const MAX_SYNC_PUSH_CHANGES = 200;
+const MAX_TYPING_EVENTS_BATCH = 100;
+const MAX_API_USAGE_BATCH = 100;
+const HTML_SECURITY_HEADERS = {
+  "X-Frame-Options": "DENY",
+  "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+};
+const jres = (d, s = 200, extraHeaders = null) =>
+  new Response(JSON.stringify(d), {
+    status: s,
+    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS, ...(extraHeaders || {}) }
+  });
+const eres = (s, c, m, extraFields = null, extraHeaders = null) =>
+  jres({ error: { code: c, message: m, ...(extraFields || {}) } }, s, extraHeaders);
 
 function maskEmail(email) {
   const s = String(email || "").trim();
@@ -288,28 +302,58 @@ function requireAdmin(request, env, actionLabel) {
   return null;
 }
 
+function requireAnalyticsConsent(auth) {
+  if (Number(auth?.user?.analytics_opt_in || 0) !== 1) {
+    return eres(403, "CONSENT_REQUIRED", "未开启打字分析授权（typing_analytics），服务端已拒绝接收；请先在设置中显式授权");
+  }
+  return null;
+}
+
 const relayRateBuckets = new Map();
-function checkRelayRateLimit(ip, kind, maxCalls = 45, windowSec = 60) {
-  const key = `${kind}:${ip || "unknown"}`;
+const authRateBuckets = new Map();
+
+function allowBucket(buckets, key, maxCalls, windowSec, maxBuckets) {
   const now = nowSec();
-  let arr = relayRateBuckets.get(key) || [];
+  let arr = buckets.get(key) || [];
   arr = arr.filter((ts) => now - ts < windowSec);
   if (arr.length >= maxCalls) {
-    relayRateBuckets.set(key, arr);
+    buckets.set(key, arr);
     return false;
   }
   arr.push(now);
-  relayRateBuckets.set(key, arr);
-  if (relayRateBuckets.size > 500) {
-    for (const [k, v] of relayRateBuckets.entries()) {
-      if (!v.length || now - v[v.length - 1] >= windowSec) relayRateBuckets.delete(k);
+  buckets.set(key, arr);
+  if (buckets.size > maxBuckets) {
+    for (const [k, v] of buckets.entries()) {
+      if (!v.length || now - v[v.length - 1] >= windowSec) buckets.delete(k);
     }
   }
   return true;
 }
 
-async function rjson(req) {
+function checkRelayRateLimit(ip, kind, maxCalls = 45, windowSec = 60) {
+  return allowBucket(relayRateBuckets, `${kind}:${ip || "unknown"}`, maxCalls, windowSec, 500);
+}
+
+function checkAuthRateLimit(ip, action, maxCalls = 20, windowSec = 60) {
+  return allowBucket(authRateBuckets, `auth:${action}:${ip || "unknown"}`, maxCalls, windowSec, 1000);
+}
+
+function rateLimitResponse(message = "认证或请求过于频繁，请稍后再试") {
+  return eres(429, "RATE_LIMITED", message, null, { "Retry-After": "60" });
+}
+
+async function rjson(req, maxBytes = MAX_BODY_BYTES) {
+  const clHeader = req.headers.get("Content-Length");
+  if (clHeader !== null) {
+    const declaredLen = Number(clHeader);
+    if (!Number.isFinite(declaredLen) || declaredLen > maxBytes) {
+      throw { status: 413, code: "PAYLOAD_TOO_LARGE", message: "请求体超过大小限制" };
+    }
+  }
   const t = await req.text();
+  if (enc.encode(t).length > maxBytes) {
+    throw { status: 413, code: "PAYLOAD_TOO_LARGE", message: "请求体超过大小限制" };
+  }
   if (!t.trim()) return {};
   try {
     return JSON.parse(t);
@@ -329,10 +373,133 @@ function extractOTP(text) {
   return m2 && m2[1] && !(m2[1].length === 4 && /^(19|20)/.test(m2[1])) ? m2[1] : null;
 }
 
+const appleJwksCache = { keys: null, fetchedAt: 0 };
+
+function requireJwtSecret(env) {
+  const sec = String(env?.JWT_SECRET || "").trim();
+  if (sec.length < 16) {
+    throw { status: 503, code: "SERVER_SECRET_NOT_CONFIGURED", message: "服务端未配置安全的 JWT_SECRET（至少 16 位），已启用 fail-closed 保护" };
+  }
+  return sec;
+}
+
+function normalizeJwtToken(rawToken) {
+  const trimmed = String(rawToken || "").trim();
+  if (!trimmed) return null;
+  if (trimmed.split(".").length === 3) return trimmed;
+  try {
+    const b64 = trimmed.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((trimmed.length + 3) % 4);
+    const decoded = dec.decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))).trim();
+    if (decoded.split(".").length === 3) return decoded;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function fetchAppleJwks(env, forceRefresh = false) {
+  const inlineJson = String(env?.APPLE_JWKS_JSON || "").trim();
+  if (inlineJson) {
+    const parsed = JSON.parse(inlineJson);
+    return Array.isArray(parsed?.keys) ? parsed.keys : [];
+  }
+  const now = nowSec();
+  if (!forceRefresh && appleJwksCache.keys && now - appleJwksCache.fetchedAt < 3600) {
+    return appleJwksCache.keys;
+  }
+  const resp = await fetch("https://appleid.apple.com/auth/keys", {
+    headers: { Accept: "application/json" }
+  });
+  if (!resp.ok) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "无法获取 Apple 公钥以校验身份令牌" };
+  }
+  const data = await resp.json();
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
+  appleJwksCache.keys = keys;
+  appleJwksCache.fetchedAt = now;
+  return keys;
+}
+
+async function verifyAppleIdentityToken(env, rawToken, claimedUser = "") {
+  const jwt = normalizeJwtToken(rawToken);
+  if (!jwt) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "缺少或格式无效的 Apple identityToken" };
+  }
+  const parts = jwt.split(".");
+  let header, payload, sigBytes;
+  try {
+    header = JSON.parse(dec.decode(b64uDec(parts[0])));
+    payload = JSON.parse(dec.decode(b64uDec(parts[1])));
+    sigBytes = b64uDec(parts[2]);
+  } catch {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 解析失败" };
+  }
+  if (!header || header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid.trim()) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 算法或密钥标识无效" };
+  }
+  const now = nowSec();
+  if (!payload || payload.iss !== "https://appleid.apple.com") {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 签发方无效" };
+  }
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp < now - 30) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 已过期" };
+  }
+  if (payload.iat !== undefined && (typeof payload.iat !== "number" || !Number.isFinite(payload.iat) || payload.iat > now + 300)) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 签发时间无效" };
+  }
+  const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
+  if (!sub) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 缺少用户主体 sub" };
+  }
+  const claimed = String(claimedUser || "").trim();
+  if (claimed && !eqSafe(claimed, sub)) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple 用户标识与签名令牌主体不匹配" };
+  }
+  const allowedAudRaw = String(env?.APPLE_CLIENT_ID || "").trim();
+  if (allowedAudRaw) {
+    const allowedAuds = allowedAudRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    const aud = typeof payload.aud === "string" ? payload.aud.trim() : "";
+    if (!aud || !allowedAuds.includes(aud)) {
+      throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 受众 (aud) 不匹配" };
+    }
+  }
+  let keys = await fetchAppleJwks(env, false);
+  let jwk = keys.find((k) => k && k.kid === header.kid && k.kty === "RSA");
+  if (!jwk && !String(env?.APPLE_JWKS_JSON || "").trim() && now - appleJwksCache.fetchedAt >= 60) {
+    keys = await fetchAppleJwks(env, true);
+    jwk = keys.find((k) => k && k.kid === header.kid && k.kty === "RSA");
+  }
+  if (!jwk) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "未匹配到对应的 Apple 公钥" };
+  }
+  let verified = false;
+  try {
+    const pubKey = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    verified = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      pubKey,
+      sigBytes,
+      enc.encode(`${parts[0]}.${parts[1]}`)
+    );
+  } catch {
+    verified = false;
+  }
+  if (!verified) {
+    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken RSA-SHA256 验签失败" };
+  }
+  return payload;
+}
+
 async function resolveAuth(req, env) {
-  const sec = env.JWT_SECRET || "lingxi-cf-signing-key";
   const ah = req.headers.get("Authorization") || "";
   if (ah.startsWith("Bearer ")) {
+    const sec = requireJwtSecret(env);
     const p = await verifyToken(ah.slice(7).trim(), sec);
     if (p && p.sub) {
       const u = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(p.sub).first();
@@ -349,7 +516,7 @@ async function resolveAuth(req, env) {
 
 async function issueSession(env, user, devId, rawKey = null) {
   const now = nowSec();
-  const sec = env.JWT_SECRET || "lingxi-cf-signing-key";
+  const sec = requireJwtSecret(env);
   const { token: accessToken, exp } = await signToken(user.id, devId, sec);
   const refreshToken = `lxr_${randHex(24)}`;
   const devName = devId === "web-console" ? "Web 控制台" : "iPhone";
@@ -526,8 +693,35 @@ async function listPacks(env) {
   }));
 }
 
+function resolveRequestId(request) {
+  const incoming = (request.headers.get("X-Request-Id") || "").trim();
+  if (/^[A-Za-z0-9._-]{1,64}$/.test(incoming)) {
+    return incoming;
+  }
+  return crypto.randomUUID();
+}
+
+function withSecurityHeaders(response, requestId) {
+  const headers = new Headers(response.headers);
+  headers.set("X-Request-Id", requestId);
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Referrer-Policy", "no-referrer");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
 export default {
   async fetch(request, env) {
+    const requestId = resolveRequestId(request);
+    const resp = await handleRequest(request, env, requestId);
+    return withSecurityHeaders(resp, requestId);
+  }
+};
+
+async function handleRequest(request, env, requestId) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     const url = new URL(request.url);
     const path = url.pathname;
@@ -537,7 +731,10 @@ export default {
     try {
       // 1. Dashboard & Health
       if (m === "GET" && (path === "/" || path === "/dashboard")) {
-        return new Response(DASHBOARD_HTML, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", ...CORS } });
+        return new Response(DASHBOARD_HTML, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8", ...CORS, ...HTML_SECURITY_HEADERS }
+        });
       }
       if (m === "GET" && (path === "/api/v1/health" || path === "/v1/health")) {
         return jres({ ok: true, status: "ok", service: "lingxi-cloud-backend-cf", version: VERSION });
@@ -661,11 +858,26 @@ export default {
       }
 
       // 4. Auth Endpoints (含真 Apple iCloud 通行密钥 WebAuthn Passkey + 原生 Face ID 硬件公钥签名登录)
+      if (m === "POST" && (
+        path === "/api/v1/auth/passkey/challenge" ||
+        path === "/api/v1/auth/passkey/register" ||
+        path === "/api/v1/auth/passkey/verify" ||
+        path === "/api/v1/auth/apple-device" ||
+        path === "/api/v1/auth/register" ||
+        path === "/api/v1/auth/login" ||
+        path === "/api/v1/auth/apple" ||
+        path === "/api/v1/auth/refresh"
+      )) {
+        if (!checkAuthRateLimit(ip, path)) {
+          return rateLimitResponse("认证请求过于频繁，请稍后再试");
+        }
+      }
+
       if (m === "GET" && path === "/auth/apple-passkey") {
         const devId = (url.searchParams.get("deviceID") || "ios-passkey").slice(0, 64);
         return new Response(renderApplePasskeyHTML(url.hostname, devId), {
           status: 200,
-          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...HTML_SECURITY_HEADERS }
         });
       }
 
@@ -685,13 +897,28 @@ export default {
 
       if (m === "POST" && path === "/api/v1/auth/passkey/register") {
         await ensurePasskeyTables(env);
-        const b = await rjson(request);
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES);
         const chRow = await env.DB.prepare("SELECT * FROM passkey_challenges WHERE id = ? AND expires_at >= ?").bind(String(b.challengeID || ""), nowSec()).first();
         if (!chRow) return eres(400, "EXPIRED_CHALLENGE", "认证已过期，请重试");
         await env.DB.prepare("DELETE FROM passkey_challenges WHERE id = ?").bind(chRow.id).run();
         const credId = String(b.credentialID || "").trim();
         const pubSpki = String(b.publicKeySPKI || "").trim();
         if (!credId || !pubSpki) return eres(400, "BAD_REQUEST", "缺少通行密钥公钥凭证");
+        try {
+          await crypto.subtle.importKey(
+            "spki",
+            b64uDec(pubSpki),
+            { name: "ECDSA", namedCurve: "P-256" },
+            false,
+            ["verify"]
+          );
+        } catch {
+          return eres(400, "BAD_REQUEST", "通行密钥 SPKI P-256 公钥格式无效");
+        }
+        const existingCred = await env.DB.prepare("SELECT cred_id FROM passkey_credentials WHERE cred_id = ?").bind(credId).first();
+        if (existingCred) {
+          return eres(409, "CREDENTIAL_EXISTS", "该通行密钥凭证已注册，不可覆盖");
+        }
 
         const now = nowSec(), uid = crypto.randomUUID(), rawKey = `lx_live_${randHex(20)}`, salt = randHex(32);
         const uname = String(b.username || "Apple 用户").trim() || "Apple 用户";
@@ -700,7 +927,7 @@ export default {
           "INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,?,?,?,?,?,?,0,0,?,?,?)"
         ).bind(uid, pseudoEmail, uname, await hashPw(randHex(16)), await sha256(rawKey), rawKey.slice(0, 14) + "...", salt, now, now, now).run();
         await env.DB.prepare(
-          "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)"
+          "INSERT INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)"
         ).bind(credId, uid, pubSpki, "Apple iCloud Passkey", now).run();
 
         const u = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(uid).first();
@@ -711,7 +938,7 @@ export default {
 
       if (m === "POST" && path === "/api/v1/auth/passkey/verify") {
         await ensurePasskeyTables(env);
-        const b = await rjson(request);
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES);
         const chRow = await env.DB.prepare("SELECT * FROM passkey_challenges WHERE id = ? AND expires_at >= ?").bind(String(b.challengeID || ""), nowSec()).first();
         if (!chRow) return eres(400, "EXPIRED_CHALLENGE", "认证挑战已过期，请重新刷面容 ID");
         await env.DB.prepare("DELETE FROM passkey_challenges WHERE id = ?").bind(chRow.id).run();
@@ -719,12 +946,40 @@ export default {
         const credRow = await env.DB.prepare("SELECT * FROM passkey_credentials WHERE cred_id = ?").bind(String(b.credentialID || "")).first();
         if (!credRow) return eres(404, "PASSKEY_NOT_FOUND", "云端未找到该通行密钥，请先点下方「首次使用创建通行密钥」");
 
-        const clientDataBytes = b64uDec(String(b.clientDataJSON || ""));
-        const clientData = JSON.parse(dec.decode(clientDataBytes));
+        let clientDataBytes, clientData, authData, sigRaw;
+        try {
+          clientDataBytes = b64uDec(String(b.clientDataJSON || ""));
+          clientData = JSON.parse(dec.decode(clientDataBytes));
+          authData = b64uDec(String(b.authenticatorData || ""));
+          sigRaw = derToP1363(b64uDec(String(b.signature || "")));
+        } catch {
+          return eres(400, "BAD_REQUEST", "通行密钥断言数据格式无效");
+        }
         if (clientData.challenge !== chRow.challenge) return eres(401, "CHALLENGE_MISMATCH", "挑战校验失败");
+        if (clientData.type !== "webauthn.get") {
+          return eres(401, "INVALID_WEBAUTHN_ASSERTION", "WebAuthn clientData.type 无效");
+        }
+        const expectedOrigins = new Set([url.origin, `https://${url.hostname}`]);
+        if (url.hostname === "localhost" || url.hostname === "127.0.0.1") {
+          expectedOrigins.add(`http://${url.host}`);
+          expectedOrigins.add(`http://${url.hostname}`);
+        }
+        if (typeof clientData.origin !== "string" || !expectedOrigins.has(clientData.origin)) {
+          return eres(401, "INVALID_WEBAUTHN_ASSERTION", "WebAuthn origin 不匹配");
+        }
+        if (authData.length < 37) {
+          return eres(401, "INVALID_WEBAUTHN_ASSERTION", "authenticatorData 长度不足");
+        }
+        const rpId = String(env.WEBAUTHN_RP_ID || url.hostname || "localhost").trim().toLowerCase();
+        const expectedRpIdHash = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(rpId))));
+        const actualRpIdHash = toHex(authData.slice(0, 32));
+        if (!eqSafe(actualRpIdHash, expectedRpIdHash)) {
+          return eres(401, "INVALID_WEBAUTHN_ASSERTION", "WebAuthn rpIdHash 校验失败");
+        }
+        if ((authData[32] & 0x01) === 0) {
+          return eres(401, "INVALID_WEBAUTHN_ASSERTION", "WebAuthn 缺少用户存在 (UP) 标志");
+        }
 
-        const authData = b64uDec(String(b.authenticatorData || ""));
-        const sigRaw = derToP1363(b64uDec(String(b.signature || "")));
         const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataBytes));
         const signed = new Uint8Array(authData.length + clientHash.length);
         signed.set(authData, 0);
@@ -750,7 +1005,7 @@ export default {
 
       if (m === "POST" && path === "/api/v1/auth/apple-device") {
         await ensurePasskeyTables(env);
-        const b = await rjson(request);
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES);
         const hwId = String(b.hardwareID || "").trim();
         const pubB64 = String(b.publicKeyRawB64 || "").trim();
         const sigB64 = String(b.signatureB64 || "").trim();
@@ -784,12 +1039,12 @@ export default {
           const now = nowSec(), uid = crypto.randomUUID(), salt = randHex(32);
           rawKey = `lx_live_${randHex(20)}`;
           const uname = String(b.username || "Apple 用户").trim() || "Apple 用户";
-          const email = String(b.email || "").trim().toLowerCase() || `apple_${hwId.slice(0, 8)}@icloud.lingxi.ime`;
+          const email = String(b.email || "").trim().toLowerCase() || `apple_${hwId.slice(0, 16)}@icloud.lingxi.ime`;
           await env.DB.prepare(
             "INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,?,?,?,?,?,?,0,0,?,?,?)"
           ).bind(uid, email, uname, await hashPw(randHex(16)), await sha256(rawKey), rawKey.slice(0, 14) + "...", salt, now, now, now).run();
           await env.DB.prepare(
-            "INSERT OR REPLACE INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)"
+            "INSERT INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)"
           ).bind(credKey, uid, pubB64, "Apple Face ID Hardware Key", now).run();
           u = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(uid).first();
         } else {
@@ -799,7 +1054,7 @@ export default {
       }
 
       if (m === "POST" && path === "/api/v1/auth/register") {
-        const b = await rjson(request);
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES);
         const email = (b.email || "").trim().toLowerCase();
         const pw = String(b.password || "");
         const dev = (b.deviceID || "ios-default").trim();
@@ -818,36 +1073,45 @@ export default {
       }
 
       if (m === "POST" && path === "/api/v1/auth/login") {
-        const b = await rjson(request);
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES);
         const acc = (b.account || b.email || "").trim().toLowerCase();
         const pw = String(b.password || "");
         const dev = (b.deviceID || "ios-default").trim();
         if (!acc || !pw) return eres(400, "BAD_REQUEST", "请输入邮箱和密码");
-        const u = await env.DB.prepare("SELECT * FROM users WHERE lower(email)=? OR lower(username)=? LIMIT 1").bind(acc, acc).first();
+        let u = await env.DB.prepare("SELECT * FROM users WHERE lower(email)=? LIMIT 1").bind(acc).first();
+        if (!u) {
+          const matches = (await env.DB.prepare("SELECT * FROM users WHERE lower(username)=? LIMIT 2").bind(acc).all()).results || [];
+          if (matches.length > 1) {
+            return eres(409, "AMBIGUOUS_ACCOUNT", "存在多个同名昵称，请使用完整邮箱地址登录");
+          }
+          u = matches[0] || null;
+        }
         if (!u || !(await verifyPw(pw, u.password_hash))) return eres(401, "INVALID_CREDENTIALS", "账号或密码不正确");
         await env.DB.prepare("UPDATE users SET last_login_at=? WHERE id=?").bind(nowSec(), u.id).run();
         return jres(await issueSession(env, u, dev));
       }
 
       if (m === "POST" && path === "/api/v1/auth/apple") {
-        const b = await rjson(request), sub = String(b.user || "").trim(), dev = (b.deviceID || "ios-default").trim();
-        if (!sub) return eres(400, "BAD_REQUEST", "缺少 Apple 标识");
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES);
+        const claims = await verifyAppleIdentityToken(env, b.identityToken, b.user);
+        const sub = String(claims.sub).trim(), dev = (b.deviceID || "ios-default").trim();
         let u = await env.DB.prepare("SELECT * FROM users WHERE apple_sub=?").bind(sub).first();
         let rawKey = null;
         const now = nowSec();
         if (!u) {
           const uid = crypto.randomUUID();
           rawKey = `lx_live_${randHex(20)}`;
+          const subHash = (await sha256(sub)).slice(0, 16);
           await env.DB.prepare(
             "INSERT INTO users (id,email,username,apple_sub,api_key_hash,api_key_prefix,e2ee_salt,created_at,updated_at,last_login_at) VALUES (?,?,'灵犀用户',?,?,?,?,?,?,?)"
-          ).bind(uid, `apple_${sub.slice(0, 8)}@privaterelay.lingxi.ime`, sub, await sha256(rawKey), rawKey.slice(0, 14) + "...", randHex(32), now, now, now).run();
+          ).bind(uid, `apple_${subHash}@privaterelay.lingxi.ime`, sub, await sha256(rawKey), rawKey.slice(0, 14) + "...", randHex(32), now, now, now).run();
           u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(uid).first();
         }
         return jres(await issueSession(env, u, dev, rawKey));
       }
 
       if (m === "POST" && path === "/api/v1/auth/refresh") {
-        const b = await rjson(request), rt = String(b.refreshToken || "").trim();
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES), rt = String(b.refreshToken || "").trim();
         const s = rt ? await env.DB.prepare("SELECT * FROM auth_sessions WHERE refresh_token_hash=? AND expires_at>?").bind(await sha256(rt), nowSec()).first() : null;
         if (!s) return eres(401, "INVALID_REFRESH", "会话已过期，请重新登录");
         const u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(s.user_id).first();
@@ -866,11 +1130,12 @@ export default {
       if (m === "POST" && path === "/api/v1/auth/password/change") {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
-        const b = await rjson(request), np = String(b.newPassword || "");
+        const b = await rjson(request, MAX_AUTH_BODY_BYTES), np = String(b.newPassword || "");
         if (np.length < 6) return eres(400, "WEAK_PASSWORD", "新密码至少 6 位");
         const ns = b.rotateE2EESalt ? randHex(32) : a.user.e2ee_salt;
         await env.DB.prepare("UPDATE users SET password_hash=?, e2ee_salt=?, updated_at=? WHERE id=?").bind(await hashPw(np), ns, nowSec(), a.user.id).run();
-        return jres({ ok: true, e2eeSalt: ns, newE2eeSalt: ns });
+        await env.DB.prepare("DELETE FROM auth_sessions WHERE user_id=?").bind(a.user.id).run();
+        return jres({ ok: true, e2eeSalt: ns, newE2eeSalt: ns, sessionsRevoked: true });
       }
 
       // 5. E2EE Sync
@@ -893,6 +1158,9 @@ export default {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const b = await rjson(request), changes = Array.isArray(b.changes) ? b.changes : [], now = nowSec(), conflicts = [];
+        if (changes.length > MAX_SYNC_PUSH_CHANGES) {
+          return eres(400, "BATCH_TOO_LARGE", `单次同步变更条数不能超过 ${MAX_SYNC_PUSH_CHANGES} 条`);
+        }
         let seq = ((await env.DB.prepare("SELECT COALESCE(MAX(server_seq),0) AS m FROM sync_records WHERE user_id=?").bind(a.user.id).first())?.m || 0) + 1;
         for (const c of changes) {
           const ns = String(c.namespace || "settings"), k = String(c.key || "");
@@ -913,8 +1181,13 @@ export default {
       if (m === "POST" && path === "/api/v1/analytics/typing-events") {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
+        const consentErr = requireAnalyticsConsent(a);
+        if (consentErr) return consentErr;
         const b = await rjson(request);
         const evs = Array.isArray(b.events) ? b.events : (Array.isArray(b.digests) ? b.digests : []);
+        if (evs.length > MAX_TYPING_EVENTS_BATCH) {
+          return eres(400, "BATCH_TOO_LARGE", `单次上报事件不能超过 ${MAX_TYPING_EVENTS_BATCH} 条`);
+        }
         const now = nowSec();
         for (const e of evs) {
           await env.DB.prepare("INSERT INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,delete_count,undo_learn_count,glide_words,typo_corrected_count,ai_invocations,translate_chars,scheme_id,layout_id,active_hour,confusion_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -926,7 +1199,12 @@ export default {
       if (m === "POST" && path === "/api/v1/analytics/api-usage") {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
+        const consentErr = requireAnalyticsConsent(a);
+        if (consentErr) return consentErr;
         const b = await rjson(request), logs = Array.isArray(b.logs) ? b.logs : [b], now = nowSec();
+        if (logs.length > MAX_API_USAGE_BATCH) {
+          return eres(400, "BATCH_TOO_LARGE", `单次 API 用量上报不能超过 ${MAX_API_USAGE_BATCH} 条`);
+        }
         for (const l of logs) {
           if (!l || !l.feature) continue;
           await env.DB.prepare("INSERT INTO ai_api_usage_logs (user_id,feature,provider,target_lang,formal_tone,input_chars,output_chars,latency_ms,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
@@ -938,6 +1216,8 @@ export default {
       if (m === "POST" && path === "/api/v1/analytics/lexicon-habits") {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
+        const consentErr = requireAnalyticsConsent(a);
+        if (consentErr) return consentErr;
         const b = await rjson(request);
         let daObj;
         if (b.domainScores && typeof b.domainScores === "object" && (!Array.isArray(b.words) || b.words.length === 0)) {
@@ -1190,7 +1470,7 @@ export default {
       return eres(404, "NOT_FOUND", `未找到接口: ${m} ${path}`);
     } catch (err) {
       if (err && err.status && err.code) return eres(err.status, err.code, err.message);
-      return eres(500, "INTERNAL_ERROR", (err && err.message) || "服务端内部错误");
+      return eres(500, "INTERNAL_ERROR", "服务端内部错误，请稍后重试", { requestId });
     }
   }
 };

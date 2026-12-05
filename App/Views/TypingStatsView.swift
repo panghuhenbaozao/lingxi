@@ -28,6 +28,9 @@ struct TypingStatsView: View {
 
     private var hasAnyData: Bool { !analytics.dailyRows.isEmpty }
     private var periodSummary: TypingStatsPeriodSummary { analytics.summary(period: period, anchor: anchor) }
+    private var clearBeforeImpact: (days: Int, chars: Int) {
+        analytics.clearPreview(before: analytics.calendar.startOfDay(for: clearBeforeDay))
+    }
 
     var body: some View {
         Form {
@@ -101,7 +104,7 @@ struct TypingStatsView: View {
                 }
             }
         } message: {
-            Text("所选日期当天及之后的数据保留。")
+            Text("将永久清除 \(clearBeforeImpact.days) 天共 \(clearBeforeImpact.chars) 字的统计记录；所选日期当天及之后的数据保留，此操作无法撤销。")
         }
         .confirmationDialog("重置按键校准？", isPresented: $confirmResetCalibration, titleVisibility: .visible) {
             Button("重置", role: .destructive) {
@@ -655,9 +658,18 @@ struct TypingStatsView: View {
             DatePicker("清除这一天之前", selection: $clearBeforeDay,
                        in: ...Date(), displayedComponents: .date)
             Button(role: .destructive) { confirmClearBefore = true } label: {
-                Text("清除所选日期之前的统计")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("清除所选日期之前的统计")
+                    if hasAnyData {
+                        Text(clearBeforeImpact.days > 0
+                             ? "将清除 \(clearBeforeImpact.days) 天共 \(clearBeforeImpact.chars) 字"
+                             : "所选日期之前暂无统计记录")
+                            .font(.caption)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                    }
+                }
             }
-            .disabled(!hasAnyData)
+            .disabled(!hasAnyData || clearBeforeImpact.days == 0)
             Button(role: .destructive) { confirmClear = true } label: {
                 Text("清除全部打字统计")
             }

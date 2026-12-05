@@ -5,13 +5,7 @@ struct ContentView: View {
     @State private var selectedTab = 0
 
     private var hasBlockingModalSheet: Bool {
-        appState.showPermissionsCenter
-            || appState.showConfigurationTransfer
-            || appState.showVoiceTranslator
-            || appState.showScreenshotVision
-            || appState.showKeyboardDataImport
-            || appState.showTypingStats
-            || appState.showAccountSheet
+        appState.activeModalSheet != nil
     }
 
     var body: some View {
@@ -57,6 +51,7 @@ struct ContentView: View {
             }
         ), isError: appState.globalErrorMessage != nil)
         .onChange(of: selectedTab) { _ in
+            appState.flushPendingSaves()
             appState.reloadSharedThemeAndSettingsIfNeeded()
         }
         .onChange(of: appState.requestedTab) { target in
@@ -65,36 +60,44 @@ struct ContentView: View {
                 appState.requestedTab = nil
             }
         }
-        .sheet(isPresented: $appState.showPermissionsCenter) {
-            PermissionsCenterSheet()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $appState.showConfigurationTransfer) {
-            KeyboardConfigurationTransferView()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $appState.showVoiceTranslator) {
-            VoiceLiveTranslatorView()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $appState.showScreenshotVision) {
-            ScreenshotVisionView()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $appState.showKeyboardDataImport) {
-            KeyboardDataImportView()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $appState.showTypingStats) {
-            NavigationStack {
-                TypingStatsView()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { appState.showTypingStats = false }
+        .sheet(item: $appState.activeModalSheet) { sheet in
+            switch sheet {
+            case .permissionsCenter:
+                PermissionsCenterSheet()
+                    .environmentObject(appState)
+            case .configurationTransfer:
+                KeyboardConfigurationTransferView()
+                    .environmentObject(appState)
+            case .voiceTranslator:
+                VoiceLiveTranslatorView()
+                    .environmentObject(appState)
+            case .screenshotVision:
+                ScreenshotVisionView()
+                    .environmentObject(appState)
+            case .keyboardDataImport:
+                KeyboardDataImportView()
+                    .environmentObject(appState)
+            case .typingStats:
+                NavigationStack {
+                    TypingStatsView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { appState.activeModalSheet = nil }
+                            }
                         }
-                    }
+                }
+                .environmentObject(appState)
+            case .account:
+                NavigationStack {
+                    CloudAccountView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { appState.activeModalSheet = nil }
+                            }
+                        }
+                }
+                .environmentObject(appState)
             }
-            .environmentObject(appState)
         }
         .alert("键盘正在使用另一个 AI 服务", isPresented: Binding(
             get: { appState.keyboardServiceSuggestion != nil && !hasBlockingModalSheet },
@@ -104,17 +107,6 @@ struct ContentView: View {
             Button("保持不变", role: .cancel) {}
         } message: { suggestion in
             Text("键盘用的是「" + suggestion.serviceName + "」，App 当前用的是「" + appState.aiConfig.activeServiceName + "」。不切换也没关系，两边可以各用各的。")
-        }
-        .sheet(isPresented: $appState.showAccountSheet) {
-            NavigationStack {
-                CloudAccountView()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("完成") { appState.showAccountSheet = false }
-                        }
-                    }
-            }
-            .environmentObject(appState)
         }
     }
 }

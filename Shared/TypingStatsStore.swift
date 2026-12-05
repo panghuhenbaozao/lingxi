@@ -7,7 +7,17 @@ struct TypingStatsRecordingContext: Equatable {
     var isSecureField: Bool
     var scheme: String
 
-    var allowsRecording: Bool { enabled && !isIncognito && !isSecureField }
+    var allowsRecording: Bool {
+        PrivacyGate.allows(
+            .recordTypingStats,
+            in: PrivacyContext(
+                isFullAccess: true,
+                isIncognito: isIncognito,
+                isSecureField: isSecureField,
+                isTypingStatsEnabled: enabled
+            )
+        )
+    }
 
     init(enabled: Bool, isIncognito: Bool, isSecureField: Bool, scheme: String) {
         self.enabled = enabled
@@ -171,6 +181,18 @@ struct TypingStatsSnapshot: Codable, Equatable {
             return cutoff > boundary && start == boundary && generationIsCurrent
         }
         return TypingStatsSnapshot(days: kept, clearedBefore: Self.latest(clearedBefore, cutoff))
+    }
+
+    /// 预计算清除某时刻之前统计将受影响的非空天数与总字数，供 UI 危险操作二次确认展示。
+    func clearPreview(before cutoff: Date, calendar: Calendar) -> (days: Int, chars: Int) {
+        let keptKeys = Set(applyingClear(cutoff, calendar: calendar).days.keys)
+        var removedDays = 0
+        var removedChars = 0
+        for (key, stat) in days where !keptKeys.contains(key) && stat.chars > 0 {
+            removedDays += 1
+            removedChars += stat.chars
+        }
+        return (removedDays, removedChars)
     }
 
     /// 去掉无法解析的日期并规范计数，不按日期截断。

@@ -230,6 +230,7 @@ final class CandidateBarView: UIView {
             btn.tag = idx
 
             let isPrimary = (idx == 0 && cand.source != .prediction)
+            let canLearnLongPress = (cand.source == .dictionary || cand.source == .userLearned)
             let needsBolt = (cand.source == .smartHelper) && !Self.isPureEmojiOrSymbol(cand.word)
             let displayWord = cand.word.replacingOccurrences(of: "\n", with: " ")
             let prefixMark = needsBolt ? "⚡ " : ""
@@ -238,9 +239,9 @@ final class CandidateBarView: UIView {
             let mainColor = isPrimary ? theme.candidateHighlight : theme.candidateText
 
             // 防闪烁：按钮配置未变化时跳过重设（重设标题/背景/边框会引起视觉抖动）
-            let configKey = "\(isPrimary)|\(prefixMark)\(displayWord)|\(cand.codeHint)|\(appliedFontSize)"
+            let configKey = "\(isPrimary)|\(prefixMark)\(displayWord)|\(cand.codeHint)|\(appliedFontSize)|\(idx)|\(candidates.count)|\(canLearnLongPress)"
             if buttonAppliedKeys[idx] == configKey {
-                lp.isEnabled = (cand.source == .dictionary || cand.source == .userLearned)
+                lp.isEnabled = canLearnLongPress
                 continue
             }
             buttonAppliedKeys[idx] = configKey
@@ -270,7 +271,11 @@ final class CandidateBarView: UIView {
                 : .clear
             // 对齐微信输入法 / iOS 原生极简通透候选栏：首选胶囊高亮，次选无繁琐方框干扰视线
             btn.layer.borderWidth = 0
-            lp.isEnabled = (cand.source == .dictionary || cand.source == .userLearned)
+            btn.accessibilityLabel = displayWord
+            btn.accessibilityValue = "第 \(idx + 1) 个，共 \(candidates.count) 个"
+            btn.accessibilityHint = canLearnLongPress ? "轻点上屏，长按可置顶或忘记该词" : "轻点上屏"
+            btn.accessibilityTraits = (idx == 0) ? [.button, .selected] : [.button]
+            lp.isEnabled = canLearnLongPress
         }
 
         for idx in visibleCount..<buttonPool.count {

@@ -250,6 +250,11 @@ def main() -> int:
         "SocialScriptBank", "SelectionTextTransform",
         "AICognitiveMemoryDB", "AIAutopilotController", "AIAutopilotMode",
         "ObsidianMemoryVaultEngine", "VaultNoteFolder",
+        "PrivacyGate", "Perf", "Redactor", "Debouncer", "MainActorDebouncer",
+        "KeyboardSessionHabitBuffer", "AIErrorPresenter", "ImageDownsampler", "L10n",
+        "KeyboardCompositionState", "PinyinEngineTables", "KeyboardPanelRegistry",
+        "TestDBHelper", "CandidateService", "CandidateRequest", "CandidateResponse",
+        "NetworkAuditTracker", "SchemaMigrationEngine", "BackupDryRunReport",
     ]
 
     for p in swift_files:

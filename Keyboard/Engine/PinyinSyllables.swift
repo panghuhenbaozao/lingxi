@@ -46,4 +46,5 @@ enum PinyinSyllables {
         "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu",
         "zuan", "zui", "zun", "zuo",
     ]
+    static let allSet: Set<String> = Set(all)
 }

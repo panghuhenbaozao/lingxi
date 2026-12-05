@@ -132,9 +132,11 @@ struct GeoLocationContext: Codable, Equatable {
 
     static func clear() {
         try? FileManager.default.removeItem(at: AppGroup.fileURL(fileName))
+        cacheLock.lock()
         cached = GeoLocationContext()
         cachedMTime = nil
         lastStatCheckTime = 0
+        cacheLock.unlock()
     }
 
     /// 在键盘打字热路径中，精准匹配当前城市/区县/街道与周边 POI：

@@ -858,7 +858,7 @@ struct ThemeWallpaperAndKeyDetailView: View {
             isLoadingPhoto = true
             Task {
                 let data = try? await newItem.loadTransferable(type: Data.self)
-                let image = data.flatMap { UIImage(data: $0) }
+                let image = data.flatMap { ImageDownsampler.downsample(data: $0, maxPixelSize: 1024) }
                 await MainActor.run {
                     if let image {
                         appState.saveCustomBackgroundImage(image)

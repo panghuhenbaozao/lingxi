@@ -13,6 +13,18 @@ import Foundation
 /// - 仅使用 Foundation/CryptoKit/CommonCrypto，可安全编入 App/Keyboard/Tests 三目标。
 enum LingxiBackup {
 
+    /// 加密备份恢复演练摘要（纯内存验证，不修改本地任何文件）。
+    struct BackupDryRunReport: Equatable {
+        let schemaVersion: Int
+        let appVersion: String
+        let createdAt: Date
+        let fileCount: Int
+        let totalBytes: Int
+        let fileNames: [String]
+        let includesLexicon: Bool
+        let includesCustomBackground: Bool
+    }
+
     // MARK: - 错误
 
     enum BackupError: LocalizedError, Equatable {
@@ -217,10 +229,7 @@ enum LingxiBackup {
         return try encrypt(password: password, payload: payload, appVersion: appVersion)
     }
 
-    /// 校验后通过可恢复事务写回，SQLite 原位恢复以保留现有连接。
-    /// 返回恢复的文件数；失败时保留可重试的回滚日志。
-    @discardableResult
-    static func restoreFiles(_ payload: Payload, lexicon: UserLexicon) throws -> Int {
+    private static func validatePayload(_ payload: Payload) throws {
         guard payload.schemaVersion == currentSchemaVersion else { throw BackupError.unsupportedVersion }
         let allowedNames = Set(jsonFileNames + [sqliteFileName, ThemeCustomization.customBackgroundImageName])
         guard !payload.files.isEmpty,
@@ -235,6 +244,38 @@ enum LingxiBackup {
                 _ = try JSONSerialization.jsonObject(with: data)
             }
         }
+    }
+
+    /// 单次解密并执行完整性预检：返回负载与预检报告，避免 UI 确认后再次触发 PBKDF2 派生与 SQLite 校验。
+    static func dryRunAndDecrypt(data: Data, password: String) throws -> (payload: Payload, report: BackupDryRunReport) {
+        guard let meta = peekMetadata(from: data) else { throw BackupError.invalidFormat }
+        let payload = try decrypt(data: data, password: password)
+        try validatePayload(payload)
+        let names = payload.files.keys.sorted()
+        let total = payload.files.values.reduce(0) { $0 + $1.count }
+        let report = BackupDryRunReport(
+            schemaVersion: payload.schemaVersion,
+            appVersion: meta.appVersion,
+            createdAt: payload.createdAt,
+            fileCount: names.count,
+            totalBytes: total,
+            fileNames: names,
+            includesLexicon: payload.files[sqliteFileName] != nil,
+            includesCustomBackground: payload.files[ThemeCustomization.customBackgroundImageName] != nil
+        )
+        return (payload, report)
+    }
+
+    /// 恢复前演练：完整解密并校验版本号、JSON 语法、WritingLibrary 与 SQLite 结构完整性，绝不触碰磁盘文件。
+    static func dryRunRestore(data: Data, password: String) throws -> BackupDryRunReport {
+        try dryRunAndDecrypt(data: data, password: password).report
+    }
+
+    /// 校验后通过可恢复事务写回，SQLite 原位恢复以保留现有连接。
+    /// 返回恢复的文件数；失败时保留可重试的回滚日志。
+    @discardableResult
+    static func restoreFiles(_ payload: Payload, lexicon: UserLexicon) throws -> Int {
+        try validatePayload(payload)
         return try LocalRestoreTransaction.perform(files: payload.files, directory: AppGroup.dataDirectory, snapshot: { name in
             if name == sqliteFileName { return try lexicon.backupData() }
             let url = AppGroup.fileURL(name)

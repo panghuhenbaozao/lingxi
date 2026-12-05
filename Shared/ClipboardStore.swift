@@ -59,6 +59,17 @@ enum ClipboardClassifier {
         "验证码", "校验码", "动态码", "确认码", "取件码", "激活码", "口令",
         "code", "otp", "pin", "verify", "verification", "passcode"
     ]
+    private static let idRegex = try? NSRegularExpression(
+        pattern: #"(?<![0-9])[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9])"#
+    )
+    private static let passwordRegex = try? NSRegularExpression(
+        pattern: #"(?:密码|登录密码|支付密码|password|passwd|pwd|secret_key)\s*[：:=is为]\s*\S{6,}"#,
+        options: [.caseInsensitive]
+    )
+    private static let otpRegex = try? NSRegularExpression(
+        pattern: #"(?:验证码|校验码|动态码|确认码|取件码|code|otp|pin)[：:\s为是]*([0-9]{4,8})|([0-9]{4,8})"#,
+        options: [.caseInsensitive]
+    )
 
     static func classify(_ text: String, code: String? = nil) -> ClipboardCategory {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,8 +102,8 @@ enum ClipboardClassifier {
         }
 
         // 2. 18 位中国居民身份证号（含出生年月与末位 0-9/X 校验）
-        let idPattern = #"(?<![0-9])[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?![0-9])"#
-        if trimmed.range(of: idPattern, options: .regularExpression) != nil {
+        let trimmedRange = NSRange(location: 0, length: (trimmed as NSString).length)
+        if let idRegex, idRegex.firstMatch(in: trimmed, range: trimmedRange) != nil {
             return true
         }
 
@@ -105,11 +116,8 @@ enum ClipboardClassifier {
         // 4. 显式密码键值对（排除含"验证码"的正常短信）
         let lower = trimmed.lowercased()
         let isOTP = cueKeywords.contains { lower.contains($0) }
-        if !isOTP {
-            let pwPattern = #"(?:密码|登录密码|支付密码|password|passwd|pwd|secret_key)\s*[：:=is为]\s*\S{6,}"#
-            if trimmed.range(of: pwPattern, options: [.regularExpression, .caseInsensitive]) != nil {
-                return true
-            }
+        if !isOTP, let passwordRegex, passwordRegex.firstMatch(in: trimmed, range: trimmedRange) != nil {
+            return true
         }
 
         return false
@@ -163,8 +171,7 @@ enum ClipboardClassifier {
         }
 
         // 优先提取紧邻关键词后的 4~8 位数字或字母数字混合码
-        let pattern = #"(?:验证码|校验码|动态码|确认码|取件码|code|otp|pin)[：:\s为是]*([0-9]{4,8})|([0-9]{4,8})"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = otpRegex else {
             return nil
         }
         let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
@@ -262,7 +269,10 @@ final class ClipboardStore {
     /// 记录一条新的剪贴板内容（自动去重并保留置顶状态；若命中 L1 敏感证件号/银行卡/密码规则则自动屏蔽）。
     @discardableResult
     static func record(_ rawText: String, changeCount: Int? = nil) -> ClipboardItem? {
-        if LingxiSettings.load().incognitoModeEnabled {
+        if !PrivacyGate.enforce(
+            .recordClipboardHistory,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled)
+        ) {
             if let count = changeCount { markChangeCountHandled(count) }
             return nil
         }
@@ -315,8 +325,33 @@ final class ClipboardStore {
     }
 
     static func clearUnpinned() {
+        _ = clearUnpinnedReturningRemoved()
+    }
+
+    @discardableResult
+    static func clearUnpinnedReturningRemoved() -> [ClipboardItem] {
         var st = storage
+        let removed = st.items.filter { !$0.isPinned }
+        guard !removed.isEmpty else { return [] }
         st.items.removeAll { !$0.isPinned }
+        if let pid = st.pendingBannerItemID, removed.contains(where: { $0.id == pid }) {
+            st.pendingBannerItemID = nil
+        }
+        storage = st
+        return removed
+    }
+
+    static func restoreItems(_ items: [ClipboardItem]) {
+        guard !items.isEmpty else { return }
+        var st = storage
+        var existingIDs = Set(st.items.map(\.id))
+        var existingTexts = Set(st.items.map(\.text))
+        for item in items {
+            if existingIDs.insert(item.id).inserted && existingTexts.insert(item.text).inserted {
+                st.items.append(item)
+            }
+        }
+        st.items = trimUnpinned(sortItems(st.items))
         storage = st
     }
 

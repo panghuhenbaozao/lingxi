@@ -33,6 +33,15 @@ struct PinyinToken: Hashable {
 final class PinyinSegmenter {
     static let maxSyllableLen = 6
     static let maxSegmentations = 6
+    static let longInputFastPathThreshold = 16
+    private static let maxSegCacheEntries = 64
+
+    private let segCacheLock = NSLock()
+    private var segCache: [String: [[PinyinToken]]] = [:]
+    private var segCacheOrder: [String] = []
+    private var t9Cache: [String: [[PinyinToken]]] = [:]
+    private var t9CacheOrder: [String] = []
+    private static let validInitialsSet: Set<Character> = Set("bpmfdtnlgkhjqxrzcsywaoe")
 
     // 雾凇拼音主库使用 lve / nve，因此兼容 lue / nue 以及 jv/qv/xv/yv
     private static let syllableAliases: [String: String] = [
@@ -155,6 +164,7 @@ final class PinyinSegmenter {
 
     let validSyllables: Set<String>
     private let prefixes: Set<String>
+    private let nextLettersByPrefix: [String: Set<Character>]
     private let doublePinyinTables: [InputScheme: [String: [String]]]
 
     let sylToT9: [String: String]
@@ -178,6 +188,16 @@ final class PinyinSegmenter {
             }
         }
         self.prefixes = pref
+
+        var nextByPref: [String: Set<Character>] = [:]
+        nextByPref.reserveCapacity(pref.count)
+        for p in pref where p.count >= 2 {
+            let parent = String(p.dropLast())
+            if let lastCh = p.last {
+                nextByPref[parent, default: []].insert(lastCh)
+            }
+        }
+        self.nextLettersByPrefix = nextByPref
 
         var s2t9: [String: String] = [:]
         var t9Map: [String: [String]] = [:]
@@ -250,22 +270,64 @@ final class PinyinSegmenter {
         return out
     }
 
+    func clearCache() {
+        segCacheLock.lock()
+        segCache.removeAll(keepingCapacity: false)
+        segCacheOrder.removeAll(keepingCapacity: false)
+        t9Cache.removeAll(keepingCapacity: false)
+        t9CacheOrder.removeAll(keepingCapacity: false)
+        segCacheLock.unlock()
+    }
+
     func segmentations(raw: String, scheme: InputScheme) -> [[PinyinToken]] {
         let lower = raw.lowercased()
         guard !lower.isEmpty else { return [] }
-        if scheme.isDoublePinyin, let table = doublePinyinTables[scheme], let layout = Self.layouts[scheme] {
-            return segmentDoublePinyin(lower, table: table, layout: layout)
+        let cacheKey = "\(scheme.rawValue)|\(lower)"
+        segCacheLock.lock()
+        if let cached = segCache[cacheKey] {
+            segCacheLock.unlock()
+            return cached
         }
-        return segmentQuanpin(lower)
+        segCacheLock.unlock()
+
+        let result: [[PinyinToken]]
+        if scheme.isDoublePinyin, let table = doublePinyinTables[scheme], let layout = Self.layouts[scheme] {
+            result = segmentDoublePinyin(lower, table: table, layout: layout)
+        } else {
+            result = segmentQuanpin(lower)
+        }
+
+        segCacheLock.lock()
+        if segCache[cacheKey] == nil {
+            segCache[cacheKey] = result
+            segCacheOrder.append(cacheKey)
+            if segCacheOrder.count > Self.maxSegCacheEntries, let evicted = segCacheOrder.first {
+                segCacheOrder.removeFirst()
+                segCache.removeValue(forKey: evicted)
+            }
+        }
+        segCacheLock.unlock()
+        return result
     }
 
-    /// T9 九宫格数字串切分，支持传入左侧筛选栏锁定的前置音节。
+    /// T9 九宫格数字串切分，支持传入左侧筛选栏锁定的前置音节（带线程安全有界 LRU 缓存）。
     func t9Segmentations(digits: String, lockedPrefixes: [String] = []) -> [[PinyinToken]] {
-        let allowed: Set<Character> = Set(["2", "3", "4", "5", "6", "7", "8", "9", "'"])
-        let clean: String = String(digits.filter { allowed.contains($0) })
+        var clean = ""
+        clean.reserveCapacity(digits.utf8.count)
+        for b in digits.utf8 where (b >= 50 && b <= 57) || b == 39 {
+            clean.unicodeScalars.append(UnicodeScalar(b))
+        }
         if clean.isEmpty {
             return []
         }
+
+        let cacheKey = lockedPrefixes.isEmpty ? clean : "\(clean)|\(lockedPrefixes.joined(separator: ","))"
+        segCacheLock.lock()
+        if let cached = t9Cache[cacheKey] {
+            segCacheLock.unlock()
+            return cached
+        }
+        segCacheLock.unlock()
 
         var results: [[PinyinToken]] = [[]]
         var offset: Int = 0
@@ -310,10 +372,18 @@ final class PinyinSegmenter {
             }
             offset += chunk.count + 1
         }
-        if let first = results.first, !first.isEmpty {
-            return results
+        let finalResult: [[PinyinToken]] = (results.first?.isEmpty == false) ? results : []
+        segCacheLock.lock()
+        if t9Cache[cacheKey] == nil {
+            t9Cache[cacheKey] = finalResult
+            t9CacheOrder.append(cacheKey)
+            if t9CacheOrder.count > Self.maxSegCacheEntries, let evicted = t9CacheOrder.first {
+                t9CacheOrder.removeFirst()
+                t9Cache.removeValue(forKey: evicted)
+            }
         }
-        return []
+        segCacheLock.unlock()
+        return finalResult
     }
 
     private func extractLockedTokens(
@@ -385,15 +455,9 @@ final class PinyinSegmenter {
         guard let seg = segmentations(raw: lower, scheme: .quanpin).first,
               let last = seg.last else { return [] }
 
-        var valid = Set<Character>()
-        let p = last.text
-        for pref in prefixes where pref.count == p.count + 1 && pref.hasPrefix(p) {
-            if let ch = pref.last { valid.insert(ch) }
-        }
-        if last.kind == .complete || (last.kind == .partial && p.count <= 2) {
-            for ch in "bpmfdtnlgkhjqxrzcsywaoe" {
-                valid.insert(ch)
-            }
+        var valid = nextLettersByPrefix[last.text] ?? Set<Character>()
+        if last.kind == .complete || (last.kind == .partial && last.text.count <= 2) {
+            valid.formUnion(Self.validInitialsSet)
         }
         return valid
     }
@@ -411,19 +475,21 @@ final class PinyinSegmenter {
     }
 
     private func segmentQuanpin(_ raw: String) -> [[PinyinToken]] {
+        let fastPath = raw.count > Self.longInputFastPathThreshold
         var results: [[PinyinToken]] = [[PinyinToken]()]
         var offset = 0
         for part in raw.split(separator: "'", omittingEmptySubsequences: false) {
             let chunk = String(part)
             if !chunk.isEmpty {
-                let alts = segmentChunk(chunk, baseOffset: offset)
+                let alts = segmentChunk(chunk, baseOffset: offset, singleBestOnly: fastPath)
+                let segLimit = fastPath ? 1 : Self.maxSegmentations
                 var next: [[PinyinToken]] = []
                 for prefix in results {
                     for alt in alts {
                         next.append(prefix + alt)
-                        if next.count >= Self.maxSegmentations { break }
+                        if next.count >= segLimit { break }
                     }
-                    if next.count >= Self.maxSegmentations { break }
+                    if next.count >= segLimit { break }
                 }
                 results = next
             }
@@ -432,9 +498,10 @@ final class PinyinSegmenter {
         return results.first?.isEmpty == false ? results : []
     }
 
-    private func segmentChunk(_ chunk: String, baseOffset: Int) -> [[PinyinToken]] {
+    private func segmentChunk(_ chunk: String, baseOffset: Int, singleBestOnly: Bool = false) -> [[PinyinToken]] {
         let chars = Array(chunk)
         let n = chars.count
+        let fastPath = singleBestOnly || n > Self.longInputFastPathThreshold
         var cost = Array(repeating: Double.infinity, count: n + 1)
         var preds: [[(Int, PinyinToken.Kind)]] = Array(repeating: [], count: n + 1)
         cost[0] = 0.0
@@ -449,7 +516,7 @@ final class PinyinSegmenter {
                 if nextCost < cost[j] - 1e-9 {
                     cost[j] = nextCost
                     preds[j] = [(i, kind)]
-                } else if abs(nextCost - cost[j]) <= 1e-9 {
+                } else if !fastPath && abs(nextCost - cost[j]) <= 1e-9 {
                     preds[j].append((i, kind))
                 }
             }
@@ -460,9 +527,10 @@ final class PinyinSegmenter {
             }
         }
 
+        let maxOut = fastPath ? 1 : Self.maxSegmentations
         var out: [[PinyinToken]] = []
         func walk(_ j: Int, _ tail: [PinyinToken]) {
-            if out.count >= Self.maxSegmentations { return }
+            if out.count >= maxOut { return }
             if j == 0 {
                 out.append(tail.reversed())
                 return
@@ -472,12 +540,14 @@ final class PinyinSegmenter {
                 let norm = Self.syllableAliases[rawPiece] ?? rawPiece
                 let token = PinyinToken(text: norm, raw: rawPiece, kind: kind, end: baseOffset + j)
                 walk(i, tail + [token])
+                if fastPath && !out.isEmpty { return }
             }
         }
         walk(n, [])
 
         // 单音节歧义补充切分：如 xian -> [xian] 外额外补充 [xi, an]，让「西安」无需手动加隔音符即可进 Top-5
-        if out.count < Self.maxSegmentations,
+        if !fastPath,
+           out.count < Self.maxSegmentations,
            let first = out.first,
            first.count == 1,
            first[0].kind == .complete,
@@ -500,7 +570,8 @@ final class PinyinSegmenter {
         }
 
         // 含 zh/ch/sh 的简拼补充纯单字母切分：如 gzh -> [g, zh] 外补充 [g, z, h]，让「公众号」自然命中
-        if out.count < Self.maxSegmentations,
+        if !fastPath,
+           out.count < Self.maxSegmentations,
            (2...8).contains(n),
            (chunk.contains("zh") || chunk.contains("ch") || chunk.contains("sh")),
            !(out.first?.allSatisfy { $0.kind == .complete } ?? false),

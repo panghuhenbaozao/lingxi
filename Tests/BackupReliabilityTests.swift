@@ -129,4 +129,40 @@ final class BackupReliabilityTests: XCTestCase {
         XCTAssertThrowsError(try db.restore(data: Data("broken".utf8)))
         XCTAssertNotNil(db.fetchVaultNote(slug: note.slug))
     }
+
+    func testDryRunRestoreValidatesPayloadWithoutMutatingLiveFiles() throws {
+        let validPayload = LingxiBackup.Payload(
+            schemaVersion: LingxiBackup.currentSchemaVersion,
+            createdAt: Date(timeIntervalSince1970: 1_760_000_123),
+            files: [
+                "lingxi_settings.json": Data(#"{"candidateBarHeight":52}"#.utf8)
+            ]
+        )
+        let encrypted = try LingxiBackup.encrypt(password: "strong-pass-123", payload: validPayload, appVersion: "7.1.0")
+        let dryAndPayload = try LingxiBackup.dryRunAndDecrypt(data: encrypted, password: "strong-pass-123")
+        XCTAssertEqual(dryAndPayload.payload.files.count, 1)
+        let report = dryAndPayload.report
+        XCTAssertEqual(report.schemaVersion, LingxiBackup.currentSchemaVersion)
+        XCTAssertEqual(report.appVersion, "7.1.0")
+        XCTAssertEqual(report.fileCount, 1)
+        XCTAssertEqual(report.fileNames, ["lingxi_settings.json"])
+        XCTAssertFalse(report.includesLexicon)
+        XCTAssertEqual(try LingxiBackup.dryRunRestore(data: encrypted, password: "strong-pass-123"), report)
+
+        let badJSONPayload = LingxiBackup.Payload(
+            schemaVersion: LingxiBackup.currentSchemaVersion,
+            createdAt: Date(),
+            files: ["lingxi_settings.json": Data("{corrupt-json".utf8)]
+        )
+        let badJSONEncrypted = try LingxiBackup.encrypt(password: "strong-pass-123", payload: badJSONPayload, appVersion: "7.1.0")
+        XCTAssertThrowsError(try LingxiBackup.dryRunRestore(data: badJSONEncrypted, password: "strong-pass-123"))
+
+        let badSQLitePayload = LingxiBackup.Payload(
+            schemaVersion: LingxiBackup.currentSchemaVersion,
+            createdAt: Date(),
+            files: [LingxiBackup.sqliteFileName: Data("not-sqlite-header".utf8)]
+        )
+        let badSQLEncrypted = try LingxiBackup.encrypt(password: "strong-pass-123", payload: badSQLitePayload, appVersion: "7.1.0")
+        XCTAssertThrowsError(try LingxiBackup.dryRunRestore(data: badSQLEncrypted, password: "strong-pass-123"))
+    }
 }

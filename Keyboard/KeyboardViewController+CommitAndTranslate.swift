@@ -1,0 +1,619 @@
+import AVFoundation
+import UIKit
+
+extension KeyboardViewController {
+    // MARK: - 文本插入、盘古空格、成对标点、AI 草稿 & 边打边译拦截
+
+    @discardableResult
+    func insertFinalText(_ text: String, checkPairing: Bool, replacingMarkedLength: Int = 0, recordTypingStats: Bool = true) -> String {
+        if text != "\n" {
+            if let draft = aiPromptDraft {
+                aiPromptDraft = draft + text
+                refreshToolbar()
+                return text
+            }
+
+            if isTranslateMode {
+                appendToTranslateSource(text)
+                return text
+            }
+        }
+
+        var inserted = text
+        performEdit {
+            if checkPairing && self.settings.autoPairPunctuation {
+                // 1) 光标右侧紧邻即将输入的闭括号时，直接越过不重复插入
+                let nextChar = self.textDocumentProxy.documentContextAfterInput?.first
+                if PairedBracketHelper.shouldSkipCloser(text, nextChar: nextChar) {
+                    self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1)
+                    inserted = ""
+                    return
+                }
+                // 2) 符号面板/下划映射直接输入成对符号（如 `()` `{}` `[]` `「」` `《》`）时自动将光标置入括号中央
+                if PairedBracketHelper.shouldAutoPlaceCursorInside(text) {
+                    self.textDocumentProxy.insertText(text)
+                    self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+                    inserted = text
+                    return
+                }
+                // 3) 单个开括号自动补全整对并将光标置中
+                if let paired = PairedBracketHelper.expandedPair(for: text) {
+                    self.textDocumentProxy.insertText(paired)
+                    self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+                    inserted = paired
+                    return
+                }
+            }
+
+            if self.shouldAllowPanguSpace,
+               text != "\n",
+               (self.settings.panguSpaceLetters || self.settings.panguSpaceDigits) {
+                var effectiveBefore = self.textDocumentProxy.documentContextBeforeInput
+                if replacingMarkedLength > 0, let rawBefore = effectiveBefore {
+                    effectiveBefore = rawBefore.count >= replacingMarkedLength
+                        ? String(rawBefore.dropLast(replacingMarkedLength))
+                        : ""
+                }
+                if PanguSpacer.needsLeadingSpace(
+                    beforeCursor: effectiveBefore,
+                    inserting: text,
+                    spaceLetters: self.settings.panguSpaceLetters,
+                    spaceDigits: self.settings.panguSpaceDigits
+                ) {
+                    inserted = " " + text
+                    self.textDocumentProxy.insertText(inserted)
+                    return
+                }
+            }
+
+            self.textDocumentProxy.insertText(text)
+        }
+        // 本地同步更新宿主快照，免去下一次敲键跨进程重读 documentContextBeforeInput
+        if hostSnapshot.isValid {
+            hostSnapshot.beforeInput = (hostSnapshot.beforeInput ?? "") + inserted
+            hostSnapshot.selectedText = nil
+        }
+        if inserted != "\n" && recordTypingStats {
+            TypingStatsStore.shared.recordCommit(text: inserted, context: typingStatsContext())
+        }
+        // 习惯画像与草稿防丢黑匣子：无痕模式/密码/邮箱/网址框与强密码绝不采集
+        if self.shouldAllowPanguSpace, !self.settings.incognitoModeEnabled, !inserted.isEmpty {
+            if skipNextDraftCapture {
+                skipNextDraftCapture = false
+            } else if settings.draftRecoveryEnabled {
+                if inserted == "\n" {
+                    flushDraftRecoveryIfNeeded()
+                } else {
+                    activeDraftSessionBuffer += inserted
+                    if activeDraftSessionBuffer.count > DraftRecoveryStore.maxDraftChars {
+                        activeDraftSessionBuffer = String(activeDraftSessionBuffer.suffix(DraftRecoveryStore.maxDraftChars))
+                    }
+                    if activeDraftSessionBuffer.count >= DraftRecoveryStore.minCaptureLength,
+                       let lastCh = inserted.last, "。！？!?；;\n".contains(lastCh) {
+                        DraftRecoveryStore.record(
+                            activeDraftSessionBuffer,
+                            isSecureField: isSecureField,
+                            isIncognito: settings.incognitoModeEnabled,
+                            enabled: settings.draftRecoveryEnabled
+                        )
+                    }
+                }
+            }
+            if inserted != "\n" && allowsPersonalLearning {
+                habitBuffer.recordCommittedText(inserted)
+                if habitBuffer.shouldAutoFlush {
+                    flushTypingHabitSessionIfNeeded()
+                }
+            }
+        } else {
+            skipNextDraftCapture = false
+        }
+        return inserted
+    }
+
+    func flushDraftRecoveryIfNeeded() {
+        guard settings.draftRecoveryEnabled, !isSecureField, !settings.incognitoModeEnabled else {
+            activeDraftSessionBuffer = ""
+            return
+        }
+        let candidate = activeDraftSessionBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostBefore = (hostSnapshot.beforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let best = hostBefore.count > candidate.count ? hostBefore : candidate
+        if best.count >= DraftRecoveryStore.minCaptureLength {
+            habitBuffer.longDraftCount += 1
+            DraftRecoveryStore.record(
+                best,
+                isSecureField: isSecureField,
+                isIncognito: settings.incognitoModeEnabled,
+                enabled: settings.draftRecoveryEnabled
+            )
+        }
+        activeDraftSessionBuffer = ""
+    }
+
+    func speakSelectedCandidateIfEnabled(_ word: String) {
+        guard settings.speakSelectedCandidateEnabled,
+              !settings.incognitoModeEnabled,
+              !isSecureField else { return }
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 16 else { return }
+        if candidateSpeaker.isSpeaking {
+            candidateSpeaker.stopSpeaking(at: .immediate)
+        }
+        let utterance = AVSpeechUtterance(string: trimmed)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
+        utterance.volume = 0.65
+        candidateSpeaker.speak(utterance)
+    }
+
+    func flushTypingHabitSessionIfNeeded() {
+        guard allowsPersonalLearning,
+              let payloads = habitBuffer.buildFlushPayloads(
+                  settings: settings,
+                  isSearchField: cachedKeyboardType == .webSearch
+              ) else {
+            habitBuffer.reset()
+            return
+        }
+        let settingsSnapshot = settings
+        habitBuffer.reset()
+        // 异步落盘，彻底避免每打满 8 字时主线程同步写 JSON / SQLite 引发掉帧
+        learningQueue.async { [weak self] in
+            let updatedProfile = TypingHabitTracker.shared.recordTypingEvent(payloads.event)
+            AICognitiveMemoryDB.shared.recordTypingObservation(payloads.observation)
+            // 若开启「AI 全权自动托管」，每 15 分钟在后台静默评估本地 SQLite 数据库并自动开启匹配的新功能
+            if settingsSnapshot.aiAutopilotMode == .fullAutopilot {
+                let nowTs = Int(Date().timeIntervalSince1970)
+                let lastRun = Int(AICognitiveMemoryDB.shared.getMeta("last_autopilot_run_at") ?? "0") ?? 0
+                if nowTs - lastRun >= 900 {
+                    var mutableSettings = settingsSnapshot
+                    let outcome = AIAutopilotController.evaluateAndApplyLocal(
+                        settings: &mutableSettings,
+                        db: .shared,
+                        habitProfile: updatedProfile,
+                        applyChanges: false
+                    )
+                    if !outcome.suggestedChanges.isEmpty {
+                        DispatchQueue.main.async {
+                            guard let self else { return }
+                            self.pendingAutopilot = (settingsSnapshot, outcome.suggestedChanges)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func applyPendingAutopilotChanges() {
+        guard let pending = pendingAutopilot else { return }
+        pendingAutopilot = nil
+        guard settings.aiAutopilotMode == .fullAutopilot, allowsPersonalLearning else { return }
+        let db = AICognitiveMemoryDB.shared
+        var proposed = pending.original
+        let eligible = pending.changes.filter {
+            AIAutopilotController.canAdjust($0.settingKey, settings: settings, db: db)
+        }
+        for change in eligible {
+            _ = AIAutopilotController.writeSettingValue(change.settingKey, value: change.targetValue, into: &proposed)
+        }
+        var merged = AIAutopilotController.mergingChanges(from: pending.original, proposed: proposed, into: settings)
+        for change in eligible where change.isTrialRollback
+            && AIAutopilotController.readSettingValue(change.settingKey, from: merged) == change.targetValue {
+            merged.aiAutopilotPausedKeys = Array(Set(merged.aiAutopilotPausedKeys + [change.settingKey])).sorted()
+        }
+        guard merged != settings, merged.save() else { return }
+        for change in eligible where AIAutopilotController.readSettingValue(change.settingKey, from: settings) == change.currentValue
+            && AIAutopilotController.readSettingValue(change.settingKey, from: merged) == change.targetValue {
+            AIAutopilotController.recordAppliedChange(change, db: db, source: "local_auto", settings: merged)
+        }
+        settings = merged
+        applyThemeAndSettings()
+    }
+
+    func insertDirectlyIntoHost(_ text: String) {
+        performEdit {
+            if self.shouldAllowPanguSpace,
+               text != "\n",
+               (self.settings.panguSpaceLetters || self.settings.panguSpaceDigits),
+               PanguSpacer.needsLeadingSpace(
+                   beforeCursor: self.activeContextBeforeCursor,
+                   inserting: text,
+                   spaceLetters: self.settings.panguSpaceLetters,
+                   spaceDigits: self.settings.panguSpaceDigits
+               ) {
+                self.textDocumentProxy.insertText(" " + text)
+                if self.hostSnapshot.isValid {
+                    self.hostSnapshot.beforeInput = (self.hostSnapshot.beforeInput ?? "") + " " + text
+                    self.hostSnapshot.selectedText = nil
+                }
+            } else {
+                self.textDocumentProxy.insertText(text)
+                if self.hostSnapshot.isValid {
+                    self.hostSnapshot.beforeInput = (self.hostSnapshot.beforeInput ?? "") + text
+                    self.hostSnapshot.selectedText = nil
+                }
+            }
+        }
+        if text != "\n" {
+            TypingStatsStore.shared.recordCommit(text: text, context: typingStatsContext(typed: false))
+        }
+    }
+
+    /// 上屏 AI 回答或翻译结果后彻底收起翻译框与 AI 草稿态，立刻恢复正常键盘与宿主「发送」键。
+    func exitTransientAIAndTranslateModes() {
+        cancelLiveTranslation()
+        aiPromptDraft = nil
+        isTranslateMode = false
+        translateSourceBuffer = ""
+        translatePreviewText = ""
+        translateIsStreaming = false
+        translateErrorText = nil
+    }
+
+    func commitPickedSingleCharacter(_ ch: String) {
+        isCandidatesExpanded = false
+        ensureCandidatesFreshBeforeCommit()
+        if !settings.inputScheme.isWubi, let candidate = currentCandidates.first {
+            let syllables = candidate.py.split(separator: "'")
+            let characters = Array(candidate.word)
+            if syllables.count == characters.count, !syllables.isEmpty,
+               let index = (characters.first.map(String.init) == ch ? 0 :
+                    (characters.last.map(String.init) == ch ? characters.count - 1 : nil)) {
+                let single = PinyinCandidate(word: ch, py: String(syllables[index]), lp: candidate.lp,
+                    consumed: rawComposing.count, isExact: true, source: .dictionary)
+                commitCandidate(single)
+                refreshUI()
+                return
+            }
+        }
+        let chosen = settings.traditionalChineseEnabled ? ChineseScriptConverter.toTraditional(ch, variant: settings.traditionalVariant) : ch
+        clearAllComposing()
+        _ = insertFinalText(chosen, checkPairing: false)
+        lastCommittedWord = ch
+        updateIdleSuggestions()
+        refreshUI()
+    }
+
+    func toggleTranslateMode() {
+        if isTranslateMode {
+            cancelLiveTranslation()
+            isTranslateMode = false
+            translateSourceBuffer = ""
+            translatePreviewText = ""
+            translateIsStreaming = false
+            translateErrorText = nil
+            refreshUI()
+        } else {
+            aiPromptDraft = nil
+            clearAllComposing()
+            if !AppGroup.isAvailable && hasFullAccess {
+                _ = tryImportBridgeTokenFromPasteboardIfPresent()
+            }
+            isTranslateMode = true
+            translateSourceBuffer = ""
+            translatePreviewText = ""
+            translateIsStreaming = false
+            if !hasFullAccess {
+                translateErrorText = "需开启「允许完全访问」才可联网翻译"
+            } else if !AIConfig.load().isConfigured {
+                translateErrorText = "请先在 App 中填写 AI Key"
+            } else {
+                translateErrorText = nil
+            }
+            switchToPanel(.letters)
+        }
+    }
+
+    func cycleTranslateTargetLanguage() {
+        let langs = TranslateTargetLanguage.allCases.map(\.rawValue)
+        if let idx = langs.firstIndex(of: settings.translateTargetLang) {
+            settings.translateTargetLang = langs[(idx + 1) % langs.count]
+        } else {
+            settings.translateTargetLang = langs.first ?? "英文"
+        }
+        settings.save()
+        translateErrorText = nil
+        if !translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            triggerTranslation(immediately: true)
+        } else {
+            refreshToolbar()
+        }
+    }
+
+    func appendToTranslateSource(_ text: String) {
+        translateSourceBuffer.append(text)
+        let immediate = text.last.map { "。？！?!.\n".contains($0) } ?? false
+        if immediate {
+            triggerTranslation(immediately: true)
+        } else {
+            scheduleLiveTranslation(for: translateSourceBuffer)
+        }
+    }
+
+    func cancelLiveTranslation() {
+        translateDebounceWorkItem?.cancel()
+        translateDebounceWorkItem = nil
+        translateTask?.cancel()
+        translateTask = nil
+    }
+
+    func scheduleLiveTranslation(for source: String) {
+        translateDebounceWorkItem?.cancel()
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            cancelLiveTranslation()
+            translatePreviewText = ""
+            translateIsStreaming = false
+            translateErrorText = nil
+            refreshToolbar()
+            return
+        }
+
+        let key = "\(settings.translateTargetLang)|\(settings.translateFormalTone)|\(trimmed)"
+        if let cached = translateCache[key] {
+            cancelLiveTranslation()
+            translatePreviewText = cached
+            translateIsStreaming = false
+            translateErrorText = nil
+            refreshToolbar()
+            return
+        }
+
+        translateErrorText = nil
+        refreshToolbar()
+        let work = DispatchWorkItem { [weak self] in
+            self?.triggerTranslation(immediately: true)
+        }
+        translateDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+    }
+
+    func triggerTranslation(immediately: Bool) {
+        _ = immediately
+        translateDebounceWorkItem?.cancel()
+        translateDebounceWorkItem = nil
+
+        let sourceSnapshot = translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let langSnapshot = settings.translateTargetLang
+        let formalSnapshot = settings.translateFormalTone
+        guard !sourceSnapshot.isEmpty else {
+            cancelLiveTranslation()
+            translatePreviewText = ""
+            translateIsStreaming = false
+            translateErrorText = nil
+            refreshToolbar()
+            return
+        }
+
+        let cacheKey = "\(langSnapshot)|\(formalSnapshot)|\(sourceSnapshot)"
+        if let cached = translateCache[cacheKey] {
+            translateTask?.cancel()
+            translatePreviewText = cached
+            translateIsStreaming = false
+            translateErrorText = nil
+            refreshToolbar()
+            return
+        }
+
+        guard hasFullAccess else {
+            translateIsStreaming = false
+            translateErrorText = "需开启「允许完全访问」才可联网翻译"
+            refreshToolbar()
+            return
+        }
+
+        let cfg = AIConfig.load()
+        guard cfg.isConfigured else {
+            translateIsStreaming = false
+            translateErrorText = "请先在 App 中填写 AI Key"
+            refreshToolbar()
+            return
+        }
+
+        translateTask?.cancel()
+        translatePreviewText = ""
+        translateIsStreaming = true
+        translateErrorText = nil
+        refreshToolbar()
+
+        translateTask = Task { [weak self] in
+            var accumulated = ""
+            guard let self else { return }
+            do {
+                let system = TranslateTargetLanguage.systemPrompt(for: langSnapshot, formal: formalSnapshot)
+                for try await chunk in self.translateClient.streamText(
+                    prompt: sourceSnapshot,
+                    systemInstruction: system,
+                    config: cfg,
+                    featureTag: "live_translate",
+                    preferFast: true
+                ) {
+                    try Task.checkCancellation()
+                    accumulated += chunk
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              self.isTranslateMode,
+                              self.settings.translateTargetLang == langSnapshot,
+                              self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
+                            return
+                        }
+                        self.translatePreviewText = AITextSanitizer.clean(accumulated, streaming: true)
+                        self.translateIsStreaming = true
+                        self.translateErrorText = nil
+                        self.refreshToolbar()
+                    }
+                }
+                try Task.checkCancellation()
+                let finalResult = AITextSanitizer.clean(accumulated, streaming: false)
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.isTranslateMode,
+                          self.settings.translateTargetLang == langSnapshot,
+                          self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
+                        return
+                    }
+                    self.translatePreviewText = finalResult
+                    self.translateIsStreaming = false
+                    if !finalResult.isEmpty {
+                        self.storeTranslateCache(key: cacheKey, value: finalResult)
+                    }
+                    self.refreshToolbar()
+                }
+            } catch is CancellationError {
+                // 正常取消（继续输入或退出译模式）
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self,
+                          self.isTranslateMode,
+                          self.settings.translateTargetLang == langSnapshot,
+                          self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
+                        return
+                    }
+                    self.translateIsStreaming = false
+                    self.translateErrorText = AIErrorPresenter.format(error)
+                    self.refreshToolbar()
+                }
+            }
+        }
+    }
+
+    private func storeTranslateCache(key: String, value: String) {
+        if translateCache[key] == nil {
+            if translateCacheOrder.count >= Self.maxTranslateCacheEntries, let oldest = translateCacheOrder.first {
+                translateCacheOrder.removeFirst()
+                translateCache.removeValue(forKey: oldest)
+            }
+            translateCacheOrder.append(key)
+        }
+        translateCache[key] = value
+    }
+
+    func commitTranslatedOutput() {
+        let out = translatePreviewText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let src = translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !out.isEmpty else { return }
+        lastSelectionUndo = nil
+        insertDirectlyIntoHost(out)
+        AIRecentHistoryStore.record(title: "实时翻译", output: out, prompt: src)
+        // 上屏后自动关闭翻译框架并恢复普通键盘，确保紧接着点「发送」键能直接发出去！
+        exitTransientAIAndTranslateModes()
+        refreshUI()
+    }
+
+    func commitTranslateSourceOutput() {
+        let out = translateSourceBuffer
+        guard !out.isEmpty else { return }
+        lastSelectionUndo = nil
+        insertDirectlyIntoHost(out)
+        exitTransientAIAndTranslateModes()
+        refreshUI()
+    }
+
+    func applyActiveStylishFont(_ text: String) -> String {
+        let style = StylishFontStyle(rawValue: settings.stylishFontID) ?? .normal
+        return StylishTextConverter.convert(text, style: style)
+    }
+
+    func performEdit(_ block: () -> Void) {
+        lastInternalEditTime = CACurrentMediaTime()
+        block()
+        lastInternalEditTime = CACurrentMediaTime()
+    }
+
+    func autoCapitalizeIfNeeded() {
+        guard isEnglishMode, settings.autoCapitalizeEnglish, shiftState != .capsLocked else { return }
+        let before = aiPromptDraft ?? (isTranslateMode ? translateSourceBuffer : (textDocumentProxy.documentContextBeforeInput ?? ""))
+        let trimmed = before.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || before.hasSuffix(". ") || before.hasSuffix("! ") || before.hasSuffix("? ") || before.hasSuffix("\n") {
+            shiftState = .shifted
+        } else if shiftState == .shifted {
+            shiftState = .lowercase
+        }
+        refreshCanvas()
+    }
+
+    // MARK: - 剪贴板与 AI
+
+    func refreshClipboardState(force: Bool = true) {
+        guard !isSecureField else {
+            pasteMonitor.dismissCurrent()
+            refreshToolbar()
+            return
+        }
+        // 严格启用零弹窗模式（allowProactiveStringRead: false），防止打开键盘时弹出系统「允许粘贴」提示
+        pasteMonitor.refresh(settings: settings, force: force, allowProactiveStringRead: false) { [weak self] _ in
+            self?.refreshToolbar()
+        }
+    }
+
+    func handleCapturedPasteFromToolbar(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(SideloadConfigBridge.tokenPrefix) {
+            switchToPanel(.quickSettings)
+            importBridgeTokenAsync(trimmed, pasteboardChangeCount: UIPasteboard.general.changeCount)
+            return
+        }
+        if trimmed.hasPrefix(KeyboardConfigTransfer.receiptPrefix) || trimmed.hasPrefix(KeyboardDataReceipt.prefix) { return }
+        feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
+        let result = pasteMonitor.handleCapturedPaste(text, settings: settings)
+        if result.shouldOfferOTPChoice {
+            refreshToolbar()
+        } else {
+            insertFinalText(text, checkPairing: false, recordTypingStats: false)
+            refreshToolbar()
+        }
+    }
+
+    func openAIPanel(preferredAction: AIPresetAction?, explicitClipboard: String?) {
+        commitRawIfNeeded()
+        if !AppGroup.isAvailable && hasFullAccess {
+            if tryImportBridgeTokenFromPasteboardIfPresent() {
+                refreshCachedAIPrefs()
+            }
+        }
+        switchToPanel(.ai)
+        let hostBefore = textDocumentProxy.documentContextBeforeInput ?? ""
+        let rawBefore = (hostBefore.isEmpty && isTranslateMode && !translateSourceBuffer.isEmpty) ? translateSourceBuffer : hostBefore
+        let ctxLimit = cachedAIContextCharLimit
+        let before = rawBefore.count > ctxLimit ? String(rawBefore.suffix(ctxLimit)) : rawBefore
+        aiPanel.prepare(
+            theme: resolvedTheme,
+            hasFullAccess: hasFullAccess,
+            beforeCursor: before,
+            clipboardText: explicitClipboard,
+            preferredAction: preferredAction
+        )
+    }
+
+    // MARK: - 撤销删除
+
+    func setUndoBuffer(text: String, wasComposing: Bool) {
+        guard !text.isEmpty else { return }
+        undoBuffer = (text, wasComposing)
+        undoHideTimer?.invalidate()
+        undoHideTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
+            self?.clearUndoBuffer()
+        }
+        refreshToolbar()
+    }
+
+    func clearUndoBuffer() {
+        guard undoBuffer != nil else { return }
+        undoBuffer = nil
+        undoHideTimer?.invalidate()
+        undoHideTimer = nil
+        refreshToolbar()
+    }
+
+    func restoreUndoBuffer() {
+        guard let undo = undoBuffer else { return }
+        clearUndoBuffer()
+        if undo.wasComposing {
+            rawComposing = undo.deletedText
+            recomputeCandidates()
+        } else {
+            insertFinalText(undo.deletedText, checkPairing: false, recordTypingStats: false)
+        }
+    }
+}

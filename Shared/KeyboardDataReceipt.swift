@@ -83,7 +83,7 @@ enum KeyboardDataReceipt {
         return payload
     }
 
-    static var importURL: URL { URL(string: "lingxi://keyboard-data")! }
+    static var importURL: URL? { URL(string: "lingxi://keyboard-data") }
 
     /// 小回执直接放进回调地址；大回执返回 nil，由调用方改用本机剪贴板。
     static func callbackURL(for token: String) -> URL? {

@@ -63,10 +63,10 @@ enum AIServiceBalance {
             }
         }
 
-        var url: URL {
+        var url: URL? {
             switch self {
-            case .deepSeek: return URL(string: "https://api.deepseek.com/user/balance")!
-            case .openRouter: return URL(string: "https://openrouter.ai/api/v1/key")!
+            case .deepSeek: return URL(string: "https://api.deepseek.com/user/balance")
+            case .openRouter: return URL(string: "https://openrouter.ai/api/v1/key")
             }
         }
 
@@ -138,7 +138,8 @@ enum AIServiceBalance {
     static func fetch(_ endpoint: Endpoint, key rawKey: String, timeout: TimeInterval = 15) async throws -> AIServiceBalanceInfo {
         let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw AIServiceBalanceError.missingKey }
-        var request = URLRequest(url: endpoint.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        guard let requestURL = endpoint.url else { throw AIServiceBalanceError.network }
+        var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "GET"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -151,6 +152,7 @@ enum AIServiceBalance {
         let data: Data
         let response: URLResponse
         do {
+            NetworkAuditTracker.record(.balance)
             (data, response) = try await session.data(for: request)
         } catch {
             if Task.isCancelled { throw CancellationError() }

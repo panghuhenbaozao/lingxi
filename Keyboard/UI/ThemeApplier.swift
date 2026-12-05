@@ -81,24 +81,10 @@ struct ResolvedTheme {
         )
     }
 
-    /// 按键盘实际尺寸进行 ImageIO 降采样，将内存控制在 ~1.5MB 以内，防止 Jetsam 杀掉键盘扩展。
+    /// 委托共享 `ImageDownsampler` 进行 ImageIO 降采样，将内存控制在安全水位以内，防止 Jetsam 杀掉键盘扩展。
     private static func loadDownsampledImage(at url: URL, targetPointSize: CGSize) -> UIImage? {
-        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary) else {
-            return nil
-        }
-        // 严格限制壁纸像素长边 <= 1024px，防止 iPad Pro 横屏 (1366pt) 下 2x 解码 2732px (~30 MB RGBA) 触发 Jetsam
-        let maxDim = min(1024.0, max(max(targetPointSize.width, targetPointSize.height) * 1.5, 640.0))
-        let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxDim,
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
-            return nil
-        }
-        return UIImage(cgImage: cgImage)
+        let maxDim = min(ImageDownsampler.defaultMaxPixelSize, max(max(targetPointSize.width, targetPointSize.height) * 1.5, 640.0))
+        return ImageDownsampler.downsample(url: url, maxPixelSize: maxDim, useCache: false)
     }
 }
 

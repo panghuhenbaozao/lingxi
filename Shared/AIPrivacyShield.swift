@@ -26,6 +26,32 @@ enum AIPrivacyShield {
         var hasRedactions: Bool { !hits.isEmpty }
     }
 
+    private struct CompiledRule {
+        let regex: NSRegularExpression
+        let tag: String
+        let category: String
+        let validator: ((String) -> Bool)?
+    }
+
+    private static let compiledRules: [CompiledRule] = {
+        let defs: [(pattern: String, tag: String, category: String, validator: ((String) -> Bool)?)] = [
+            (#"(?:sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|lx_live_[A-Za-z0-9_\-]{12,}|lxb_live_[A-Za-z0-9_\-]{12,})"#, "SECRET", "API 密钥", nil),
+            (#"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"#, "ID", "身份证号", nil),
+            (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "EMAIL", "电子邮箱", nil),
+            (#"(?<!\d)1[3-9]\d{9}(?!\d)"#, "PHONE", "手机号", nil),
+            (#"(?<!\d)(?:\d[ -]?){15,19}(?!\d)"#, "CARD", "银行卡号", { candidate in
+                let digits = candidate.filter(\.isNumber)
+                guard digits.count >= 15 && digits.count <= 19 else { return false }
+                return Self.passesLuhn(digits)
+            }),
+            (#"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d)"#, "IP", "IP 地址", nil),
+        ]
+        return defs.compactMap { def in
+            guard let regex = try? NSRegularExpression(pattern: def.pattern) else { return nil }
+            return CompiledRule(regex: regex, tag: def.tag, category: def.category, validator: def.validator)
+        }
+    }()
+
     /// 对发往大模型的文本进行本地脱敏：自动识别自定义隐私词、密钥、身份证、邮箱、手机号、银行卡与 IPv4。
     static func sanitize(_ text: String, customTerms: [String] = []) -> RedactionResult {
         guard !text.isEmpty else {
@@ -62,21 +88,8 @@ enum AIPrivacyShield {
         }
 
         // 2. 正则规则扫描（先扫描高特征长串，避免被手机号等短规则误切）
-        let rules: [(pattern: String, tag: String, category: String, validator: ((String) -> Bool)?)] = [
-            (#"(?:sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|lx_live_[A-Za-z0-9_\-]{12,}|lxb_live_[A-Za-z0-9_\-]{12,})"#, "SECRET", "API 密钥", nil),
-            (#"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"#, "ID", "身份证号", nil),
-            (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "EMAIL", "电子邮箱", nil),
-            (#"(?<!\d)1[3-9]\d{9}(?!\d)"#, "PHONE", "手机号", nil),
-            (#"(?<!\d)(?:\d[ -]?){15,19}(?!\d)"#, "CARD", "银行卡号", { candidate in
-                let digits = candidate.filter(\.isNumber)
-                guard digits.count >= 15 && digits.count <= 19 else { return false }
-                return Self.passesLuhn(digits)
-            }),
-            (#"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d)"#, "IP", "IP 地址", nil),
-        ]
-
-        for rule in rules {
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern) else { continue }
+        for rule in Self.compiledRules {
+            let regex = rule.regex
             let ns = working as NSString
             let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
             guard !matches.isEmpty else { continue }

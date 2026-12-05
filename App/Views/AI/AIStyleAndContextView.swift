@@ -571,7 +571,7 @@ struct StyleDNACompareSheet: View {
                     let f = AITextSanitizer.clean(acc, streaming: false)
                     await MainActor.run { plainOutput = f }
                 } catch {
-                    await MainActor.run { errorMsg = error.localizedDescription }
+                    await MainActor.run { errorMsg = AIErrorPresenter.format(error) }
                 }
             }()
             async let sTask: Void = {
@@ -585,7 +585,7 @@ struct StyleDNACompareSheet: View {
                     let f = AITextSanitizer.clean(acc, streaming: false)
                     await MainActor.run { styledOutput = f }
                 } catch {
-                    await MainActor.run { errorMsg = error.localizedDescription }
+                    await MainActor.run { errorMsg = AIErrorPresenter.format(error) }
                 }
             }()
             _ = await (pTask, sTask)

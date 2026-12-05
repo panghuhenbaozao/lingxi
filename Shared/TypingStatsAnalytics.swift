@@ -127,6 +127,12 @@ struct TypingStatsAnalytics {
 
     var dailyRows: [TypingStatsDayRow] { sortedRows }
 
+    /// 计算将要被「清除所选日期之前」操作移除的天数与累计字数，避免盲删。
+    func clearPreview(before cutoff: Date) -> (days: Int, chars: Int) {
+        let affected = sortedRows.filter { $0.date < cutoff && $0.stat.chars > 0 }
+        return (affected.count, affected.reduce(0) { $0 + $1.stat.chars })
+    }
+
     func interval(period: TypingStatsPeriod, anchor: Date) -> DateInterval {
         let selected = min(anchor, now)
         if period == .all {

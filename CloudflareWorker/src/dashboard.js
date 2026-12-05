@@ -495,7 +495,7 @@ function renderPacks(packs) {
 function renderB2B(clients) {
   const tb = document.getElementById('b2b-tb');
   if (!clients.length) { tb.innerHTML = '<tr><td colspan="5" style="color:var(--mut)">暂无 B 端企业客户，输入机构名即可签发密钥。</td></tr>'; return; }
-  tb.innerHTML = clients.map(c => '<tr><td><strong>' + esc(c.org) + '</strong></td><td class="mono">' + esc(c.keyPrefix) + '</td><td class="mono" style="font-size:11px">' + esc(c.scopes) + '</td><td class="mono">' + c.callCount + ' 次 / ' + c.billableUnits + ' 单元</td><td><button class="btn" style="padding:4px 10px" onclick="simB2B(\'' + esc(c.id) + '\')">模拟计费查询</button></td></tr>').join('');
+  tb.innerHTML = clients.map(c => '<tr><td><strong>' + esc(c.org) + '</strong></td><td class="mono">' + esc(c.keyPrefix) + '</td><td class="mono" style="font-size:11px">' + esc(c.scopes) + '</td><td class="mono">' + c.callCount + ' 次 / ' + c.billableUnits + ' 单元</td><td><button class="btn" style="padding:4px 10px" data-b2b-id="' + esc(c.id) + '" onclick="simB2B(this.dataset.b2bId)">模拟计费查询</button></td></tr>').join('');
 }
 
 function renderAudits(consents, audits) {

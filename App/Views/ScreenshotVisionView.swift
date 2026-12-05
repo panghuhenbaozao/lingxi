@@ -140,7 +140,7 @@ struct ScreenshotVisionView: View {
                 isLoadingImage = true
                 Task {
                     let data = try? await newItem.loadTransferable(type: Data.self)
-                    let img = data.flatMap { UIImage(data: $0) }
+                    let img = data.flatMap { ImageDownsampler.downsample(data: $0, maxPixelSize: 1024) }
                     await MainActor.run {
                         self.isLoadingImage = false
                         self.photoPickerItem = nil
@@ -728,7 +728,7 @@ struct ScreenshotVisionView: View {
                         await MainActor.run {
                             self.isAnalyzing = false
                             self.statusIsError = true
-                            self.statusBanner = "识别失败：\(error.localizedDescription)"
+                            self.statusBanner = AIErrorPresenter.format(error)
                         }
                         return
                     }
@@ -778,7 +778,7 @@ struct ScreenshotVisionView: View {
                         self.isAnalyzing = false
                         self.statusIsError = true
                         self.resultText = ocrText
-                        self.statusBanner = "AI 请求失败（\(error.localizedDescription)），先显示本机提取的原文"
+                        self.statusBanner = "AI 请求未完成（\(AIErrorPresenter.format(error))），先显示本机提取的原文"
                     }
                     return
                 }

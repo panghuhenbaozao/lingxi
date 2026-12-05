@@ -44,7 +44,11 @@ public enum DraftRecoveryStore {
         isIncognito: Bool,
         enabled: Bool
     ) -> Bool {
-        guard enabled, !isSecureField, !isIncognito else { return false }
+        guard enabled,
+              PrivacyGate.enforce(
+                  .persistDraft,
+                  in: PrivacyContext(isFullAccess: true, isIncognito: isIncognito, isSecureField: isSecureField)
+              ) else { return false }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= minCaptureLength else { return false }
         guard !ClipboardClassifier.isSensitiveContent(trimmed) else { return false }
