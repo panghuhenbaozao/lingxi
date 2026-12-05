@@ -844,32 +844,35 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return session
     }
 
+    private func clearInFlightRefreshTask() {
+        refreshLock.lock()
+        inFlightRefreshTask = nil
+        refreshLock.unlock()
+    }
+
+    private func acquireOrCreateRefreshTask() -> Task<AuthSession?, Error> {
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        if let existing = inFlightRefreshTask {
+            return existing
+        }
+        let created = Task<AuthSession?, Error> { [weak self] in
+            guard let self else { return nil }
+            defer { self.clearInFlightRefreshTask() }
+            guard let latest = self.currentSession else { return nil }
+            guard latest.needsRefresh else { return latest }
+            let payload: [String: Any] = ["refreshToken": latest.refreshToken]
+            let dict = try await self.requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false)
+            return try self.persistAuthResponse(dict)
+        }
+        inFlightRefreshTask = created
+        return created
+    }
+
     public func refreshIfNeeded() async throws -> AuthSession? {
         guard let session = currentSession else { return nil }
         guard session.needsRefresh else { return session }
-
-        refreshLock.lock()
-        let task: Task<AuthSession?, Error>
-        if let existing = inFlightRefreshTask {
-            task = existing
-        } else {
-            let created = Task<AuthSession?, Error> { [weak self] in
-                guard let self else { return nil }
-                defer {
-                    self.refreshLock.lock()
-                    self.inFlightRefreshTask = nil
-                    self.refreshLock.unlock()
-                }
-                guard let latest = self.currentSession else { return nil }
-                guard latest.needsRefresh else { return latest }
-                let payload: [String: Any] = ["refreshToken": latest.refreshToken]
-                let dict = try await self.requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false)
-                return try self.persistAuthResponse(dict)
-            }
-            inFlightRefreshTask = created
-            task = created
-        }
-        refreshLock.unlock()
+        let task = acquireOrCreateRefreshTask()
         return try await task.value
     }
 

@@ -12,7 +12,7 @@ final class CandidateServiceTests: XCTestCase {
         let settings = LingxiSettings()
         let req = CandidateRequest(raw: "nihao", scheme: .quanpin, isT9: false, settings: settings, limit: 12)
 
-        Perf.resetForTesting()
+        Perf.reset()
         let gen1 = await service.nextGeneration()
         let first = await service.compute(req, generation: gen1)
         XCTAssertNotNil(first)

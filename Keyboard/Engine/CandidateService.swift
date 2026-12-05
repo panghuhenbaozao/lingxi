@@ -130,7 +130,7 @@ actor CandidateService {
         }
 
         let token = Perf.begin("candidate.async")
-        defer { Perf.end("candidate.async", token) }
+        defer { Perf.end(token) }
 
         let entry: CacheEntry
         if request.isT9 {

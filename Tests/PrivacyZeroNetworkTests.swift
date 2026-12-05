@@ -123,10 +123,10 @@ final class PrivacyZeroNetworkTests: XCTestCase {
         db.appendEvolutionLog(action: "create", noteTitle: "无痕笔记", detail: "不应写入", isIncognito: true)
 
         let blockedStats = db.loadStats()
-        XCTAssertEqual(blockedStats.totalTypingEvents, 0)
-        XCTAssertEqual(blockedStats.totalMemories, 0)
-        XCTAssertEqual(blockedStats.totalVocabEntries, 0)
-        XCTAssertEqual(blockedStats.totalVaultNotes, 0)
+        XCTAssertEqual(blockedStats.totalObservations, 0)
+        XCTAssertEqual(blockedStats.memoryCount, 0)
+        XCTAssertEqual(blockedStats.vocabCount, 0)
+        XCTAssertEqual(blockedStats.vaultNoteCount, 0)
 
         db.recordTypingObservation(TypingObservationSample(charsCommitted: 18, wordsCommitted: 5), isIncognito: false)
         db.recordVocabLearning(word: "正常词条", pinyin: "zheng'chang'ci'tiao", isIncognito: false)
@@ -134,10 +134,10 @@ final class PrivacyZeroNetworkTests: XCTestCase {
         db.upsertVaultNote(ObsidianVaultNote(title: "正常笔记", summary: "摘要", bodyMarkdown: "正文"), isIncognito: false)
 
         let persistedStats = db.loadStats()
-        XCTAssertGreaterThan(persistedStats.totalTypingEvents, 0)
-        XCTAssertGreaterThan(persistedStats.totalMemories, 0)
-        XCTAssertGreaterThan(persistedStats.totalVocabEntries, 0)
-        XCTAssertGreaterThan(persistedStats.totalVaultNotes, 0)
+        XCTAssertGreaterThan(persistedStats.totalObservations, 0)
+        XCTAssertGreaterThan(persistedStats.memoryCount, 0)
+        XCTAssertGreaterThan(persistedStats.vocabCount, 0)
+        XCTAssertGreaterThan(persistedStats.vaultNoteCount, 0)
     }
 
     func testGeoLocationContextClearResetsCacheSafely() {

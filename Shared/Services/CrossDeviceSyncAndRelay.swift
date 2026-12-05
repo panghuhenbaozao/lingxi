@@ -801,10 +801,14 @@ public final class LANSyncService: SyncService {
         return conflicts
     }
 
-    public func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage {
+    private func snapshotLocalVault(for namespaceKey: String) -> [SyncChange] {
         stateLock.lock()
-        let snapshot = localVault[namespace.rawValue] ?? []
-        stateLock.unlock()
+        defer { stateLock.unlock() }
+        return localVault[namespaceKey] ?? []
+    }
+
+    public func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage {
+        let snapshot = snapshotLocalVault(for: namespace.rawValue)
         let list = snapshot.filter { $0.lamportTS > since }
         let maxTS = list.map(\.lamportTS).max() ?? since
         return SyncPage(changes: list, nextCursor: maxTS, hasMore: false)
