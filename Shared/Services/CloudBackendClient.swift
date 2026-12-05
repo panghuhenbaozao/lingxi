@@ -266,9 +266,7 @@ enum ChinaDirectIPv4Transport {
     }
 
     private static func sanitizeHTTPToken(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\0", with: "")
+        String(raw.prefix(while: { $0 != "\r" && $0 != "\n" && $0 != "\0" }))
     }
 
     private static func sendSingleIPv4(

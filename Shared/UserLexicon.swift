@@ -420,8 +420,8 @@ final class UserLexicon {
         let t9Abbr = Self.toT9Digits(abbr)
         let now = Date().timeIntervalSince1970
 
-        queue.async { [weak self] in
-            guard let self, let db = self.db else { return }
+        queue.sync {
+            guard let db = self.db else { return }
             let key = PendingWordKey(word: word, py: py)
             if var existing = self.pendingWords[key] {
                 existing.count += 1
@@ -491,8 +491,8 @@ final class UserLexicon {
     func learnBigram(prev: String, next: String) {
         guard !prev.isEmpty, !next.isEmpty, prev.count <= 8, next.count <= 8 else { return }
         let now = Date().timeIntervalSince1970
-        queue.async { [weak self] in
-            guard let self, let db = self.db else { return }
+        queue.sync {
+            guard let db = self.db else { return }
             let key = PendingBigramKey(prev: prev, next: next)
             if var existing = self.pendingBigrams[key] {
                 existing.count += 1
@@ -782,9 +782,11 @@ final class UserLexicon {
     /// SQLite backup API preserves live connections and includes uncheckpointed WAL data.
     func restore(data: Data) throws {
         try queue.sync {
-            clearPendingLocked()
             guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
+            // 先落盘本地待合并学习，确保快照校验失败抛出时绝不丢失已有用户词条
+            flushPendingLocked(db: db)
             try SQLiteSnapshot.restore(data, to: db, requiredTables: ["user_words", "bigrams"], requiredColumns: Self.backupRequiredColumns)
+            clearPendingLocked()
             sqlite3_exec(db, "ALTER TABLE user_words ADD COLUMN t9_abbr TEXT NOT NULL DEFAULT '';", nil, nil, nil)
             sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_uw_t9 ON user_words (t9_abbr, pinned DESC, freq DESC);", nil, nil, nil)
         }

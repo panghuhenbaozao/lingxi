@@ -1348,8 +1348,8 @@ final class PinyinEngine {
         settings: LingxiSettings,
         contextMap: [String: Double],
         maxAlts: Int = 2,
-        timeBudgetSeconds: TimeInterval = 0.008,
-        maxStateExpansions: Int = 320
+        timeBudgetSeconds: TimeInterval = 0.080,
+        maxStateExpansions: Int = 2_000
     ) -> [PinyinCandidate] {
         let n = tokens.count
         guard n > 0 else { return [] }
@@ -1357,6 +1357,9 @@ final class PinyinEngine {
         let spanTopK = 4
         // 仅当末尾音节未打完（partial）时允许开放前缀补全，避免 zhongdi 被「重点」压过「种地」
         let allowTailExt = tokens.last?.kind == .partial
+        // 常规 1~12 音节句子严格执行确定性完整 Beam-Search（不受调试构建或偶发 I/O 抖动影响）；
+        // 仅对超长连续输入（>12 音节）启用安全时间与扩展数熔断，防止极端长串卡顿。
+        let enforceSafetyFuse = n > 12
         let deadline = CFAbsoluteTimeGetCurrent() + timeBudgetSeconds
         var expansionCount = 0
         var timedOut = false
@@ -1366,7 +1369,7 @@ final class PinyinEngine {
         states[0] = [BeamState(score: 0.0, words: [], pys: [])]
 
         for j in 1...n {
-            if CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions {
+            if enforceSafetyFuse && (CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions) {
                 timedOut = true
                 break
             }
@@ -1376,7 +1379,7 @@ final class PinyinEngine {
 
             for i in lower..<j {
                 guard !states[i].isEmpty else { continue }
-                if CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions {
+                if enforceSafetyFuse && (CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions) {
                     timedOut = true
                     break
                 }
