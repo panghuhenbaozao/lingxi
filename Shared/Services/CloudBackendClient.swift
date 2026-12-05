@@ -266,7 +266,7 @@ enum ChinaDirectIPv4Transport {
     }
 
     private static func sanitizeHTTPToken(_ raw: String) -> String {
-        String(raw.prefix(while: { $0 != "\r" && $0 != "\n" && $0 != "\0" }))
+        String(raw.unicodeScalars.prefix(while: { $0.value != 0x0D && $0.value != 0x0A && $0.value != 0x00 }))
     }
 
     private static func sendSingleIPv4(
