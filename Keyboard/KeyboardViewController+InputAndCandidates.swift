@@ -1133,9 +1133,9 @@ extension KeyboardViewController {
         }
 
         // 2.5 灵犀 8.0 · 0ms 光标内「第二大脑」上下文幽灵召回（刚打出「地址/税号/邮箱/手机」或笔记标题，免开面板直接浮出）
-        if !isSecureField && !settings.incognitoModeEnabled {
+        if !isSecureField && !settings.incognitoModeEnabled, let beforeText = contextBefore, !beforeText.isEmpty {
             for (idx, recall) in AmbientContextRecallEngine.recallForBeforeCursor(
-                contextBefore,
+                beforeText,
                 isIncognito: settings.incognitoModeEnabled,
                 isSecureField: isSecureField,
                 limit: 3

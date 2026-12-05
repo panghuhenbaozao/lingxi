@@ -536,13 +536,13 @@ extension KeyboardViewController {
                         }
                         invalidateHostContextSnapshot()
                         refreshUI()
-                        topToolbar.showTransientNotice("📝 已存入 Obsidian 收件箱 · 宿主框已清空")
+                        toolbarView.showTransientNotice("📝 已存入 Obsidian 收件箱 · 宿主框已清空")
                     } else if settings.incognitoModeEnabled {
-                        topToolbar.showTransientNotice("🕶 无痕模式下已暂停写入本地闪念")
+                        toolbarView.showTransientNotice("🕶 无痕模式下已暂停写入本地闪念")
                     } else if isSecureField {
-                        topToolbar.showTransientNotice("🔒 密码框中已禁用暗道闪念")
+                        toolbarView.showTransientNotice("🔒 密码框中已禁用暗道闪念")
                     } else {
-                        topToolbar.showTransientNotice("🛡️ 含敏感信息或内容为空，未写入闪念")
+                        toolbarView.showTransientNotice("🛡️ 含敏感信息或内容为空，未写入闪念")
                     }
                     return
                 }
