@@ -516,6 +516,17 @@ struct ThemeStudioView: View {
 
             LXGroupCard {
                 NavigationLink {
+                    LingxiRecipePackView()
+                } label: {
+                    LXCleanRow(
+                        icon: "shippingbox.fill",
+                        title: "全套配方包 (.lingxipack)",
+                        value: "4 套官方配方",
+                        tint: Color(Design.Palette.accent)
+                    )
+                }
+                Divider().padding(.leading, 58)
+                NavigationLink {
                     ThemeColorPaletteView()
                 } label: {
                     LXCleanRow(

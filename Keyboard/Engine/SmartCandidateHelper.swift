@@ -126,6 +126,18 @@ enum SmartCandidateHelper {
             appendCandidate(cardVal, lp: -1.6 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
         }
 
+        // 1.3 0ms 离线 Obsidian 双链记忆幽灵召回（命中笔记标题/标签时，于主中文词之后温和提供摘要一键上屏）
+        if !settings.incognitoModeEnabled {
+            for (idx, mem) in AmbientContextRecallEngine.recallForTopCandidate(
+                topChineseWord,
+                isIncognito: settings.incognitoModeEnabled,
+                isSecureField: false,
+                limit: 1
+            ).enumerated() {
+                appendCandidate(mem.text, lp: -2.2 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
+            }
+        }
+
         // 1.5 输入 weizhi / dizhi / dangqianweizhi 时补充当前实时定位地址
         if settings.geoLocationBoostEnabled && ["weizhi", "dizhi", "dangqianweizhi", "wodeweizhi"].contains(lower) {
             let geo = GeoLocationContext.load()

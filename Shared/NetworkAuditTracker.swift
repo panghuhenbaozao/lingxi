@@ -64,3 +64,102 @@ enum NetworkAuditTracker {
         lock.unlock()
     }
 }
+
+/// 灵犀 8.0 · 玻璃盒出网脱敏审计条目（纯内存环形缓冲，绝不落盘、绝不保存原始敏感明文）：
+/// 让用户亲眼验证「实际发往外网的到底是什么、拦下了哪些敏感信息」。
+struct OutboundPrivacyAuditEntry: Identifiable, Equatable {
+    let id: UUID
+    let timestamp: Date
+    let host: String
+    let featureTag: String
+    let shieldEnabled: Bool
+    let redactedCount: Int
+    let categories: [String]
+    let sanitizedPreview: String
+    let payloadBytes: Int
+
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        host: String,
+        featureTag: String,
+        shieldEnabled: Bool,
+        redactedCount: Int,
+        categories: [String],
+        sanitizedPreview: String,
+        payloadBytes: Int
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.host = host
+        self.featureTag = featureTag
+        self.shieldEnabled = shieldEnabled
+        self.redactedCount = redactedCount
+        self.categories = categories
+        self.sanitizedPreview = sanitizedPreview
+        self.payloadBytes = payloadBytes
+    }
+}
+
+enum OutboundPrivacyAuditTrail {
+    private static let lock = NSLock()
+    private static var ring: [OutboundPrivacyAuditEntry] = []
+    private static let capacity = 30
+
+    static func record(
+        endpointURL: String,
+        featureTag: String,
+        shieldEnabled: Bool,
+        redactedCategories: [String],
+        sanitizedText: String,
+        isIncognito: Bool
+    ) {
+        let host = URLComponents(string: endpointURL)?.host ?? "external"
+        let uniqueCats = Array(Set(redactedCategories)).sorted()
+        let preview: String
+        if isIncognito {
+            preview = "[无痕模式已隐藏文本预览]"
+        } else {
+            let singleLine = Redactor.redact(sanitizedText)
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            preview = singleLine.count > 120 ? String(singleLine.prefix(120)) + "…" : singleLine
+        }
+        let entry = OutboundPrivacyAuditEntry(
+            host: host,
+            featureTag: featureTag,
+            shieldEnabled: shieldEnabled,
+            redactedCount: redactedCategories.count,
+            categories: uniqueCats,
+            sanitizedPreview: preview,
+            payloadBytes: sanitizedText.utf8.count
+        )
+        lock.lock()
+        ring.insert(entry, at: 0)
+        if ring.count > capacity {
+            ring.removeLast(ring.count - capacity)
+        }
+        lock.unlock()
+    }
+
+    static func recent(limit: Int = 20) -> [OutboundPrivacyAuditEntry] {
+        lock.lock()
+        let copy = Array(ring.prefix(max(0, limit)))
+        lock.unlock()
+        return copy
+    }
+
+    static var totalInterceptedRedactions: Int {
+        lock.lock()
+        let total = ring.reduce(0) { $0 + $1.redactedCount }
+        lock.unlock()
+        return total
+    }
+
+    static func clear() {
+        lock.lock()
+        ring.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+}

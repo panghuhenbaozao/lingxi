@@ -1665,10 +1665,12 @@ final class PinyinEngine {
         }
 
         var userBoostByKey: [String: Double] = [:]
+        let applyNegativeImmunity = settings.userLearningEnabled && userLexicon.hasNegativePenalties
         if settings.userLearningEnabled {
             for u in userLexicon.lookup(abbrList: abbrs, isT9: isT9, minFrequency: settings.autoLearnThreshold) {
                 userBoostByKey["\(u.word)|\(u.py)"] = u.boost
-                consider(word: u.word, py: u.py, baseLP: -10.5 + u.boost, isUser: true)
+                let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: u.word, py: u.py) : 0.0
+                consider(word: u.word, py: u.py, baseLP: -10.5 + u.boost - penalty, isUser: true)
             }
         }
 
@@ -1685,7 +1687,8 @@ final class PinyinEngine {
                     let py = String(cString: pPtr)
                     let lp = sqlite3_column_double(stmt, 2)
                     let boost = userBoostByKey.isEmpty ? 0.0 : (userBoostByKey["\(word)|\(py)"] ?? 0.0)
-                    consider(word: word, py: py, baseLP: lp + boost, isUser: boost > 0)
+                    let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: word, py: py) : 0.0
+                    consider(word: word, py: py, baseLP: lp + boost - penalty, isUser: boost > 0)
                 }
             }
         }
@@ -1694,7 +1697,8 @@ final class PinyinEngine {
         for abbr in abbrs {
             for item in SupplementLexicon.shared.phrases(forAbbr: abbr, isT9: isT9, nearDatabaseURL: dbURL) {
                 let boost = userBoostByKey.isEmpty ? 0.0 : (userBoostByKey["\(item.word)|\(item.py)"] ?? 0.0)
-                consider(word: item.word, py: item.py, baseLP: item.lp + boost, isUser: boost > 0)
+                let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: item.word, py: item.py) : 0.0
+                consider(word: item.word, py: item.py, baseLP: item.lp + boost - penalty, isUser: boost > 0)
             }
         }
         if span.count == 1 {

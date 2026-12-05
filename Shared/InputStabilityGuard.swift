@@ -97,4 +97,66 @@ public enum InputStabilityGuard {
             && secondsSinceLastKeystroke >= 0.50
             && secondsSinceLastReturn >= 0.80
     }
+
+    /// 宿主输入框是否应当自动切到英文键盘（Safari/浏览器搜索框 `.webSearch` 保留中文输入，仅邮箱/网址/ASCII/密码框自动切英文）。
+    public enum HostKeyboardTrait: Equatable {
+        case standard
+        case url
+        case email
+        case asciiCapable
+        case webSearch
+        case numeric
+    }
+
+    /// 宿主自动大写策略抽象（纯 Swift，零 UIKit 依赖，供单测直接验证）。
+    public enum HostAutoCapPolicy: Equatable {
+        case none
+        case words
+        case sentences
+        case allCharacters
+    }
+
+    public static func shouldAutoSwitchToEnglish(trait: HostKeyboardTrait, isSecureField: Bool) -> Bool {
+        if isSecureField { return true }
+        switch trait {
+        case .email, .url, .asciiCapable:
+            return true
+        case .standard, .webSearch, .numeric:
+            return false
+        }
+    }
+
+    /// 依据宿主 `autocapitalizationType`、输入框类型与密码状态计算当前英文句首是否应激活 Shift，
+    /// 杜绝网址栏、邮箱框、搜索框与密码框被误切为大写字母。
+    public static func shouldAutoCapitalizeEnglish(
+        beforeCursor: String,
+        settingEnabled: Bool,
+        isSecureField: Bool,
+        trait: HostKeyboardTrait,
+        policy: HostAutoCapPolicy
+    ) -> Bool {
+        guard settingEnabled, !isSecureField else { return false }
+        switch trait {
+        case .url, .email, .asciiCapable, .webSearch, .numeric:
+            return false
+        case .standard:
+            break
+        }
+        switch policy {
+        case .none:
+            return false
+        case .allCharacters:
+            return true
+        case .words:
+            if beforeCursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            return beforeCursor.last?.isWhitespace == true || beforeCursor.last?.isNewline == true
+        case .sentences:
+            let trimmed = beforeCursor.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty
+                || beforeCursor.hasSuffix(". ")
+                || beforeCursor.hasSuffix("! ")
+                || beforeCursor.hasSuffix("? ")
+                || beforeCursor.hasSuffix("\n")
+        }
+    }
 }

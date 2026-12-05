@@ -7,18 +7,24 @@ struct AIPrivacyShieldView: View {
     @State private var newTerm = ""
     @State private var sandboxInput = "王总您好，我叫张伟，手机号 13812345678，邮箱 zhangwei@example.com，身份证 11010519900307281X，请查收。"
     @State private var feedback: String?
+    @State private var recentOutbound: [OutboundPrivacyAuditEntry] = []
 
-    private static let builtinDetectors: [(icon: String, name: String, tag: String)] = [
-        ("phone.fill", "中国大陆 11 位手机号", "[PHONE_n]"),
-        ("person.text.rectangle", "18 位身份证号", "[ID_n]"),
-        ("envelope.fill", "电子邮箱地址", "[EMAIL_n]"),
-        ("creditcard.fill", "Luhn 校验银行卡号", "[CARD_n]"),
-        ("key.fill", "API Key / 访问密钥", "[SECRET_n]"),
-        ("network", "IPv4 网络地址", "[IP_n]"),
+    private static let builtinDetectors: [(icon: String, name: String, placeholderTag: String, aliasTag: String)] = [
+        ("phone.fill", "中国大陆 11 位手机号", "[PHONE_n]", "13900000001"),
+        ("person.text.rectangle", "18 位身份证号", "[ID_n]", "110101…001X"),
+        ("envelope.fill", "电子邮箱地址", "[EMAIL_n]", "contact1@…"),
+        ("creditcard.fill", "Luhn 校验银行卡号", "[CARD_n]", "622202…0001"),
+        ("key.fill", "API Key / 访问密钥", "[SECRET_n]", "sk-redacted-1"),
+        ("network", "IPv4 网络地址", "[IP_n]", "192.0.2.1"),
     ]
 
     var body: some View {
-        let preview = AIPrivacyShield.sanitize(sandboxInput, customTerms: appState.aiConfig.privacyCustomTerms)
+        let activeStyle = appState.aiConfig.privacyMaskingStyle
+        let preview = AIPrivacyShield.sanitize(
+            sandboxInput,
+            customTerms: appState.aiConfig.privacyCustomTerms,
+            style: activeStyle
+        )
         let restored = AIPrivacyShield.restore(preview.sanitizedText, mapping: preview.mapping)
 
         return List {
@@ -30,10 +36,10 @@ struct AIPrivacyShieldView: View {
                         size: 42
                     )
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(appState.aiConfig.privacyShieldEnabled ? "隐私脱敏护盾运行中" : "端侧 AI 隐私脱敏护盾")
+                        Text(appState.aiConfig.privacyShieldEnabled ? "隐私脱敏护盾 2.0 运行中" : "端侧 AI 隐私脱敏护盾 2.0")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(Design.Palette.ink))
-                        Text("发往任何外部 AI 接口前在本机自动替换为占位符，敏感原文绝不离开设备。")
+                        Text("发往任何外部 AI 接口前在本机自动替换为替身或占位符，敏感原文绝不离开设备。")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                             .fixedSize(horizontal: false, vertical: true)
@@ -51,10 +57,25 @@ struct AIPrivacyShieldView: View {
                 }
                 .tint(Color(Design.Palette.accent))
 
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("脱敏形态", selection: $appState.aiConfig.privacyMaskingStyle) {
+                        ForEach(AIPrivacyShield.MaskingStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(activeStyle.shortSummary)
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 2)
+                .disabled(!appState.aiConfig.privacyShieldEnabled)
+
                 Toggle(isOn: $appState.aiConfig.privacyAutoRestore) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("收到 AI 回复后在本地自动还原")
-                        Text("关闭后结果中将继续保留 [PHONE_1] 等脱敏占位符")
+                        Text("关闭后结果中将保留脱敏后的替身或占位符")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                     }
@@ -93,7 +114,7 @@ struct AIPrivacyShieldView: View {
             }
 
             Section("内置自动识别类型（6 大类）") {
-                ForEach(Self.builtinDetectors, id: \.tag) { item in
+                ForEach(Self.builtinDetectors, id: \.placeholderTag) { item in
                     HStack(spacing: 10) {
                         Image(systemName: item.icon)
                             .font(.subheadline)
@@ -103,7 +124,7 @@ struct AIPrivacyShieldView: View {
                             .font(.subheadline)
                             .foregroundStyle(Color(Design.Palette.ink))
                         Spacer()
-                        LXTag(text: item.tag)
+                        LXTag(text: activeStyle == .semanticAlias ? item.aliasTag : item.placeholderTag)
                     }
                 }
             }
@@ -132,7 +153,7 @@ struct AIPrivacyShieldView: View {
 
                 if preview.hasRedactions {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("本地还原预览", systemImage: "arrow.down.circle.fill")
+                        Label("本地流式还原预览", systemImage: "arrow.down.circle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color(Design.Palette.success))
                         Text(restored)
@@ -147,11 +168,51 @@ struct AIPrivacyShieldView: View {
             } header: {
                 Text("实时脱敏试测沙盒（纯本机零联网）")
             }
+
+            Section {
+                if recentOutbound.isEmpty {
+                    Text("本次会话尚无 AI 外发记录。任何主动发起的 AI 请求都会先脱敏，并在这里透明记录出网摘要。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                } else {
+                    ForEach(recentOutbound) { entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(entry.host)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(Color(Design.Palette.ink))
+                                Spacer()
+                                LXTag(
+                                    text: entry.redactedCount > 0 ? "拦截 \(entry.redactedCount) 处" : "无敏感项",
+                                    tint: entry.redactedCount > 0 ? Color(Design.Palette.success) : Color(Design.Palette.stone),
+                                    filled: entry.redactedCount > 0
+                                )
+                            }
+                            Text(entry.sanitizedPreview)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .lineLimit(2)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                NavigationLink {
+                    LocalDiagnosticsView()
+                } label: {
+                    Label("查看完整玻璃盒出网审计墙", systemImage: "eye")
+                        .font(.footnote.weight(.medium))
+                }
+            } header: {
+                Text("玻璃盒出网审计（仅驻留内存）")
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("AI 隐私脱敏护盾")
         .navigationBarTitleDisplayMode(.inline)
         .lxToast($feedback)
+        .onAppear {
+            recentOutbound = OutboundPrivacyAuditTrail.recent(limit: 5)
+        }
     }
 }
 

@@ -131,6 +131,11 @@ final class TopToolbarView: UIView {
     private let wordActionStack = UIStackView()
     private var pendingWordAction: (word: String, py: String)?
 
+    // 轻量非阻塞确认胶囊（如 /note 暗道闪念已入库提示，不拦截输入，开始打字即自动退让）
+    private let transientNoticeBar = UIView()
+    private let transientNoticeLabel = UILabel()
+    private let transientNoticeDebouncer = Debouncer(delay: 2.4, queue: .main)
+
     private var theme: ResolvedTheme?
     private var hasCandidates = false
     private var hasComposingBar = false
@@ -438,6 +443,18 @@ final class TopToolbarView: UIView {
         wordActionStack.alignment = .center
         wordActionStack.spacing = 6
         wordActionScrollView.addSubview(wordActionStack)
+
+        transientNoticeBar.isHidden = true
+        transientNoticeBar.isUserInteractionEnabled = false
+        transientNoticeBar.layer.cornerRadius = 16
+        transientNoticeBar.layer.cornerCurve = .continuous
+        transientNoticeBar.layer.borderWidth = 0.6
+        addSubview(transientNoticeBar)
+
+        transientNoticeLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        transientNoticeLabel.textAlignment = .center
+        transientNoticeLabel.lineBreakMode = .byTruncatingTail
+        transientNoticeBar.addSubview(transientNoticeLabel)
     }
 
     private func configurePrimaryPillButton(_ btn: UIButton, title: String, symbol: String, action: Selector) {
@@ -569,10 +586,44 @@ final class TopToolbarView: UIView {
         setNeedsLayout()
     }
 
-    /// 键盘隐藏或切换面板时安全关闭临时浮层（如选词长按操作栏），避免再次唤起时残留在顶栏。
+    /// 键盘隐藏或切换面板时安全关闭临时浮层（如选词长按操作栏、闪念确认胶囊），避免再次唤起时残留在顶栏。
     func dismissTransientOverlays() {
         wordActionContainer.isHidden = true
         pendingWordAction = nil
+        hideTransientNotice()
+    }
+
+    /// 顶栏展示一条轻量、非阻塞的确认提示（如 `/note` 暗道闪念已存入收件箱），2.4 秒后或下次打字时自动收起。
+    func showTransientNotice(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        transientNoticeLabel.text = trimmed
+        if let theme {
+            transientNoticeBar.backgroundColor = theme.keyFill
+            transientNoticeBar.layer.borderColor = theme.accentFill.withAlphaComponent(0.45).cgColor
+            transientNoticeLabel.textColor = theme.candidateHighlight
+        }
+        transientNoticeBar.isHidden = false
+        bringSubviewToFront(transientNoticeBar)
+        setNeedsLayout()
+        if !UIAccessibility.isReduceMotionEnabled {
+            transientNoticeBar.alpha = 0
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                self.transientNoticeBar.alpha = 1
+            }
+        } else {
+            transientNoticeBar.alpha = 1
+        }
+        transientNoticeDebouncer.schedule { [weak self] in
+            self?.hideTransientNotice()
+        }
+    }
+
+    private func hideTransientNotice() {
+        transientNoticeDebouncer.cancel()
+        transientNoticeBar.layer.removeAllAnimations()
+        transientNoticeBar.alpha = 1
+        transientNoticeBar.isHidden = true
     }
 
     override func layoutSubviews() {
@@ -680,14 +731,19 @@ final class TopToolbarView: UIView {
         }
 
         // 全栏独占接管胶囊：当用户新复制内容或收到验证码时，占据整个顶栏宽度
-        let bannerH: CGFloat = min(36, bounds.height - 10)
+        // 高度保证 ≥38pt（50pt 默认顶栏下为 40pt），确保内部 UIPasteControl 远程安全槽达到最小绘制高度不空白。
+        let bannerH: CGFloat = min(40, max(34, bounds.height - 6))
         bannerContainer.frame = CGRect(
-            x: 10,
+            x: 8,
             y: (bounds.height - bannerH) / 2,
-            width: max(0, bounds.width - 20),
+            width: max(0, bounds.width - 16),
             height: bannerH
         )
-        bannerStack.frame = bannerContainer.bounds.insetBy(dx: 8, dy: 3)
+        bannerContainer.layer.cornerRadius = bannerH / 2
+        bannerStack.frame = bannerContainer.bounds.insetBy(dx: 6, dy: 2)
+        if let pasteControl {
+            pasteControl.setNeedsLayout()
+        }
 
         wordActionContainer.frame = bounds
         wordActionScrollView.frame = wordActionContainer.bounds
@@ -695,6 +751,18 @@ final class TopToolbarView: UIView {
         let wordFitW = ceil(wordActionStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
         wordActionStack.frame = CGRect(x: 10, y: (bounds.height - wordBarH) / 2, width: wordFitW, height: wordBarH)
         wordActionScrollView.contentSize = CGSize(width: max(bounds.width, wordFitW + 20), height: bounds.height)
+
+        if !transientNoticeBar.isHidden {
+            let noticeH: CGFloat = min(34, max(28, bounds.height - 10))
+            transientNoticeBar.frame = CGRect(
+                x: 10,
+                y: (bounds.height - noticeH) / 2,
+                width: max(0, bounds.width - 20),
+                height: noticeH
+            )
+            transientNoticeBar.layer.cornerRadius = noticeH / 2
+            transientNoticeLabel.frame = transientNoticeBar.bounds.insetBy(dx: 12, dy: 0)
+        }
     }
 
     func apply(theme: ResolvedTheme) {
@@ -751,6 +819,9 @@ final class TopToolbarView: UIView {
         inlineAICommandBtn.backgroundColor = theme.accentFill
         inlineAICommandBtn.setTitleColor(theme.accentText, for: .normal)
         wordActionContainer.backgroundColor = theme.toolbarBg
+        transientNoticeBar.backgroundColor = theme.keyFill
+        transientNoticeBar.layer.borderColor = theme.accentFill.withAlphaComponent(0.45).cgColor
+        transientNoticeLabel.textColor = theme.candidateHighlight
 
         candidateBar.apply(theme: theme)
         lastSyllableSignature = ""
@@ -816,6 +887,9 @@ final class TopToolbarView: UIView {
         let hasTypedComposing = !composingDisplay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || composingSyllables.count >= 2
         // 关键修复：即使候选词暂时为空（例如刚敲下 u 或输入 u 开头的英文/拆字），也必须展示组词条，绝不隐藏已输入的字母！
         self.hasComposingBar = hasCandidates || hasTypedComposing
+        if hasComposingBar && !transientNoticeBar.isHidden {
+            hideTransientNotice()
+        }
         self.hasFullAccess = hasFullAccess
         self.isAIPromptMode = (aiPromptDraft != nil)
         self.isTranslateBarActive = (translateState != nil)
@@ -976,33 +1050,48 @@ final class TopToolbarView: UIView {
 
         switch currentBannerState {
         case .hidden:
+            pasteControl = nil
             bannerContainer.isHidden = true
             bannerContainer.alpha = 1.0
             bannerContainer.transform = .identity
 
         case .detectedNewContent(_, let isURL, let isNumber):
             bannerContainer.isHidden = false
-            if wasHidden && !UIAccessibility.isReduceMotionEnabled {
-                bannerContainer.alpha = 0.0
-                bannerContainer.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
-                UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
-                    self.bannerContainer.alpha = 1.0
-                    self.bannerContainer.transform = .identity
-                }
-            }
+            // 严禁对包含 UIPasteControl 的祖先容器做 alpha=0 / scale 动画：
+            // Apple 远程安全槽 (_UISlotView) 校验祖先透明度与单位矩阵，非 1.0/非单位矩阵会导致按钮渲染为淡蓝空白直角块。
+            bannerContainer.layer.removeAllAnimations()
+            bannerContainer.alpha = 1.0
+            bannerContainer.transform = .identity
 
             let badge = makeTagBadge(
                 icon: isURL ? "link" : (isNumber ? "number.square.fill" : "doc.on.clipboard.fill"),
                 text: isURL ? "新链接" : (isNumber ? "验证码/数字" : "刚复制"),
                 theme: theme
             )
-            let hintLabel = UILabel()
-            hintLabel.text = isNumber ? "检测到复制的数字或验证码" : "检测到刚复制的新内容"
-            hintLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-            hintLabel.textColor = theme.keyText
-            hintLabel.lineBreakMode = .byTruncatingTail
-            hintLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let hintBtn = ActionClosureButton(type: .system)
+            let hintTitle = isURL ? "刚复制了链接" : (isNumber ? "刚复制了数字/验证码" : "刚复制了新内容")
+            hintBtn.setTitle(hintTitle, for: .normal)
+            hintBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+            hintBtn.titleLabel?.lineBreakMode = .byTruncatingTail
+            hintBtn.contentHorizontalAlignment = .leading
+            hintBtn.setTitleColor(theme.keyText, for: .normal)
+            hintBtn.accessibilityLabel = "\(hintTitle)，点按直接粘贴"
+            hintBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            hintBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            hintBtn.actionHandler = { [weak self] in
+                guard let self, self.hasFullAccess else { return }
+                self.onAction?(.directPasteFallback)
+            }
+
+            // 用独立圆角胶囊容器包裹 UIPasteControl 并给予 ≥32pt 高度与 ≥76pt 宽度，
+            // 避免直接放入 frame 布局 UIStackView 或被压成 26pt 导致远程槽位绘制为空白直角块。
+            let pasteHost = UIView()
+            pasteHost.translatesAutoresizingMaskIntoConstraints = false
+            pasteHost.layer.cornerRadius = 16
+            pasteHost.layer.cornerCurve = .continuous
+            pasteHost.clipsToBounds = true
+            pasteHost.setContentHuggingPriority(.required, for: .horizontal)
+            pasteHost.setContentCompressionResistancePriority(.required, for: .horizontal)
 
             var cfg = UIPasteControl.Configuration()
             cfg.displayMode = .iconAndLabel
@@ -1012,27 +1101,25 @@ final class TopToolbarView: UIView {
             let control = UIPasteControl(configuration: cfg)
             control.target = pasteTargetView
             control.translatesAutoresizingMaskIntoConstraints = false
-            control.heightAnchor.constraint(equalToConstant: 26).isActive = true
-            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+            control.accessibilityLabel = "免弹窗粘贴刚复制的内容"
+            pasteHost.addSubview(control)
+            NSLayoutConstraint.activate([
+                pasteHost.heightAnchor.constraint(equalToConstant: 32),
+                pasteHost.widthAnchor.constraint(greaterThanOrEqualToConstant: 78),
+                control.leadingAnchor.constraint(equalTo: pasteHost.leadingAnchor),
+                control.trailingAnchor.constraint(equalTo: pasteHost.trailingAnchor),
+                control.topAnchor.constraint(equalTo: pasteHost.topAnchor),
+                control.bottomAnchor.constraint(equalTo: pasteHost.bottomAnchor)
+            ])
             self.pasteControl = control
 
             bannerStack.addArrangedSubview(badge)
-            bannerStack.addArrangedSubview(hintLabel)
-            bannerStack.addArrangedSubview(control)
-
-            if hasFullAccess {
-                let fallbackBtn = makeCapsuleButton(
-                    title: "直贴",
-                    bg: theme.specialKeyFill,
-                    fg: theme.keyText
-                ) { [weak self] in
-                    self?.onAction?(.directPasteFallback)
-                }
-                bannerStack.addArrangedSubview(fallbackBtn)
-            }
+            bannerStack.addArrangedSubview(hintBtn)
+            bannerStack.addArrangedSubview(pasteHost)
             bannerStack.addArrangedSubview(makeCloseButton(tint: theme.keyHintText))
 
         case .readyPreview(let item):
+            pasteControl = nil
             bannerContainer.isHidden = false
             if wasHidden && !UIAccessibility.isReduceMotionEnabled {
                 bannerContainer.alpha = 0.0
@@ -1084,15 +1171,19 @@ final class TopToolbarView: UIView {
                 }
                 bannerStack.addArrangedSubview(makeCloseButton(tint: theme.keyHintText))
             } else {
-                // 模式 B：刚复制的内容全栏独占预览与一键粘贴（内置 0ms 离线防诈雷达 + 链接去追踪防社死净链器）
+                // 模式 B：刚复制的内容 / 电脑反向键盘内容全栏独占预览与一键上屏（内置 0ms 离线防诈雷达 + 链接去追踪防社死净链器）
                 let scamReport = CommunicationGuardEngine.analyzeScam(item.text)
                 let linkReport = LinkPrivacyCleaner.clean(item.text)
+                let isReverseKeyboard = item.isReverseKeyboard
                 let (icon, tagTitle): (String, String) = {
                     if scamReport.level == .highRisk {
                         return ("exclamationmark.shield.fill", "防诈预警")
                     }
                     if scamReport.level == .caution {
                         return ("exclamationmark.triangle.fill", "风险提醒")
+                    }
+                    if isReverseKeyboard {
+                        return ("keyboard.fill", "电脑直打")
                     }
                     if linkReport.hasIdentityLeakRisk {
                         return ("shield.lefthalf.filled", "含追踪")
@@ -1115,13 +1206,15 @@ final class TopToolbarView: UIView {
                     text: singleLine,
                     font: .systemFont(ofSize: 13, weight: .medium),
                     textColor: theme.keyText,
-                    accessibilityLabel: "刚复制的内容：\(singleLine)，左右滑动查看全文，点按直接粘贴"
+                    accessibilityLabel: isReverseKeyboard
+                        ? "电脑反向键盘发来的内容：\(singleLine)，左右滑动查看全文，点按落入光标"
+                        : "刚复制的内容：\(singleLine)，左右滑动查看全文，点按直接粘贴"
                 ) { [weak self] in
                     self?.onAction?(.pasteCaptured(item.text))
                 }
 
                 let pasteBtn = makeCapsuleButton(
-                    title: "粘贴",
+                    title: isReverseKeyboard ? "落入光标" : "粘贴",
                     bg: theme.accentFill,
                     fg: theme.accentText
                 ) { [weak self] in

@@ -359,7 +359,8 @@ enum AIEndpointClassifier {
 
 enum AIServiceValidator {
     static let missingName = "请填写名称"
-    static let invalidAddress = "地址需要以 http:// 或 https:// 开头，并包含主机名"
+    static let invalidAddress = "地址需要以 https://（局域网可用 http://）开头，并包含主机名"
+    static let insecureRemoteAddress = "公网接口必须使用 https://（iOS 会阻止明文 http://；局域网/本机仍支持 http://）"
     static let missingKey = "至少填写一个 API Key（局域网地址可以不填）"
     static let missingModel = "请选择或填写默认模型"
 
@@ -368,7 +369,11 @@ enum AIServiceValidator {
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found.append(missingName) }
         let lower = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hasScheme = lower.hasPrefix("http://") || lower.hasPrefix("https://")
-        if !hasScheme || AIEndpointClassifier.host(of: baseURL) == nil { found.append(invalidAddress) }
+        if !hasScheme || AIEndpointClassifier.host(of: baseURL) == nil {
+            found.append(invalidAddress)
+        } else if AIEndpointClassifier.isInsecureRemote(baseURL) {
+            found.append(insecureRemoteAddress)
+        }
         let hasKey = keys.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !hasKey && !AIEndpointClassifier.isLocal(baseURL) { found.append(missingKey) }
         if defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { found.append(missingModel) }

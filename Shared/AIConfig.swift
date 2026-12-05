@@ -1171,6 +1171,7 @@ struct AIConfig: Codable, Equatable {
     // 端侧 AI 隐私脱敏护盾 + 多步流水线 + 键盘 @ai 交互偏好
     var privacyShieldEnabled: Bool = false
     var privacyAutoRestore: Bool = true
+    var privacyMaskingStyle: AIPrivacyShield.MaskingStyle = .semanticAlias
     var privacyCustomTerms: [String] = []
     var aiPipelines: [AIPromptPipeline] = AIPromptPipeline.defaultPipelines
     var aiTriggerPrefix: String = "@ai"
@@ -1245,6 +1246,7 @@ struct AIConfig: Codable, Equatable {
         autoDiffLearnEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoDiffLearnEnabled) ?? true
         privacyShieldEnabled = try c.decodeIfPresent(Bool.self, forKey: .privacyShieldEnabled) ?? false
         privacyAutoRestore = try c.decodeIfPresent(Bool.self, forKey: .privacyAutoRestore) ?? true
+        privacyMaskingStyle = try c.decodeIfPresent(AIPrivacyShield.MaskingStyle.self, forKey: .privacyMaskingStyle) ?? .semanticAlias
         privacyCustomTerms = try c.decodeIfPresent([String].self, forKey: .privacyCustomTerms) ?? []
         aiPipelines = try c.decodeIfPresent([AIPromptPipeline].self, forKey: .aiPipelines) ?? AIPromptPipeline.defaultPipelines
         let rawPrefix = (try c.decodeIfPresent(String.self, forKey: .aiTriggerPrefix) ?? "@ai").trimmingCharacters(in: .whitespacesAndNewlines)

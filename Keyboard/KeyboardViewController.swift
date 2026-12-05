@@ -1072,7 +1072,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 didAutoSwitchToNumbers = true
                 switchToPanel(.numbers)
             }
-        case .emailAddress, .URL, .asciiCapable, .twitter, .webSearch:
+        case .emailAddress, .URL, .asciiCapable:
             if didAutoSwitchToNumbers && activePanel == .numbers {
                 didAutoSwitchToNumbers = false
                 switchToPanel(.letters)
@@ -1084,6 +1084,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 isEnglishMode = true
                 shiftState = .lowercase
                 refreshUI()
+            } else if shiftState == .shifted {
+                shiftState = .lowercase
+                refreshCanvas()
             }
         default:
             var needsRefresh = false

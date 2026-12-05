@@ -70,6 +70,8 @@ final class UserLexicon {
     private var pendingWords: [PendingWordKey: PendingWordDelta] = [:]
     private var pendingBigrams: [PendingBigramKey: PendingBigramDelta] = [:]
     private var pendingFlushWork: DispatchWorkItem?
+    private let penaltyLock = NSLock()
+    private var negativePenalties: [PendingWordKey: (count: Int, lastRejected: TimeInterval)] = [:]
     private let queue = DispatchQueue(label: "com.lingxi.userlexicon", qos: .userInitiated)
 
     init(databaseURL: URL = AppGroup.fileURL(UserLexicon.dbFileName)) {
@@ -119,6 +121,18 @@ final class UserLexicon {
         }
         pendingFlushWork = work
         queue.asyncAfter(deadline: .now() + Self.batchFlushInterval, execute: work)
+    }
+
+    private func scheduleImmediateAsyncFlushLocked() {
+        pendingFlushWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingFlushWork = nil
+            guard let db = self.db else { return }
+            self.flushPendingLocked(db: db)
+        }
+        pendingFlushWork = work
+        queue.async(execute: work)
     }
 
     private func clearPendingLocked() {
@@ -247,11 +261,19 @@ final class UserLexicon {
             PRIMARY KEY (prev_word, next_word)
         );
         CREATE INDEX IF NOT EXISTS idx_bg_prev ON bigrams (prev_word, freq DESC, last_used DESC);
+        CREATE TABLE IF NOT EXISTS negative_corrections (
+            word          TEXT    NOT NULL,
+            py            TEXT    NOT NULL,
+            penalty_count INTEGER NOT NULL DEFAULT 1,
+            last_rejected REAL    NOT NULL,
+            PRIMARY KEY (word, py)
+        );
         """
         sqlite3_exec(handle, schema, nil, nil, nil)
         // 兼容旧库迁移
         sqlite3_exec(handle, "ALTER TABLE user_words ADD COLUMN t9_abbr TEXT NOT NULL DEFAULT '';", nil, nil, nil)
         sqlite3_exec(handle, "CREATE INDEX IF NOT EXISTS idx_uw_t9 ON user_words (t9_abbr, pinned DESC, freq DESC);", nil, nil, nil)
+        loadNegativePenaltiesLocked(db: handle)
 
         // 预编译高频热路径 SQL 语句，避免每次按键都触发 SQLite 解析与查询规划
         sqlite3_prepare_v2(
@@ -302,22 +324,69 @@ final class UserLexicon {
         return max(0.15, Double(max(1, freq)) * exp(-ageDays * log(2.0) / 30.0))
     }
 
-    /// 按首字母缩写查询用户词库（同步高速读取，单缩写复用预编译 stmt 零解析开销）。
+    /// 灵犀 8.0 · 负权重误学免疫系统：O(1) 内存读取，空表零开销。
+    var hasNegativePenalties: Bool {
+        penaltyLock.lock()
+        let nonEmpty = !negativePenalties.isEmpty
+        penaltyLock.unlock()
+        return nonEmpty
+    }
+
+    /// 计算该词条因近期「选错立刻退格」产生的降权值（14 天半衰期衰减，区间 0...4.8，主动重选后会自然衰减消除）。
+    func rejectionPenalty(word: String, py: String, now: TimeInterval = Date().timeIntervalSince1970) -> Double {
+        penaltyLock.lock()
+        let entry = negativePenalties[PendingWordKey(word: word, py: py)]
+        penaltyLock.unlock()
+        guard let entry, entry.count > 0 else { return 0.0 }
+        let ageDays = max(0.0, (now - entry.lastRejected) / 86400.0)
+        guard ageDays < 30.0 else { return 0.0 }
+        let decay = exp(-ageDays * log(2.0) / 14.0)
+        let base = min(4.8, 1.8 + Double(entry.count - 1) * 1.1)
+        let penalty = base * decay
+        return penalty >= 0.25 ? penalty : 0.0
+    }
+
+    private func loadNegativePenaltiesLocked(db: OpaquePointer) {
+        var loaded: [PendingWordKey: (count: Int, lastRejected: TimeInterval)] = [:]
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT word, py, penalty_count, last_rejected FROM negative_corrections ORDER BY last_rejected DESC LIMIT 200", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let wPtr = sqlite3_column_text(stmt, 0),
+                      let pPtr = sqlite3_column_text(stmt, 1) else { continue }
+                let count = Int(sqlite3_column_int(stmt, 2))
+                let ts = sqlite3_column_double(stmt, 3)
+                if count > 0 {
+                    loaded[PendingWordKey(word: String(cString: wPtr), py: String(cString: pPtr))] = (count, ts)
+                }
+            }
+        }
+        penaltyLock.lock()
+        negativePenalties = loaded
+        penaltyLock.unlock()
+    }
+
+    /// 按首字母缩写查询用户词库（热路径纯读 + 内存待写批次叠加，绝不阻塞在 SQLite 写锁上）。
     func lookup(abbrList: [String], isT9: Bool = false, minFrequency: Int = 1, limit: Int = 200) -> [(word: String, py: String, boost: Double)] {
         guard !abbrList.isEmpty else { return [] }
         let now = Date().timeIntervalSince1970
         let threshold = max(1, minFrequency)
+        let abbrSet = Set(abbrList)
         return queue.sync {
             guard let db else { return [] }
-            flushPendingLocked(db: db)
+            let matchingPending = pendingWords.values.filter {
+                abbrSet.contains(isT9 ? $0.t9Abbr : $0.abbr)
+            }
+            let dbThreshold = matchingPending.isEmpty ? threshold : 1
+            var merged: [PendingWordKey: (word: String, py: String, freq: Int, lastUsed: TimeInterval, pinned: Bool)] = [:]
+
             if abbrList.count == 1, let cachedStmt = (isT9 ? singleT9Stmt : singleAbbrStmt) {
                 sqlite3_reset(cachedStmt)
                 sqlite3_clear_bindings(cachedStmt)
                 sqlite3_bind_text(cachedStmt, 1, abbrList[0], -1, Self.sqliteTransient)
-                sqlite3_bind_int(cachedStmt, 2, Int32(threshold))
+                sqlite3_bind_int(cachedStmt, 2, Int32(dbThreshold))
                 sqlite3_bind_int(cachedStmt, 3, Int32(limit))
 
-                var out: [(String, String, Double)] = []
                 while sqlite3_step(cachedStmt) == SQLITE_ROW {
                     guard let wPtr = sqlite3_column_text(cachedStmt, 0),
                           let pPtr = sqlite3_column_text(cachedStmt, 1) else { continue }
@@ -326,49 +395,66 @@ final class UserLexicon {
                     let freq = Int(sqlite3_column_int(cachedStmt, 2))
                     let lastUsed = sqlite3_column_double(cachedStmt, 3)
                     let pinned = sqlite3_column_int(cachedStmt, 4) != 0
-                    let eff = Self.decayedFrequency(freq, lastUsed: lastUsed, now: now)
-                    let boost = (pinned ? 24.0 : 0.0) + min(7.0, 1.8 + log(max(1.0, eff)) * 1.15)
-                    out.append((word, py, boost))
+                    merged[PendingWordKey(word: word, py: py)] = (word, py, freq, lastUsed, pinned)
                 }
                 sqlite3_reset(cachedStmt)
-                return out
+            } else {
+                let col = isT9 ? "t9_abbr" : "abbr"
+                let placeholders = Array(repeating: "?", count: abbrList.count).joined(separator: ",")
+                let sql = """
+                SELECT word, py, freq, last_used, pinned
+                FROM user_words
+                WHERE \(col) IN (\(placeholders)) AND (pinned = 1 OR freq >= ?)
+                ORDER BY pinned DESC, last_used DESC, freq DESC
+                LIMIT ?
+                """
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                    defer { sqlite3_finalize(stmt) }
+                    for (idx, abbr) in abbrList.enumerated() {
+                        sqlite3_bind_text(stmt, Int32(idx + 1), abbr, -1, Self.sqliteTransient)
+                    }
+                    sqlite3_bind_int(stmt, Int32(abbrList.count + 1), Int32(dbThreshold))
+                    sqlite3_bind_int(stmt, Int32(abbrList.count + 2), Int32(limit))
+
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        guard let wPtr = sqlite3_column_text(stmt, 0),
+                              let pPtr = sqlite3_column_text(stmt, 1) else { continue }
+                        let word = String(cString: wPtr)
+                        let py = String(cString: pPtr)
+                        let freq = Int(sqlite3_column_int(stmt, 2))
+                        let lastUsed = sqlite3_column_double(stmt, 3)
+                        let pinned = sqlite3_column_int(stmt, 4) != 0
+                        merged[PendingWordKey(word: word, py: py)] = (word, py, freq, lastUsed, pinned)
+                    }
+                }
             }
 
-            let col = isT9 ? "t9_abbr" : "abbr"
-            let placeholders = Array(repeating: "?", count: abbrList.count).joined(separator: ",")
-            let sql = """
-            SELECT word, py, freq, last_used, pinned
-            FROM user_words
-            WHERE \(col) IN (\(placeholders)) AND (pinned = 1 OR freq >= ?)
-            ORDER BY pinned DESC, last_used DESC, freq DESC
-            LIMIT ?
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                return []
+            for delta in matchingPending {
+                let key = PendingWordKey(word: delta.word, py: delta.py)
+                if var existing = merged[key] {
+                    existing.freq += Int(delta.count)
+                    existing.lastUsed = max(existing.lastUsed, delta.lastUsed)
+                    merged[key] = existing
+                } else {
+                    merged[key] = (delta.word, delta.py, Int(delta.count), delta.lastUsed, false)
+                }
             }
-            defer { sqlite3_finalize(stmt) }
 
-            for (idx, abbr) in abbrList.enumerated() {
-                sqlite3_bind_text(stmt, Int32(idx + 1), abbr, -1, Self.sqliteTransient)
-            }
-            sqlite3_bind_int(stmt, Int32(abbrList.count + 1), Int32(threshold))
-            sqlite3_bind_int(stmt, Int32(abbrList.count + 2), Int32(limit))
+            let sorted = merged.values
+                .filter { $0.pinned || $0.freq >= threshold }
+                .sorted { lhs, rhs in
+                    if lhs.pinned != rhs.pinned { return lhs.pinned && !rhs.pinned }
+                    if lhs.lastUsed != rhs.lastUsed { return lhs.lastUsed > rhs.lastUsed }
+                    return lhs.freq > rhs.freq
+                }
+                .prefix(limit)
 
-            var out: [(String, String, Double)] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let wPtr = sqlite3_column_text(stmt, 0),
-                      let pPtr = sqlite3_column_text(stmt, 1) else { continue }
-                let word = String(cString: wPtr)
-                let py = String(cString: pPtr)
-                let freq = Int(sqlite3_column_int(stmt, 2))
-                let lastUsed = sqlite3_column_double(stmt, 3)
-                let pinned = sqlite3_column_int(stmt, 4) != 0
-                let eff = Self.decayedFrequency(freq, lastUsed: lastUsed, now: now)
-                let boost = (pinned ? 24.0 : 0.0) + min(7.0, 1.8 + log(max(1.0, eff)) * 1.15)
-                out.append((word, py, boost))
+            return sorted.map { item in
+                let eff = Self.decayedFrequency(item.freq, lastUsed: item.lastUsed, now: now)
+                let boost = (item.pinned ? 24.0 : 0.0) + min(7.0, 1.8 + log(max(1.0, eff)) * 1.15)
+                return (item.word, item.py, boost)
             }
-            return out
         }
     }
 
@@ -421,7 +507,7 @@ final class UserLexicon {
         let now = Date().timeIntervalSince1970
 
         queue.sync {
-            guard let db = self.db else { return }
+            guard self.db != nil else { return }
             let key = PendingWordKey(word: word, py: py)
             if var existing = self.pendingWords[key] {
                 existing.count += 1
@@ -439,16 +525,39 @@ final class UserLexicon {
                 )
             }
             if (self.pendingWords.count + self.pendingBigrams.count) >= Self.maxPendingBatchSize {
-                self.flushPendingLocked(db: db)
+                self.scheduleImmediateAsyncFlushLocked()
             } else {
                 self.scheduleBatchFlushLocked()
+            }
+            // 用户主动再次选中该词：平滑削减历史误学免疫惩罚，防止永久误杀
+            self.penaltyLock.lock()
+            let hadPenalty = self.negativePenalties[key] != nil
+            if var existingPenalty = self.negativePenalties[key] {
+                existingPenalty.count -= 1
+                if existingPenalty.count <= 0 {
+                    self.negativePenalties.removeValue(forKey: key)
+                } else {
+                    self.negativePenalties[key] = existingPenalty
+                }
+            }
+            self.penaltyLock.unlock()
+            if hadPenalty, let db = self.db {
+                var healStmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "UPDATE negative_corrections SET penalty_count = penalty_count - 1 WHERE word = ? AND py = ?", -1, &healStmt, nil) == SQLITE_OK, let healStmt {
+                    sqlite3_bind_text(healStmt, 1, word, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(healStmt, 2, py, -1, Self.sqliteTransient)
+                    sqlite3_step(healStmt)
+                    sqlite3_finalize(healStmt)
+                }
+                sqlite3_exec(db, "DELETE FROM negative_corrections WHERE penalty_count <= 0;", nil, nil, nil)
             }
         }
         return UserLearnRecord(word: word, py: py, prevWord: prevWord)
     }
 
-    /// 撤销刚刚触发的一次选词学习（含关联二元搭配），防止按错候选永久污染词频。
+    /// 撤销刚刚触发的一次选词学习（含关联二元搭配），并写入负权重误学免疫记录，防止下次继续推错词。
     func undoLearn(_ record: UserLearnRecord) {
+        let now = Date().timeIntervalSince1970
         queue.sync {
             guard let db else { return }
             flushPendingLocked(db: db)
@@ -466,6 +575,27 @@ final class UserLexicon {
                 sqlite3_bind_text(delStmt, 2, record.py, -1, Self.sqliteTransient)
                 sqlite3_step(delStmt)
                 sqlite3_finalize(delStmt)
+            }
+            // 1.5 写入负权重误学免疫对（14 天半衰期，下次打同拼音时自动将该错词降权让位）
+            let pKey = PendingWordKey(word: record.word, py: record.py)
+            self.penaltyLock.lock()
+            let nextCount = (self.negativePenalties[pKey]?.count ?? 0) + 1
+            self.negativePenalties[pKey] = (nextCount, now)
+            self.penaltyLock.unlock()
+            var penStmt: OpaquePointer?
+            let penSQL = """
+            INSERT INTO negative_corrections (word, py, penalty_count, last_rejected)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(word, py) DO UPDATE SET
+                penalty_count = negative_corrections.penalty_count + 1,
+                last_rejected = excluded.last_rejected
+            """
+            if sqlite3_prepare_v2(db, penSQL, -1, &penStmt, nil) == SQLITE_OK, let penStmt {
+                sqlite3_bind_text(penStmt, 1, record.word, -1, Self.sqliteTransient)
+                sqlite3_bind_text(penStmt, 2, record.py, -1, Self.sqliteTransient)
+                sqlite3_bind_double(penStmt, 3, now)
+                sqlite3_step(penStmt)
+                sqlite3_finalize(penStmt)
             }
             // 2. 若有关联二元搭配，同样回退计数
             if let prev = record.prevWord, !prev.isEmpty {
@@ -492,7 +622,7 @@ final class UserLexicon {
         guard !prev.isEmpty, !next.isEmpty, prev.count <= 8, next.count <= 8 else { return }
         let now = Date().timeIntervalSince1970
         queue.sync {
-            guard let db = self.db else { return }
+            guard self.db != nil else { return }
             let key = PendingBigramKey(prev: prev, next: next)
             if var existing = self.pendingBigrams[key] {
                 existing.count += 1
@@ -507,20 +637,17 @@ final class UserLexicon {
                 )
             }
             if (self.pendingWords.count + self.pendingBigrams.count) >= Self.maxPendingBatchSize {
-                self.flushPendingLocked(db: db)
+                self.scheduleImmediateAsyncFlushLocked()
             } else {
                 self.scheduleBatchFlushLocked()
             }
         }
     }
 
-    /// 查询二元上下文下一词联想（复用预编译 stmt 零 SQL 解析开销）。
+    /// 查询二元上下文下一词联想（热路径纯读 + 内存待写批次叠加，绝不阻塞在 SQLite 写锁上）。
     func predictNext(after prevWord: String, limit: Int = 10) -> [String] {
         guard !prevWord.isEmpty else { return [] }
         return queue.sync {
-            if let db {
-                flushPendingLocked(db: db)
-            }
             guard let stmt = predictNextStmt else { return [] }
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
@@ -528,9 +655,24 @@ final class UserLexicon {
             sqlite3_bind_int(stmt, 2, Int32(limit))
 
             var out: [String] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            var seen = Set<String>()
+            // 优先前置刚刚习得但尚未落盘的新二元搭配，保证下一字即可联想
+            let recentPending = pendingBigrams.values
+                .filter { $0.prev == prevWord }
+                .sorted { lhs, rhs in
+                    if lhs.count != rhs.count { return lhs.count > rhs.count }
+                    return lhs.lastUsed > rhs.lastUsed
+                }
+            for item in recentPending where seen.insert(item.next).inserted {
+                out.append(item.next)
+                if out.count >= limit { break }
+            }
+            while out.count < limit && sqlite3_step(stmt) == SQLITE_ROW {
                 if let ptr = sqlite3_column_text(stmt, 0) {
-                    out.append(String(cString: ptr))
+                    let nextWord = String(cString: ptr)
+                    if seen.insert(nextWord).inserted {
+                        out.append(nextWord)
+                    }
                 }
             }
             sqlite3_reset(stmt)
@@ -538,13 +680,12 @@ final class UserLexicon {
         }
     }
 
-    /// 返回用户历史记录的二元搭配加权（含 30 天时间衰减），供 Beam-Search Viterbi 解码器使用。
+    /// 返回用户历史记录的二元搭配加权（含 30 天时间衰减与内存待写批次叠加），供 Beam-Search Viterbi 解码器使用。
     func bigramBonuses(after prevWord: String, limit: Int = 24) -> [String: Double] {
         guard !prevWord.isEmpty else { return [:] }
         let now = Date().timeIntervalSince1970
         return queue.sync {
             guard let db else { return [:] }
-            flushPendingLocked(db: db)
             let sql = """
             SELECT next_word, freq, last_used
             FROM bigrams
@@ -553,20 +694,32 @@ final class UserLexicon {
             LIMIT ?
             """
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                return [:]
+            var merged: [String: (freq: Int, lastUsed: TimeInterval)] = [:]
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_text(stmt, 1, prevWord, -1, Self.sqliteTransient)
+                sqlite3_bind_int(stmt, 2, Int32(limit))
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let ptr = sqlite3_column_text(stmt, 0) else { continue }
+                    let nextWord = String(cString: ptr)
+                    let freq = Int(sqlite3_column_int(stmt, 1))
+                    let lastUsed = sqlite3_column_double(stmt, 2)
+                    merged[nextWord] = (freq, lastUsed)
+                }
             }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, prevWord, -1, Self.sqliteTransient)
-            sqlite3_bind_int(stmt, 2, Int32(limit))
-
+            for delta in pendingBigrams.values where delta.prev == prevWord {
+                if var existing = merged[delta.next] {
+                    existing.freq += Int(delta.count)
+                    existing.lastUsed = max(existing.lastUsed, delta.lastUsed)
+                    merged[delta.next] = existing
+                } else {
+                    merged[delta.next] = (Int(delta.count), delta.lastUsed)
+                }
+            }
             var map: [String: Double] = [:]
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let ptr = sqlite3_column_text(stmt, 0) else { continue }
-                let freq = Int(sqlite3_column_int(stmt, 1))
-                let lastUsed = sqlite3_column_double(stmt, 2)
-                let eff = Self.decayedFrequency(freq, lastUsed: lastUsed, now: now)
-                map[String(cString: ptr)] = min(3.5, 0.8 + log(max(1.0, eff)) * 0.9)
+            for (nextWord, stats) in merged.prefix(limit) {
+                let eff = Self.decayedFrequency(stats.freq, lastUsed: stats.lastUsed, now: now)
+                map[nextWord] = min(3.5, 0.8 + log(max(1.0, eff)) * 0.9)
             }
             return map
         }
@@ -721,8 +874,11 @@ final class UserLexicon {
     func clearAll() {
         queue.sync {
             clearPendingLocked()
+            penaltyLock.lock()
+            negativePenalties.removeAll(keepingCapacity: false)
+            penaltyLock.unlock()
             guard let db else { return }
-            sqlite3_exec(db, "DELETE FROM user_words; DELETE FROM bigrams;", nil, nil, nil)
+            sqlite3_exec(db, "DELETE FROM user_words; DELETE FROM bigrams; DELETE FROM negative_corrections;", nil, nil, nil)
         }
     }
 
@@ -789,6 +945,20 @@ final class UserLexicon {
             clearPendingLocked()
             sqlite3_exec(db, "ALTER TABLE user_words ADD COLUMN t9_abbr TEXT NOT NULL DEFAULT '';", nil, nil, nil)
             sqlite3_exec(db, "CREATE INDEX IF NOT EXISTS idx_uw_t9 ON user_words (t9_abbr, pinned DESC, freq DESC);", nil, nil, nil)
+            sqlite3_exec(
+                db,
+                """
+                CREATE TABLE IF NOT EXISTS negative_corrections (
+                    word          TEXT    NOT NULL,
+                    py            TEXT    NOT NULL,
+                    penalty_count INTEGER NOT NULL DEFAULT 1,
+                    last_rejected REAL    NOT NULL,
+                    PRIMARY KEY (word, py)
+                );
+                """,
+                nil, nil, nil
+            )
+            loadNegativePenaltiesLocked(db: db)
         }
     }
 }

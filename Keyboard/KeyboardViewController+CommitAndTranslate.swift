@@ -522,10 +522,37 @@ extension KeyboardViewController {
     }
 
     func autoCapitalizeIfNeeded() {
-        guard isEnglishMode, settings.autoCapitalizeEnglish, shiftState != .capsLocked else { return }
+        guard isEnglishMode, shiftState != .capsLocked else { return }
         let before = aiPromptDraft ?? (isTranslateMode ? translateSourceBuffer : (textDocumentProxy.documentContextBeforeInput ?? ""))
-        let trimmed = before.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty || before.hasSuffix(". ") || before.hasSuffix("! ") || before.hasSuffix("? ") || before.hasSuffix("\n") {
+        let trait: InputStabilityGuard.HostKeyboardTrait = {
+            if aiPromptDraft != nil || isTranslateMode { return .standard }
+            switch cachedKeyboardType {
+            case .URL: return .url
+            case .emailAddress: return .email
+            case .asciiCapable: return .asciiCapable
+            case .webSearch: return .webSearch
+            case .numberPad, .phonePad, .decimalPad, .numbersAndPunctuation, .asciiCapableNumberPad: return .numeric
+            default: return .standard
+            }
+        }()
+        let policy: InputStabilityGuard.HostAutoCapPolicy = {
+            if aiPromptDraft != nil || isTranslateMode { return .sentences }
+            switch textDocumentProxy.autocapitalizationType ?? .sentences {
+            case .none: return .none
+            case .words: return .words
+            case .allCharacters: return .allCharacters
+            case .sentences: return .sentences
+            @unknown default: return .sentences
+            }
+        }()
+        let shouldShift = InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: before,
+            settingEnabled: settings.autoCapitalizeEnglish,
+            isSecureField: isSecureField,
+            trait: trait,
+            policy: policy
+        )
+        if shouldShift {
             shiftState = .shifted
         } else if shiftState == .shifted {
             shiftState = .lowercase

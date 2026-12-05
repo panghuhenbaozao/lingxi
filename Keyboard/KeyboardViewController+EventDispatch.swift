@@ -504,7 +504,12 @@ extension KeyboardViewController {
                 case .lintFix:
                     transformed = OfflineTextLinter.autoFix(match.command)
                 case .privacyMask:
-                    transformed = AIPrivacyShield.sanitize(match.command, customTerms: AIConfig.load().privacyCustomTerms).sanitizedText
+                    let aiCfg = AIConfig.load()
+                    transformed = AIPrivacyShield.sanitize(
+                        match.command,
+                        customTerms: aiCfg.privacyCustomTerms,
+                        style: aiCfg.privacyMaskingStyle
+                    ).sanitizedText
                 case .toggleTraditional:
                     let trad = ChineseScriptConverter.toTraditional(match.command, variant: settings.traditionalVariant)
                     transformed = (trad != match.command)
@@ -515,6 +520,31 @@ extension KeyboardViewController {
                     transformed = res.extractedCleanURL ?? res.cleanedText
                 case .platformSafe:
                     transformed = OfflineTextLinter.autoReplacePlatformRisks(match.command)
+                case .stealthNote:
+                    // 跨全系统「暗道闪念」：0ms 存入本地 Obsidian 收件箱并清空宿主框内草稿，绝不误发到聊天框！
+                    if AmbientContextRecallEngine.captureStealthNote(
+                        match.command,
+                        isIncognito: settings.incognitoModeEnabled,
+                        isSecureField: isSecureField
+                    ) != nil {
+                        setUndoBuffer(text: originalFull.isEmpty ? match.command : originalFull, wasComposing: false)
+                        KeyboardVibrator.shared.mediumTap()
+                        performEdit {
+                            for _ in 0..<match.fullMatchCount {
+                                self.textDocumentProxy.deleteBackward()
+                            }
+                        }
+                        invalidateHostContextSnapshot()
+                        refreshUI()
+                        topToolbar.showTransientNotice("📝 已存入 Obsidian 收件箱 · 宿主框已清空")
+                    } else if settings.incognitoModeEnabled {
+                        topToolbar.showTransientNotice("🕶 无痕模式下已暂停写入本地闪念")
+                    } else if isSecureField {
+                        topToolbar.showTransientNotice("🔒 密码框中已禁用暗道闪念")
+                    } else {
+                        topToolbar.showTransientNotice("🛡️ 含敏感信息或内容为空，未写入闪念")
+                    }
+                    return
                 }
                 if !transformed.isEmpty {
                     setUndoBuffer(text: originalFull.isEmpty ? match.command : originalFull, wasComposing: false)

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import Security
 
 // MARK: - 云端 HTTP 客户端与协议层真实实现 (AuthService / SyncService / InsightService)
 
@@ -280,6 +281,17 @@ enum ChinaDirectIPv4Transport {
     ) async throws -> (statusCode: Int, data: Data) {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
+        // IPv4 优选直连使用 IP 作为 endpoint、域名作为 SNI，必须显式按 host 评估系统 SSL 信任链，
+        // 避免默认按 IP 校验主机名导致握手失败，同时杜绝任何跳过证书校验的风险。
+        let verifyQueue = DispatchQueue(label: "com.lingxi.china-ipv4.tls-verify.\(ip)")
+        sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, secTrust, completion in
+            let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+            let policy = SecPolicyCreateSSL(true, host as CFString)
+            SecTrustSetPolicies(trust, policy)
+            var error: CFError?
+            let trusted = SecTrustEvaluateWithError(trust, &error)
+            completion(trusted)
+        }, verifyQueue)
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = max(4, Int(timeoutSeconds.rounded()))
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
@@ -1016,6 +1028,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         let nextCursor = (dict["nextCursor"] as? NSNumber)?.uint64Value ?? since
         let hasMore = (dict["hasMore"] as? Bool) ?? false
 
+        var undecryptableCount = 0
         let changes: [SyncChange] = rawChanges.compactMap { item in
             guard let ns = item["namespace"] as? String,
                   let key = item["key"] as? String,
@@ -1030,6 +1043,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             } else if let plain = openPayloadIfNeeded(rawData) {
                 openedData = plain
             } else {
+                undecryptableCount += 1
                 return nil
             }
             let ts = (item["lamportTS"] as? NSNumber)?.uint64Value ?? 0
@@ -1045,7 +1059,10 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 schemaVersion: ver
             )
         }
-        return SyncPage(changes: changes, nextCursor: nextCursor, hasMore: hasMore)
+        // 若本页存在无法用当前密钥解密的远端记录，禁止静默推进游标跳过服务端独有数据。
+        let safeNextCursor = undecryptableCount > 0 ? since : nextCursor
+        let safeHasMore = undecryptableCount > 0 ? false : hasMore
+        return SyncPage(changes: changes, nextCursor: safeNextCursor, hasMore: safeHasMore)
     }
 
     public func push(_ changes: [SyncChange]) async throws -> [SyncConflict] {
@@ -1279,10 +1296,19 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         try await requestJSON(method: "GET", path: "/api/v1/health", body: nil, requireAuth: false)
     }
 
-    /// L2 密钥学：修改账号密码并轮换服务端 E2EE 派生盐，随后触发全量密文重加密同步
+    /// L2 密钥学：修改账号密码并轮换服务端 E2EE 派生盐。
+    /// 先用旧密钥全量拉取合并服务端独有数据，再切换新盐并用新密钥全量重加密推送，防止轮换后旧密文失联。
     public func changePasswordAndRotateKey(newPassword: String) async throws -> String {
         guard newPassword.count >= 8 else {
             throw CloudBackendError.badRequest("新密码长度不能少于 8 位")
+        }
+        if isRealCloudAuthenticated {
+            // 1. 轮换前仅重置游标（保留本地已同步记录指纹防误覆写远端），用旧密钥全量拉取合并其他设备的云端记录
+            let ledgerStore = SyncLedgerStore()
+            var preRotateLedger = ledgerStore.load()
+            preRotateLedger.cursors = [:]
+            ledgerStore.save(preRotateLedger)
+            _ = try await SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource()).syncNow()
         }
         let dict = try await requestJSON(
             method: "POST",
@@ -1298,7 +1324,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             if let zkSecret = CloudCredentialStore.deriveClientMasterSecret(password: newPassword, salt: newSalt) {
                 CloudCredentialStore.saveE2EEMasterSecret(zkSecret)
             }
-            // 清空同步账本游标，触发用新密码+新盐派生的零知识密钥全量重加密推送
+            // 2. 清空同步账本游标，用新密码+新盐派生的零知识密钥全量重加密推送所有本地+刚拉回的数据
             SyncLedgerStore().save(SyncLedger())
             _ = try await syncAllImportantDataAndHabits()
         }

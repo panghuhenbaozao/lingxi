@@ -440,37 +440,22 @@ final class KeyboardCanvasView: UIView {
             currentRowY += rowH + effRowSpacing
         }
 
-        let uAlts = (!isEnglishMode && settings.inputScheme != .quanpin) ? ["U", "7", "u", "ü"] : ["7", "u", "ü"]
-        let row1Keys: [(String, String, String, [String])] = [
-            ("q", "1", "~", ["1", "q"]), ("w", "2", "!", ["2", "w"]), ("e", "3", "?", ["3", "e", "é"]),
-            ("r", "4", "、", ["4", "r"]), ("t", "5", "：", ["5", "t"]), ("y", "6", "；", ["6", "y"]),
-            ("u", "7", "“", uAlts), ("i", "8", "（", ["8", "i"]), ("o", "9", "）", ["9", "o"]),
-            ("p", "0", "-", ["0", "p"]),
-        ]
-        let row2Keys: [(String, String?, String?, [String])] = [
-            ("a", "@", "，", ["@", "a"]), ("s", "#", "。", ["#", "s"]), ("d", "$", "￥", ["$", "￥", "d"]),
-            ("f", "%", "「", ["%", "f"]), ("g", "&", "」", ["&", "g"]), ("h", "*", "…", ["*", "h"]),
-            ("j", "-", "—", ["-", "—", "j"]), ("k", "+", "=", ["+", "k"]), ("l", "/", "、", ["/", "、", "l"]),
-        ]
-        let vSecondary = (!isEnglishMode && settings.inputScheme != .quanpin) ? "V" : "；"
-        let vAlts = (!isEnglishMode && settings.inputScheme != .quanpin) ? ["V", ";", "；", "v"] : [";", "；", "v"]
-        let row3Keys: [(String, String?, String?, [String])] = [
-            ("z", "（", "《", ["（", "(", "z"]), ("x", "）", "》", ["）", ")", "x"]),
-            ("c", "：", "【", [":", "：", "c"]), ("v", vSecondary, "】", vAlts),
-            ("b", "“", "”", ["“", "”", "\"", "b"]), ("n", "？", "？", ["?", "？", "n"]),
-            ("m", "！", "！", ["!", "！", "m"]),
-        ]
+        let swipeRows = KeycapDefaultSwipeTable.rows(
+            isEnglishMode: isEnglishMode,
+            punctuationStyle: settings.punctuationStyle,
+            inputScheme: settings.inputScheme
+        )
 
         // Row 1 (10 keys)
-        for (idx, item) in row1Keys.enumerated() {
+        for (idx, item) in swipeRows.row1.enumerated() {
             let x = hPad + CGFloat(idx) * (r1Unit + colSpacing)
             let rect = CGRect(x: x, y: currentRowY, width: r1Unit, height: rowH)
-            let char = displayedChar(item.0)
-            let customUp = settings.customSwipeUpMap[item.0].flatMap { $0.isEmpty ? nil : $0 } ?? item.1
-            let customDown = settings.customSwipeDownMap[item.0].flatMap { $0.isEmpty ? nil : $0 } ?? item.2
+            let char = displayedChar(item.key)
+            let customUp = settings.customSwipeUpMap[item.key].flatMap { $0.isEmpty ? nil : $0 } ?? item.up
+            let customDown = settings.customSwipeDownMap[item.key].flatMap { $0.isEmpty ? nil : $0 } ?? item.down
             result.append(KeyModel(
-                id: "k_\(item.0)",
-                kind: .character(primary: char, secondary: customUp, downPunct: customDown, alternatives: item.3),
+                id: "k_\(item.key)",
+                kind: .character(primary: char, secondary: customUp, downPunct: customDown, alternatives: item.alternatives),
                 rect: rect,
                 isSpecial: false,
                 isAccent: false
@@ -481,15 +466,15 @@ final class KeyboardCanvasView: UIView {
         let r2Y = currentRowY + rowH + effRowSpacing
         let r2RowW = r1Unit * 9 + colSpacing * 8
         let r2StartX = (size.width - r2RowW) / 2.0
-        for (idx, item) in row2Keys.enumerated() {
+        for (idx, item) in swipeRows.row2.enumerated() {
             let x = r2StartX + CGFloat(idx) * (r1Unit + colSpacing)
             let rect = CGRect(x: x, y: r2Y, width: r1Unit, height: rowH)
-            let char = displayedChar(item.0)
-            let customUp = settings.customSwipeUpMap[item.0].flatMap { $0.isEmpty ? nil : $0 } ?? item.1
-            let customDown = settings.customSwipeDownMap[item.0].flatMap { $0.isEmpty ? nil : $0 } ?? item.2
+            let char = displayedChar(item.key)
+            let customUp = settings.customSwipeUpMap[item.key].flatMap { $0.isEmpty ? nil : $0 } ?? item.up
+            let customDown = settings.customSwipeDownMap[item.key].flatMap { $0.isEmpty ? nil : $0 } ?? item.down
             result.append(KeyModel(
-                id: "k_\(item.0)",
-                kind: .character(primary: char, secondary: customUp, downPunct: customDown, alternatives: item.3),
+                id: "k_\(item.key)",
+                kind: .character(primary: char, secondary: customUp, downPunct: customDown, alternatives: item.alternatives),
                 rect: rect,
                 isSpecial: false,
                 isAccent: false
@@ -509,15 +494,15 @@ final class KeyboardCanvasView: UIView {
 
         let r3LettersW = r1Unit * 7 + colSpacing * 6
         let r3LettersX = (size.width - r3LettersW) / 2.0
-        for (idx, item) in row3Keys.enumerated() {
+        for (idx, item) in swipeRows.row3.enumerated() {
             let x = r3LettersX + CGFloat(idx) * (r1Unit + colSpacing)
             let rect = CGRect(x: x, y: r3Y, width: r1Unit, height: rowH)
-            let char = displayedChar(item.0)
-            let customUp = settings.customSwipeUpMap[item.0].flatMap { $0.isEmpty ? nil : $0 } ?? item.1
-            let customDown = settings.customSwipeDownMap[item.0].flatMap { $0.isEmpty ? nil : $0 } ?? item.2
+            let char = displayedChar(item.key)
+            let customUp = settings.customSwipeUpMap[item.key].flatMap { $0.isEmpty ? nil : $0 } ?? item.up
+            let customDown = settings.customSwipeDownMap[item.key].flatMap { $0.isEmpty ? nil : $0 } ?? item.down
             result.append(KeyModel(
-                id: "k_\(item.0)",
-                kind: .character(primary: char, secondary: customUp, downPunct: customDown, alternatives: item.3),
+                id: "k_\(item.key)",
+                kind: .character(primary: char, secondary: customUp, downPunct: customDown, alternatives: item.alternatives),
                 rect: rect,
                 isSpecial: false,
                 isAccent: false
@@ -1322,7 +1307,7 @@ private final class KeyCapView: UIView {
         addSubview(secondaryLabel)
 
         downHintLabel.textAlignment = .right
-        downHintLabel.font = .systemFont(ofSize: 8.0, weight: .regular)
+        downHintLabel.font = .systemFont(ofSize: 8.5, weight: .medium)
         addSubview(downHintLabel)
 
         doubleHintLabel.textAlignment = .left
@@ -1350,11 +1335,13 @@ private final class KeyCapView: UIView {
         if let theme {
             updateShadowPathIfNeeded(bounds: bgView.bounds, radius: theme.keyCornerRadius)
         }
-        let yShift: CGFloat = secondaryLabel.isHidden ? 0 : 1.5
+        let hasTopHint = !secondaryLabel.isHidden
+        let hasBottomHint = !downHintLabel.isHidden || !doubleHintLabel.isHidden
+        let yShift: CGFloat = (hasTopHint && hasBottomHint) ? 0.0 : (hasTopHint ? 1.5 : 0.0)
         primaryLabel.frame = CGRect(x: 3, y: 2 + yShift, width: max(4, bounds.width - 6), height: max(4, bounds.height - 4 - yShift))
-        secondaryLabel.frame = CGRect(x: 0, y: 2, width: bounds.width - 3.5, height: 10)
-        downHintLabel.frame = CGRect(x: 0, y: bounds.height - 11.5, width: bounds.width - 3.5, height: 9.5)
-        doubleHintLabel.frame = CGRect(x: 3.5, y: bounds.height - 11.5, width: max(10, bounds.width * 0.65), height: 9.5)
+        secondaryLabel.frame = CGRect(x: 0, y: 2.5, width: max(4, bounds.width - 4.0), height: 10.5)
+        downHintLabel.frame = CGRect(x: 0, y: max(0, bounds.height - 13.0), width: max(4, bounds.width - 4.0), height: 10.5)
+        doubleHintLabel.frame = CGRect(x: 4.0, y: max(0, bounds.height - 13.0), width: max(10, bounds.width * 0.65), height: 10.5)
         iconView.frame = bounds.insetBy(dx: max(8, bounds.width * 0.28), dy: max(10, bounds.height * 0.28))
     }
 
@@ -1479,7 +1466,7 @@ private final class KeyCapView: UIView {
             iconView.tintColor = theme.keyText
         case .langToggle:
             primaryLabel.text = isEnglishMode ? "英/中" : "中/英"
-            primaryLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+            primaryLabel.font = .systemFont(ofSize: 14, weight: .medium)
             primaryLabel.textColor = theme.keyText
         case .space:
             let spaceLabel: String
@@ -1490,8 +1477,8 @@ private final class KeyCapView: UIView {
             }
             normalSpaceTitle = spaceLabel
             primaryLabel.text = spaceLabel
-            primaryLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
-            primaryLabel.textColor = theme.keyHintText.withAlphaComponent(0.85)
+            primaryLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            primaryLabel.textColor = theme.keyHintText.withAlphaComponent(0.92)
         case .returnKey:
             primaryLabel.text = returnTitle
             primaryLabel.font = .systemFont(ofSize: 15.5, weight: .semibold)
@@ -1581,8 +1568,8 @@ private final class KeyCapView: UIView {
             primaryLabel.textColor = theme.candidateHighlight
         } else {
             primaryLabel.text = normalSpaceTitle
-            primaryLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
-            primaryLabel.textColor = theme.keyHintText.withAlphaComponent(0.85)
+            primaryLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+            primaryLabel.textColor = theme.keyHintText.withAlphaComponent(0.92)
         }
     }
 

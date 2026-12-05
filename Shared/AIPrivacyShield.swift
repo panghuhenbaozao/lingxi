@@ -4,6 +4,42 @@ import Foundation
 
 /// 端侧 AI 隐私脱敏与还原引擎（纯逻辑无网络，App 与键盘扩展共享）。
 enum AIPrivacyShield {
+    /// 脱敏形态：经典占位符 (`[PHONE_1]`) 或 8.0 语义级本地替身（`13900000001` / `contact1@example.invalid` / `实体甲`）。
+    enum MaskingStyle: String, Codable, Equatable, CaseIterable, Identifiable {
+        case placeholder
+        case semanticAlias
+
+        var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .placeholder: return "经典占位符"
+            case .semanticAlias: return "语义替身 2.0"
+            }
+        }
+
+        var shortSummary: String {
+            switch self {
+            case .placeholder:
+                return "替换为 [PHONE_1]、[PRIV_1] 等显式方括号占位符，一目了然。"
+            case .semanticAlias:
+                return "替换为 13900000001、contact1@example.invalid、实体甲等仿真替身，大模型润色与翻译更自然流畅。"
+            }
+        }
+    }
+
+    /// 生成发给大模型的脱敏保留约束提示词，确保模型原样保留占位符或语义替身以便本地无感还原。
+    static func systemConstraint(style: MaskingStyle, mapping: [String: String]) -> String {
+        guard !mapping.isEmpty else { return "" }
+        switch style {
+        case .placeholder:
+            return "\n【隐私占位符约束】输入文本中的 [PHONE_n]、[ID_n]、[EMAIL_n]、[CARD_n]、[SECRET_n]、[IP_n]、[PRIV_n] 为受保护占位符，请在输出中按原样保留这些占位符，不要篡改或省略方括号。"
+        case .semanticAlias:
+            let samples = mapping.keys.sorted().prefix(8).joined(separator: "、")
+            return "\n【隐私替身约束】输入文本中的以下字符串为本地生成的脱敏替身（\(samples)），请在润色、改写或回复中严格按原样保留它们，不要改写、拆分、翻译或虚构替换。"
+        }
+    }
+
     struct RedactionHit: Identifiable, Equatable {
         let id: String
         let placeholder: String
@@ -52,8 +88,35 @@ enum AIPrivacyShield {
         }
     }()
 
+    private static let semanticChineseOrdinals = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
+
+    private static func makeToken(tag: String, index: Int, style: MaskingStyle) -> String {
+        guard style == .semanticAlias else {
+            return "[\(tag)_\(index)]"
+        }
+        switch tag {
+        case "PHONE":
+            return String(format: "1390000%04d", index)
+        case "EMAIL":
+            return "contact\(index)@example.invalid"
+        case "ID":
+            return String(format: "11010119900101%03dX", index % 1000)
+        case "CARD":
+            return String(format: "62220200000000%04d", index)
+        case "IP":
+            return "192.0.2.\(max(1, min(254, index)))"
+        case "SECRET":
+            return "sk-redacted-demo-\(index)"
+        case "PRIV":
+            let ord = (index >= 1 && index <= semanticChineseOrdinals.count) ? semanticChineseOrdinals[index - 1] : "\(index)"
+            return "实体\(ord)"
+        default:
+            return "[\(tag)_\(index)]"
+        }
+    }
+
     /// 对发往大模型的文本进行本地脱敏：自动识别自定义隐私词、密钥、身份证、邮箱、手机号、银行卡与 IPv4。
-    static func sanitize(_ text: String, customTerms: [String] = []) -> RedactionResult {
+    static func sanitize(_ text: String, customTerms: [String] = [], style: MaskingStyle = .placeholder) -> RedactionResult {
         guard !text.isEmpty else {
             return RedactionResult(sanitizedText: text, hits: [], mapping: [:])
         }
@@ -69,7 +132,7 @@ enum AIPrivacyShield {
             }
             let next = (counters[tag] ?? 0) + 1
             counters[tag] = next
-            let placeholder = "[\(tag)_\(next)]"
+            let placeholder = makeToken(tag: tag, index: next, style: style)
             originalToPlaceholder[original] = placeholder
             placeholderToOriginal[placeholder] = original
             hits.append(RedactionHit(placeholder: placeholder, original: original, category: category))
@@ -99,8 +162,8 @@ enum AIPrivacyShield {
                 let r = m.range
                 guard r.location >= cursor else { continue }
                 let segment = ns.substring(with: r)
-                // 避免重复替换已经生成的占位符内部文本
-                if segment.hasPrefix("[") && segment.hasSuffix("]") { continue }
+                // 避免重复替换已经生成的占位符或语义替身
+                if (segment.hasPrefix("[") && segment.hasSuffix("]")) || placeholderToOriginal[segment] != nil { continue }
                 if let validator = rule.validator, !validator(segment) { continue }
                 rebuilt += ns.substring(with: NSRange(location: cursor, length: r.location - cursor))
                 rebuilt += tokenFor(original: segment, tag: rule.tag, category: rule.category)
@@ -115,12 +178,16 @@ enum AIPrivacyShield {
         return RedactionResult(sanitizedText: working, hits: hits, mapping: placeholderToOriginal)
     }
 
-    /// 批量脱敏多轮对话（保持跨轮次一致的占位符编号，便于上下文连续指代）。
-    static func sanitizeTurns(_ turns: [AIChatTurn], customTerms: [String] = []) -> (turns: [AIChatTurn], mapping: [String: String], hits: [RedactionHit]) {
+    /// 批量脱敏多轮对话（保持跨轮次一致的占位符/语义替身编号，便于上下文连续指代）。
+    static func sanitizeTurns(
+        _ turns: [AIChatTurn],
+        customTerms: [String] = [],
+        style: MaskingStyle = .placeholder
+    ) -> (turns: [AIChatTurn], mapping: [String: String], hits: [RedactionHit]) {
         guard !turns.isEmpty else { return (turns, [:], []) }
         let sentinel = "\u{241E}\u{241F}" // 极低碰撞率多轮合并分隔符
         let combined = turns.map(\.content).joined(separator: sentinel)
-        let res = sanitize(combined, customTerms: customTerms)
+        let res = sanitize(combined, customTerms: customTerms, style: style)
         guard res.hasRedactions else { return (turns, [:], []) }
         let parts = res.sanitizedText.components(separatedBy: sentinel)
         guard parts.count == turns.count else {
@@ -129,7 +196,7 @@ enum AIPrivacyShield {
             var mergedHits: [RedactionHit] = []
             let mappedTurns = turns.map { t -> AIChatTurn in
                 var copy = t
-                let r = sanitize(t.content, customTerms: customTerms)
+                let r = sanitize(t.content, customTerms: customTerms, style: style)
                 copy.content = r.sanitizedText
                 for (k, v) in r.mapping { mergedMap[k] = v }
                 mergedHits.append(contentsOf: r.hits)
@@ -146,11 +213,11 @@ enum AIPrivacyShield {
         return (outTurns, res.mapping, res.hits)
     }
 
-    /// 将大模型返回文本中的占位符还原为本地原始敏感值。
+    /// 将大模型返回文本中的占位符或语义替身还原为本地原始敏感值。
     static func restore(_ text: String, mapping: [String: String]) -> String {
-        guard !mapping.isEmpty, text.contains("[") else { return text }
+        guard !mapping.isEmpty, !text.isEmpty else { return text }
         var out = text
-        for (placeholder, original) in mapping {
+        for (placeholder, original) in mapping.sorted(by: { $0.key.count > $1.key.count }) {
             if out.contains(placeholder) {
                 out = out.replacingOccurrences(of: placeholder, with: original)
             }
@@ -158,31 +225,51 @@ enum AIPrivacyShield {
         return out
     }
 
-    /// 流式输出安全还原缓冲器：当分片在 `[PHONE_1]` 中间截断时暂缓尾部未闭合 `[` 片段，防止占位符闪烁泄露。
+    /// 流式输出安全还原缓冲器：当分片在占位符 `[PHONE_1]` 或语义替身 `13900000001`/`实体甲` 中间截断时暂缓尾部未闭合前缀，防止闪烁泄露。
     struct StreamingRestoreBuffer {
         private let mapping: [String: String]
+        private let sortedKeys: [String]
         private var pending = ""
         private let maxTokenLen: Int
 
         init(mapping: [String: String]) {
             self.mapping = mapping
+            self.sortedKeys = mapping.keys.sorted { $0.count > $1.count }
             self.maxTokenLen = max(12, (mapping.keys.map(\.count).max() ?? 12) + 2)
         }
 
         mutating func push(_ delta: String) -> String {
             guard !mapping.isEmpty else { return delta }
             pending += delta
-            // 先替换已经完整闭合的占位符
+            // 先替换已经完整出现的占位符或语义替身
             pending = AIPrivacyShield.restore(pending, mapping: mapping)
 
-            // 检查末尾是否存在尚未闭合的 `[`（且距离尾部不超过 maxTokenLen）
+            // 检查末尾是否存在尚未闭合的 `[` 或任一替身键的非空真前缀
+            var holdStart: String.Index?
             if let openIdx = pending.lastIndex(of: "[") {
                 let tail = pending[openIdx...]
                 if !tail.contains("]") && tail.count < maxTokenLen {
-                    let safeOut = String(pending[..<openIdx])
-                    pending = String(tail)
-                    return safeOut
+                    holdStart = openIdx
                 }
+            }
+            if holdStart == nil && !pending.isEmpty {
+                let scanCount = min(pending.count, maxTokenLen - 1)
+                if scanCount > 0 {
+                    var idx = pending.index(pending.endIndex, offsetBy: -scanCount)
+                    while idx < pending.endIndex {
+                        let suffix = pending[idx...]
+                        if sortedKeys.contains(where: { $0.count > suffix.count && $0.hasPrefix(suffix) }) {
+                            holdStart = idx
+                            break
+                        }
+                        idx = pending.index(after: idx)
+                    }
+                }
+            }
+            if let holdStart {
+                let safeOut = String(pending[..<holdStart])
+                pending = String(pending[holdStart...])
+                return safeOut
             }
             let out = pending
             pending = ""

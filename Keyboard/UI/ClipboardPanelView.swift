@@ -143,20 +143,21 @@ final class ClipboardPanelView: UIView {
         headerStack.frame = CGRect(x: pad, y: 6, width: bounds.width - pad * 2, height: 30)
 
         let subY = headerStack.frame.maxY + 6
-        subActionBar.frame = CGRect(x: pad, y: subY, width: bounds.width - pad * 2, height: 30)
-        backButton.frame = CGRect(x: subActionBar.bounds.width - 54, y: 0, width: 54, height: 28)
+        subActionBar.frame = CGRect(x: pad, y: subY, width: bounds.width - pad * 2, height: 34)
+        backButton.frame = CGRect(x: subActionBar.bounds.width - 54, y: 2, width: 54, height: 30)
 
         if let pasteNowControl {
-            pasteNowControl.frame = CGRect(x: 0, y: 0, width: 108, height: 28)
+            pasteNowControl.frame = CGRect(x: 0, y: 1, width: 108, height: 32)
+            pasteNowControl.setNeedsLayout()
         }
         if isMergeMode {
-            mergeToggleButton.frame = CGRect(x: 0, y: 0, width: 56, height: 28)
-            mergeCommitButton.frame = CGRect(x: 62, y: 0, width: min(140, max(92, backButton.frame.minX - 68)), height: 28)
+            mergeToggleButton.frame = CGRect(x: 0, y: 2, width: 56, height: 30)
+            mergeCommitButton.frame = CGRect(x: 62, y: 2, width: min(140, max(92, backButton.frame.minX - 68)), height: 30)
         } else {
-            mergeToggleButton.frame = CGRect(x: 114, y: 0, width: 50, height: 28)
-            clearUnpinnedButton.frame = CGRect(x: 170, y: 0, width: 68, height: 28)
+            mergeToggleButton.frame = CGRect(x: 114, y: 2, width: 50, height: 30)
+            clearUnpinnedButton.frame = CGRect(x: 170, y: 2, width: 68, height: 30)
         }
-        clearDraftsButton.frame = CGRect(x: 0, y: 0, width: 76, height: 28)
+        clearDraftsButton.frame = CGRect(x: 0, y: 2, width: 76, height: 30)
 
         let scrollY = subActionBar.frame.maxY + 6
         scrollView.frame = CGRect(x: 0, y: scrollY, width: bounds.width, height: max(40, bounds.height - scrollY - 4))
@@ -211,6 +212,9 @@ final class ClipboardPanelView: UIView {
         cfg.baseForegroundColor = theme.accentText
         let control = UIPasteControl(configuration: cfg)
         control.target = pasteTarget
+        control.layer.cornerRadius = 16
+        control.layer.cornerCurve = .continuous
+        control.clipsToBounds = true
         subActionBar.addSubview(control)
         pasteNowControl = control
     }

@@ -255,6 +255,14 @@ final class QuickSettingsSheetView: UIView {
             receiveLabel.font = .systemFont(ofSize: 13, weight: .semibold)
             receiveLabel.textColor = theme.keyText
             receiveRow.addArrangedSubview(receiveLabel)
+            let pasteHost = UIView()
+            pasteHost.translatesAutoresizingMaskIntoConstraints = false
+            pasteHost.layer.cornerRadius = 17
+            pasteHost.layer.cornerCurve = .continuous
+            pasteHost.clipsToBounds = true
+            pasteHost.setContentHuggingPriority(.required, for: .horizontal)
+            pasteHost.setContentCompressionResistancePriority(.required, for: .horizontal)
+
             var pasteConfig = UIPasteControl.Configuration()
             pasteConfig.displayMode = .iconAndLabel
             pasteConfig.cornerStyle = .capsule
@@ -262,8 +270,18 @@ final class QuickSettingsSheetView: UIView {
             pasteConfig.baseForegroundColor = theme.accentText
             let paste = UIPasteControl(configuration: pasteConfig)
             paste.target = configurationPasteTarget
+            paste.translatesAutoresizingMaskIntoConstraints = false
             paste.accessibilityLabel = "粘贴并接收 App 配置"
-            receiveRow.addArrangedSubview(paste)
+            pasteHost.addSubview(paste)
+            NSLayoutConstraint.activate([
+                pasteHost.heightAnchor.constraint(equalToConstant: 34),
+                pasteHost.widthAnchor.constraint(greaterThanOrEqualToConstant: 88),
+                paste.leadingAnchor.constraint(equalTo: pasteHost.leadingAnchor),
+                paste.trailingAnchor.constraint(equalTo: pasteHost.trailingAnchor),
+                paste.topAnchor.constraint(equalTo: pasteHost.topAnchor),
+                paste.bottomAnchor.constraint(equalTo: pasteHost.bottomAnchor)
+            ])
+            receiveRow.addArrangedSubview(pasteHost)
             stackView.addArrangedSubview(receiveRow)
 
             if SideloadConfigBridge.loadState().receipt != nil {

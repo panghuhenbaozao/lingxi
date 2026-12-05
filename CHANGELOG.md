@@ -5,6 +5,19 @@
 ## [Unreleased]
 
 ### Added
+- 灵犀 8.0 破局套件（零界面第二大脑 × 跨屏破壁 × 玻璃盒可证隐私 × 生态配方）：
+  - `Shared/AmbientContextRecallEngine.swift`、`Keyboard/Engine/SmartCandidateHelper.swift`、`Keyboard/KeyboardViewController+InputAndCandidates.swift`、`Shared/AIAutoInsightService.swift`、`Keyboard/UI/TopToolbarView.swift` & `Keyboard/KeyboardViewController+EventDispatch.swift`：0ms 离线光标内上下文幽灵召回（自然打「地址/税号/邮箱/手机」或笔记标题免背指令自动浮出）、跨全系统 `/note` 暗道闪念直存本地 Obsidian 收件箱并清空宿主框（附顶栏非阻塞确认胶囊）、以及 `/soft`（温和降火）与 `/sharp`（极简干脆）一步语气宏。
+  - `Shared/UserLexicon.swift` & `Keyboard/Engine/PinyinEngine.swift`：负权重误学免疫系统（`negative_corrections` 表 + O(1) 内存降权 + 14 天半衰期衰减 + 主动重选平滑自愈）。
+  - `Shared/AIPrivacyShield.swift`、`Shared/AIConfig.swift`、`Shared/NetworkAuditTracker.swift`、`Shared/AIClient.swift`、`App/Views/AI/AIPrivacyAndBenchmarkViews.swift` & `App/Views/LocalDiagnosticsView.swift`：语义级本地隐私替身 2.0（`MaskingStyle.semanticAlias` 全链路贯通对话/多模态识图/`/mask` 宏与可视化脱敏沙盒，流式逐字无闪烁还原）与纯内存「玻璃盒出网脱敏审计墙」（`OutboundPrivacyAuditTrail`）。
+  - `Shared/ClipboardStore.swift`、`Shared/Services/CrossDeviceSyncAndRelay.swift`、`Keyboard/UI/TopToolbarView.swift`、`App/Views/Tools/CrossDeviceRelaySubView.swift`、`CloudflareWorker/src/dashboard.js` & `Server/dashboard.html`：Windows/Mac 浏览器「⌨️ 电脑反向键盘」模式（`LXKB1:` 嵌套于 `LXRL1:` AES-256-GCM 端到端加密通道，Enter 直接推送至 iPhone 键盘顶栏「电脑直打 · 落入光标」专属胶囊）。
+  - `Shared/LingxiRecipePack.swift`、`App/Views/Tools/LingxiRecipePackView.swift`、`App/Views/ThemeStudioView.swift`、`App/Views/HomeTestView.swift`、`App/Views/DictionarySettingsView.swift` & `Shared/KeyboardSettingsCatalog.swift`：零密钥可分享 `.lingxipack` 全套配方包工坊（4 套官方特色配方一键套用与无损撤销、零密钥打包分享、实时密钥拦截校验）。
+  - `Shared/ProductivityVaultAndTemplates.swift`、`App/Views/Statistics/TouchHeatmapConstellationView.swift` & `App/Views/TypingStatsView.swift`：26 键矢量 `Canvas`「指尖热力星座图」（绘制中心锚点到实际落点的 2D 偏移向量、自动漂移洞察与点按单键精度遥测）。
+  - `App/Views/HomeTestView.swift` & `App/Views/LocalDiagnosticsView.swift`：配置迁移只读安全保护模式（`isSettingsReadOnlySafeMode`）专属引导横幅与「先备份 → 确认解除只读保护」完整恢复流。
+  - `Tests/Lingxi80BreakthroughTests.swift`：补齐 8.0 核心引擎、反向键盘来源兼容、脱敏形态往返、配方校验与手型漂移洞察单元测试。
+- `Tools/probe_backend.py` 与 `docs/DEPLOY_BACKEND.md`：只读探测生产后端 health 是否泄漏计数、管理看板是否 fail-closed，并给出 Cloudflare Worker + D1 的部署/回滚步骤。
+- `docs/LINGXI_3.0_DEVELOPMENT_REPORT.md` §0.6：2026-12-05 Waves 1-6 复核更新（规模、已落地项、仍开放问题）。
+
+### Changed
 - `docs/LINGXI_3.0_DEVELOPMENT_REPORT.md`：3.0 发展路线与优化报告。
 - `docs/PRIVACY.md`、`SECURITY.md`、`CONTRIBUTING.md`：隐私数据流、安全策略与贡献指南。
 - `Tools/ci_guardrails.py` & `Tests/test_ci_guardrails.py`：单文件规模棘轮、危险 API、文档长度与 `DESIGN.md` 规范纯洁性门禁。
@@ -12,7 +25,7 @@
 - `Shared/Redactor.swift` & `Shared/Perf.swift`：诊断日志脱敏器与 `os_signpost`/内存采样工具，接入键盘冷启动、候选计算及 `LocalDiagnosticsView`。
 - `Shared/Debouncer.swift`（`Debouncer` + `MainActorDebouncer`）：`AppState` 设置/主题/AI 配置 350ms 去抖写盘，切 Tab 与前后台切换自动冲刷。
 - `Shared/KeyboardSessionHabitBuffer.swift`：从 `KeyboardViewController` 抽出 14 项会话习惯聚合状态，结合 `KeyboardPanelRegistry`、`KeyboardCompositionState` 与 7 个扩展文件（`PanelWiring`、`CommandsAndEditPad`、`ScreenshotAndLinks`、`EventDispatch`、`InputAndCandidates`、`CommitAndTranslate`、`ChromeAndEditing`），将主控制器从 4857 行拆降至 1298 行。
-- 全仓库超大文件清零：`ClipboardPhrasesView.swift`（936 行）、`CloudBackendClient.swift`（1350 行）、`AIClient.swift`（1754 行）、`PinyinEngine.swift`（1833 行）、`AIAssistantPanelView.swift`（1855 行）、`KeyboardViewController.swift`（1298 行）、`Tests/LingxiTests.swift`（940 行），全部脱离 `Tools/ci_guardrails_allowlist.json`（`max_swift_lines: {}`）。
+- 全仓库文件规模回到 2,000 行门禁以内：`KeyboardViewController.swift` 4,857 → 1,298 行，`CloudBackendClient.swift` 2,244 → 约 1,470 行，`AIClient.swift` 2,748 → 约 1,756 行，`Tests/LingxiTests.swift` 4,165 → 约 940 行；`Tools/ci_guardrails_allowlist.json` 清空（`max_swift_lines: {}`）。
 - `Keyboard/Engine/CandidateService.swift`：新增带代际丢弃（stale-generation discard）与 32 项 LRU 缓存的异步候选管线 actor 及 `CandidateServiceTests`，已接入 `KeyboardViewController` 对 ≥8 字符拼音/T9 长输入的后台解码与缓存失效，并配合 `ensureCandidatesFreshBeforeCommit()` 消除提交竞态。
 - `Shared/NetworkAuditTracker.swift` & `Tests/PrivacyZeroNetworkTests.swift`：新增会话级出网分类计数器并接入 `LocalDiagnosticsView`、AI/云同步/跨屏接力/余额/本机语音请求入口；补齐基于 `URLProtocol` 拦截的零网络回归与 `AICognitiveMemoryDB` 存储层无痕写阻断测试。
 - `Shared/Migrations.swift` & `Shared/Services/BackupService.swift`：新增配置 schema 版本迁移（`LingxiSettings.runStartupMigration` 接入 `AppState.init`）与损坏/高版本只读安全模式（`MigrationsTests`），以及单次解密完整校验演练 `LingxiBackup.dryRunAndDecrypt`/`dryRunRestore`（`BackupReliabilityTests`），已接入 `BackupSettingsView` 确认弹窗预检。
@@ -38,6 +51,11 @@
 - `README.md` 按 ADR D2 明确 `Cloudflare Worker + D1` 为单一生产后端，`Server/lingxi_server.py` 为契约参考与可选自托管。
 
 ### Fixed
+- `Keyboard/UI/TopToolbarView.swift`、`ClipboardPanelView.swift`、`QuickSettingsSheetView.swift` & `Keyboard/Services/PasteboardMonitor.swift`：根治顶栏剪贴板胶囊 `UIPasteControl` 渲染为空白淡蓝直角块的缺陷——取消含 `UIPasteControl` 祖先容器的 `alpha`/`scale` 动画、以圆角胶囊容器包裹并提供 ≥32pt 安全槽高度、扩展 `PasteTargetView` 接受 `NSURL`/`UTType.url` 与常规文本、移除冗余「直贴」按钮并精简提示文案（点按文案仍保留直贴兜底）。
+- `Keyboard/KeyboardViewController.swift`、`KeyboardViewController+CommitAndTranslate.swift` & `Shared/InputStabilityGuard.swift`：浏览器 `.webSearch`/`.twitter` 搜索栏不再强行切英文；英文自动大写严格尊重 `autocapitalizationType` 并在 `.URL`/`.emailAddress`/`.asciiCapable`/`.webSearch`/密码框中禁用句首大写。
+- `Keyboard/UI/KeyboardCanvasView.swift` & `Shared/KeyboardSwipeCommand.swift`：抽出中英文/全半角自适应 52 槽零重复默认副字符表 `KeycapDefaultSwipeTable`（消除 `N` 双问号、`M` 双叹号等跨行重复与英文模式下中文全角标点），优化键帽上下提示内边距与 `英/中` / 空格键字重排版。
+- `App/ViewModels/AppState.swift`、`Shared/AIServices.swift`、`App/Views/AI/AIServiceEditorView.swift`、`Keyboard/KeyboardViewController+InputAndCandidates.swift`、`Shared/UserLexicon.swift`、`Shared/Services/CloudBackendClient.swift` & `docs/DEPLOY_BACKEND.md`：补齐配置迁移只读 `safeMode` 阻断写盘、公网 `http://` AI 地址拦截（对齐 ATS）、异步候选点选前置 `ensureCandidatesFreshBeforeCommit()`、`UserLexicon` 热路径内存叠加读（免 SQLite 写锁阻塞）、`ChinaDirectIPv4Transport` 显式 TLS 主机名证书校验、密码轮换前旧钥全量拉取与解密失败禁推游标，以及部署文档补齐 `JWT_SECRET`。
+- `.github/workflows/build-ipa.yml`：DerivedData 缓存范围收窄到 `build-test/Build`，并在测试前删除旧 `LingxiTests.xcresult`，避免 `-resultBundlePath` 已存在导致下一次 CI 必然失败。
 - `Shared/LingxiSettings.swift`：写入前自动维护 `.bak` 备份，主文件损坏时自动回退恢复。
 - `Keyboard/Engine/PinyinSegmenter.swift`、`PinyinSyllables.swift` & `PinyinEngine.swift`：新增 64 条分词缓存、>16 字符长输入线性最优快速路径与 `releaseMemory()` 释放；`decodeSentenceBeam` 增加 8ms / 320 次状态扩展预算、最长匹配贪心兜底与单次解码级 bigram 局部记忆化；`fetchRows`/`match26Token`/`matchT9Token` 改为零拷贝 `Substring` 与 UTF-8 字节 T9 匹配，并增加 `PinyinSyllables.allSet` O(1) 单音节生僻字快路径。
 - `Keyboard/UI/KeyboardCanvasView.swift`、`LiveInputDockView.swift` & `App/Views/ClipboardPhrasesView.swift`：`LayoutSignature` 以零拷贝 `customSwipeFingerprint` 替代全量字典拷贝；`LiveInputDockView` 语种检测改用零分配 Unicode 标量扫描；`ClipboardPhrasesView` 缓存单条智能识别/防诈/净链结果，消除列表重绘风暴。

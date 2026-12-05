@@ -114,6 +114,22 @@ public struct RelayedClipboardItem: Codable, Equatable, Identifiable {
     }
 }
 
+/// 灵犀 8.0 · 电脑浏览器 E2EE 反向键盘信封协议（嵌套在 `LXRL1:` 端到端加密载荷内部，云端零明文）。
+public enum ReverseKeyboardEnvelope {
+    public static let prefix = "LXKB1:"
+    public static let deviceLabel = "⌨️ 电脑反向键盘"
+
+    public static func wrap(_ text: String) -> String {
+        guard !text.hasPrefix(prefix) else { return text }
+        return prefix + text
+    }
+
+    public static func unwrap(_ raw: String) -> (text: String, isReverseKeyboard: Bool) {
+        guard raw.hasPrefix(prefix) else { return (raw, false) }
+        return (String(raw.dropFirst(prefix.count)), true)
+    }
+}
+
 /// 跨屏剪贴板可选端到端加密信封（由匹配码经 HKDF-SHA256 派生 AES-256-GCM 密钥，前缀 `LXRL1:`；明文自动直通兼容网页端）
 public enum ClipboardRelayCrypto {
     public static let prefix = "LXRL1:"
@@ -241,11 +257,16 @@ public final class ClipboardRelayService {
 
     private static func importable(_ item: RelayedClipboardItem, pairCode: String) -> RelayedClipboardItem? {
         guard item.pairCode == pairCode, item.id > 0,
-              let text = ClipboardRelayCrypto.openForImport(item.contentText, pairCode: pairCode) else { return nil }
+              let opened = ClipboardRelayCrypto.openForImport(item.contentText, pairCode: pairCode) else { return nil }
+        let unwrapped = ReverseKeyboardEnvelope.unwrap(opened)
+        let text = unwrapped.text
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !ClipboardClassifier.isSensitiveContent(text) else { return nil }
+        let deviceLabel = unwrapped.isReverseKeyboard ? ReverseKeyboardEnvelope.deviceLabel : item.senderDevice
         return RelayedClipboardItem(id: item.id, pairCode: pairCode, contentText: text,
             category: ClipboardClassifier.classify(text).rawValue,
             extractedCode: ClipboardClassifier.extractVerificationCode(from: text),
-            senderDevice: item.senderDevice, createdAt: item.createdAt)
+            senderDevice: deviceLabel, createdAt: item.createdAt)
     }
 
     /// 秒传文本或验证码到 6 位匹配码通道（端侧先过 L1 敏感形态拦截）
@@ -298,7 +319,10 @@ public final class ClipboardRelayService {
         guard let item = Self.importable(rawItem, pairCode: code) else {
             throw CloudBackendError.badRequest("接力内容校验或解密失败，未保存")
         }
-        _ = ClipboardStore.record(item.contentText, changeCount: nil)
+        let sourceTag = item.senderDevice == ReverseKeyboardEnvelope.deviceLabel
+            ? ClipboardItem.reverseKeyboardSourceTag
+            : nil
+        _ = ClipboardStore.record(item.contentText, changeCount: nil, sourceTag: sourceTag)
         return item
     }
 
@@ -329,7 +353,10 @@ public final class ClipboardRelayService {
         }
         if let newest = decryptedItems.first {
             // 手动接收可恢复已删除的旧记录，但不能倒退实时接收游标。
-            guard ClipboardStore.record(newest.contentText, changeCount: nil) != nil else {
+            let sourceTag = newest.senderDevice == ReverseKeyboardEnvelope.deviceLabel
+                ? ClipboardItem.reverseKeyboardSourceTag
+                : nil
+            guard ClipboardStore.record(newest.contentText, changeCount: nil, sourceTag: sourceTag) != nil else {
                 throw CloudBackendError.serverError("已收到内容，但本机保存失败，请检查存储空间后重试")
             }
             if newest.id > relayCfg.lastPulledID {
@@ -378,12 +405,16 @@ public final class ClipboardRelayService {
                         let opened = parsed.items.compactMap { Self.importable($0, pairCode: code) }.sorted { $0.id > $1.id }
                         var relayCfg = ClipboardRelayConfig.load()
                         guard relayCfg.autoRelayEnabled, relayCfg.pairCode == code else { return }
-                        if let newest = opened.first, newest.id > relayCfg.lastPulledID,
-                           ClipboardStore.record(newest.contentText, changeCount: nil) != nil {
-                            relayCfg.lastPulledID = newest.id
-                            relayCfg.save()
-                            guard !Task.isCancelled else { return }
-                            await onUpdate(opened)
+                        if let newest = opened.first, newest.id > relayCfg.lastPulledID {
+                            let sourceTag = newest.senderDevice == ReverseKeyboardEnvelope.deviceLabel
+                                ? ClipboardItem.reverseKeyboardSourceTag
+                                : nil
+                            if ClipboardStore.record(newest.contentText, changeCount: nil, sourceTag: sourceTag) != nil {
+                                relayCfg.lastPulledID = newest.id
+                                relayCfg.save()
+                                guard !Task.isCancelled else { return }
+                                await onUpdate(opened)
+                            }
                         }
                     }
                     // 兼容无服务器边缘节点（Cloudflare Worker 单次推流后即关闭 HTTP 200），休眠后再重连防止 429 风暴

@@ -478,14 +478,9 @@ struct TypingStatsView: View {
         }
     }
 
-    // MARK: - 6. 26 键触控热力图
+    // MARK: - 6. 26 键指尖热力星座图
 
     private var touchCalibrationHeatmapSection: some View {
-        let rows: [[String]] = [
-            ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-            ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-            ["z", "x", "c", "v", "b", "n", "m"]
-        ]
         let totalSamples = touchProfile.perKey.values.reduce(0) { $0 + $1.count }
         let calibratedKeys = touchProfile.perKey.values.filter { $0.count >= 5 }.count
 
@@ -503,29 +498,7 @@ struct TypingStatsView: View {
                 )
             )
 
-            VStack(spacing: 6) {
-                ForEach(rows, id: \.self) { row in
-                    HStack(spacing: 4) {
-                        ForEach(row, id: \.self) { key in
-                            heatKey(key)
-                        }
-                    }
-                }
-            }
-            .padding(.vertical, 6)
-            .opacity(touchProfile.calibrationApplied ? 1 : 0.5)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("已校准 \(calibratedKeys) 个按键，共采样 \(totalSamples) 次")
-
-            HStack(spacing: 12) {
-                legendItem(color: Color(Design.Palette.surface), text: "未采样")
-                legendItem(color: Color(Design.Palette.accentSoft), text: "学习中")
-                legendItem(color: Color(Design.Palette.accent), text: "已校准")
-                Spacer(minLength: 0)
-                Text("箭头 = 习惯按偏的方向")
-                    .font(.caption2)
-                    .foregroundStyle(Color(Design.Palette.stone))
-            }
+            TouchHeatmapConstellationView(profile: touchProfile)
 
             HStack {
                 Text("\(calibratedKeys)/26 键已校准 · 采样 \(totalSamples.formatted()) 次")
@@ -543,52 +516,9 @@ struct TypingStatsView: View {
                 }
             }
         } header: {
-            Text("按键落点校准")
+            Text("指尖热力星座图 · 落点校准")
         } footer: {
-            Text("日常打字时静默学习，每个键按满 5 次后开始校准，越用越不容易按错。只记录偏移方向，不记录按了什么。")
-        }
-    }
-
-    private func heatKey(_ key: String) -> some View {
-        let stat = touchProfile.perKey[key]
-        let count = stat?.count ?? 0
-        let dx = stat?.avgDX ?? 0
-        let dy = stat?.avgDY ?? 0
-        let drift = hypot(dx, dy)
-        let intensity = min(1.0, drift / 8.0)
-        let calibrated = count >= 5
-        let arrow: String = {
-            guard count >= 3, drift >= 1.5 else { return " " }
-            if abs(dx) >= abs(dy) { return dx > 0 ? "→" : "←" }
-            return dy > 0 ? "↓" : "↑"
-        }()
-        return VStack(spacing: 1) {
-            Text(key.uppercased())
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(calibrated ? Color.white : Color(Design.Palette.ink))
-            Text(arrow)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(calibrated ? Color.white.opacity(0.9) : Color(Design.Palette.stone))
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 36)
-        .background(
-            calibrated
-                ? Color(Design.Palette.accent).opacity(0.55 + 0.45 * intensity)
-                : (count > 0 ? Color(Design.Palette.accentSoft) : Color(Design.Palette.surface)),
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-        )
-    }
-
-    private func legendItem(color: Color, text: String) -> some View {
-        HStack(spacing: 4) {
-            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .fill(color)
-                .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).stroke(Color(Design.Palette.hairline), lineWidth: 0.5))
-                .frame(width: 12, height: 12)
-            Text(text)
-                .font(.caption2)
-                .foregroundStyle(Color(Design.Palette.stone))
+            Text("日常打字时静默学习，每个键按满 5 次后点亮校准星标并动态补偿热区。点按任意键可查看具体偏移量；只记录偏移坐标，绝不记录输入文字。")
         }
     }
 

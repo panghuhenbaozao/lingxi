@@ -28,12 +28,19 @@ enum ClipboardCategory: String, Codable {
 
 /// 单条剪贴板历史记录。
 struct ClipboardItem: Codable, Identifiable, Equatable {
+    static let reverseKeyboardSourceTag = "reverse_keyboard"
+
     let id: UUID
     var text: String
     var createdAt: Date
     var isPinned: Bool
     var category: ClipboardCategory
     var extractedCode: String?
+    var sourceTag: String?
+
+    var isReverseKeyboard: Bool {
+        sourceTag == Self.reverseKeyboardSourceTag
+    }
 
     init(
         id: UUID = UUID(),
@@ -41,7 +48,8 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
         createdAt: Date = Date(),
         isPinned: Bool = false,
         category: ClipboardCategory? = nil,
-        extractedCode: String? = nil
+        extractedCode: String? = nil,
+        sourceTag: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -50,6 +58,7 @@ struct ClipboardItem: Codable, Identifiable, Equatable {
         let detectedCode = extractedCode ?? ClipboardClassifier.extractVerificationCode(from: text)
         self.extractedCode = detectedCode
         self.category = category ?? ClipboardClassifier.classify(text, code: detectedCode)
+        self.sourceTag = sourceTag
     }
 }
 
@@ -268,7 +277,7 @@ final class ClipboardStore {
 
     /// 记录一条新的剪贴板内容（自动去重并保留置顶状态；若命中 L1 敏感证件号/银行卡/密码规则则自动屏蔽）。
     @discardableResult
-    static func record(_ rawText: String, changeCount: Int? = nil) -> ClipboardItem? {
+    static func record(_ rawText: String, changeCount: Int? = nil, sourceTag: String? = nil) -> ClipboardItem? {
         if !PrivacyGate.enforce(
             .recordClipboardHistory,
             in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled)
@@ -296,7 +305,7 @@ final class ClipboardStore {
             }
             return false
         }
-        let item = ClipboardItem(text: trimmed, createdAt: Date(), isPinned: wasPinned)
+        let item = ClipboardItem(text: trimmed, createdAt: Date(), isPinned: wasPinned, sourceTag: sourceTag)
         st.items.insert(item, at: 0)
         st.items = trimUnpinned(sortItems(st.items))
         // 若未显式标记为已消费，设为待顶栏全栏接管展示条目

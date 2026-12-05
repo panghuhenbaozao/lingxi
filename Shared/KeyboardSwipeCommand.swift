@@ -129,3 +129,95 @@ enum KeyboardSwipeCommand: String, CaseIterable, Identifiable, Equatable {
         "f": KeyboardSwipeCommand.toggleTrad.rawValue,
     ]
 }
+
+/// 26 键默认上下划副字符与长按候选表（中英文 / 全半角自适应，保证全盘 52 个划动槽零重复，英文模式绝不出现中文全角标点）。
+struct KeycapDefaultSwipeSpec: Equatable {
+    let key: String
+    let up: String
+    let down: String
+    let alternatives: [String]
+}
+
+enum KeycapDefaultSwipeTable {
+    static func rows(
+        isEnglishMode: Bool,
+        punctuationStyle: PunctuationStyle,
+        inputScheme: InputScheme
+    ) -> (row1: [KeycapDefaultSwipeSpec], row2: [KeycapDefaultSwipeSpec], row3: [KeycapDefaultSwipeSpec]) {
+        let useHalfwidth = isEnglishMode || punctuationStyle == .halfwidth
+        let uAlts = (!isEnglishMode && inputScheme != .quanpin) ? ["U", "7", "u", "ü"] : ["7", "u", "ü"]
+        if useHalfwidth {
+            let row1: [KeycapDefaultSwipeSpec] = [
+                .init(key: "q", up: "1", down: "~", alternatives: ["1", "~", "q"]),
+                .init(key: "w", up: "2", down: "`", alternatives: ["2", "`", "w"]),
+                .init(key: "e", up: "3", down: "^", alternatives: ["3", "^", "e", "é"]),
+                .init(key: "r", up: "4", down: "[", alternatives: ["4", "[", "r"]),
+                .init(key: "t", up: "5", down: "]", alternatives: ["5", "]", "t"]),
+                .init(key: "y", up: "6", down: "{", alternatives: ["6", "{", "y"]),
+                .init(key: "u", up: "7", down: "}", alternatives: uAlts),
+                .init(key: "i", up: "8", down: "(", alternatives: ["8", "(", "i"]),
+                .init(key: "o", up: "9", down: ")", alternatives: ["9", ")", "o"]),
+                .init(key: "p", up: "0", down: "_", alternatives: ["0", "_", "p"]),
+            ]
+            let row2: [KeycapDefaultSwipeSpec] = [
+                .init(key: "a", up: "@", down: ",", alternatives: ["@", ",", "a"]),
+                .init(key: "s", up: "#", down: ".", alternatives: ["#", ".", "s"]),
+                .init(key: "d", up: "$", down: "¥", alternatives: ["$", "¥", "d"]),
+                .init(key: "f", up: "%", down: "€", alternatives: ["%", "€", "f"]),
+                .init(key: "g", up: "&", down: "£", alternatives: ["&", "£", "g"]),
+                .init(key: "h", up: "*", down: "·", alternatives: ["*", "·", "h"]),
+                .init(key: "j", up: "-", down: "—", alternatives: ["-", "—", "j"]),
+                .init(key: "k", up: "+", down: "=", alternatives: ["+", "=", "k"]),
+                .init(key: "l", up: "/", down: "\\", alternatives: ["/", "\\", "l"]),
+            ]
+            let vUp = (!isEnglishMode && inputScheme != .quanpin) ? "V" : ";"
+            let vAlts = (!isEnglishMode && inputScheme != .quanpin) ? ["V", ";", "；", "v"] : [";", "•", "v"]
+            let row3: [KeycapDefaultSwipeSpec] = [
+                .init(key: "z", up: "<", down: "«", alternatives: ["<", "«", "z"]),
+                .init(key: "x", up: ">", down: "»", alternatives: [">", "»", "x"]),
+                .init(key: "c", up: ":", down: "|", alternatives: [":", "|", "c"]),
+                .init(key: "v", up: vUp, down: "•", alternatives: vAlts),
+                .init(key: "b", up: "\"", down: "'", alternatives: ["\"", "'", "b"]),
+                .init(key: "n", up: "?", down: "°", alternatives: ["?", "°", "n"]),
+                .init(key: "m", up: "!", down: "…", alternatives: ["!", "…", "m"]),
+            ]
+            return (row1, row2, row3)
+        }
+
+        let row1: [KeycapDefaultSwipeSpec] = [
+            .init(key: "q", up: "1", down: "～", alternatives: ["1", "～", "~", "q"]),
+            .init(key: "w", up: "2", down: "·", alternatives: ["2", "·", "w"]),
+            .init(key: "e", up: "3", down: "、", alternatives: ["3", "、", "e", "é"]),
+            .init(key: "r", up: "4", down: "「", alternatives: ["4", "「", "r"]),
+            .init(key: "t", up: "5", down: "」", alternatives: ["5", "」", "t"]),
+            .init(key: "y", up: "6", down: "『", alternatives: ["6", "『", "y"]),
+            .init(key: "u", up: "7", down: "』", alternatives: uAlts),
+            .init(key: "i", up: "8", down: "（", alternatives: ["8", "（", "(", "i"]),
+            .init(key: "o", up: "9", down: "）", alternatives: ["9", "）", ")", "o"]),
+            .init(key: "p", up: "0", down: "—", alternatives: ["0", "—", "p"]),
+        ]
+        let row2: [KeycapDefaultSwipeSpec] = [
+            .init(key: "a", up: "@", down: "，", alternatives: ["@", "，", ",", "a"]),
+            .init(key: "s", up: "#", down: "。", alternatives: ["#", "。", ".", "s"]),
+            .init(key: "d", up: "$", down: "¥", alternatives: ["$", "¥", "d"]),
+            .init(key: "f", up: "%", down: "【", alternatives: ["%", "【", "[", "f"]),
+            .init(key: "g", up: "&", down: "】", alternatives: ["&", "】", "]", "g"]),
+            .init(key: "h", up: "*", down: "…", alternatives: ["*", "…", "h"]),
+            .init(key: "j", up: "-", down: "_", alternatives: ["-", "_", "j"]),
+            .init(key: "k", up: "+", down: "=", alternatives: ["+", "=", "k"]),
+            .init(key: "l", up: "/", down: "\\", alternatives: ["/", "\\", "l"]),
+        ]
+        let vUp = inputScheme != .quanpin ? "V" : "；"
+        let vAlts = inputScheme != .quanpin ? ["V", ";", "；", "v"] : ["；", ";", "^", "v"]
+        let row3: [KeycapDefaultSwipeSpec] = [
+            .init(key: "z", up: "《", down: "<", alternatives: ["《", "<", "z"]),
+            .init(key: "x", up: "》", down: ">", alternatives: ["》", ">", "x"]),
+            .init(key: "c", up: "：", down: "|", alternatives: ["：", ":", "|", "c"]),
+            .init(key: "v", up: vUp, down: "^", alternatives: vAlts),
+            .init(key: "b", up: "“", down: "”", alternatives: ["“", "”", "\"", "b"]),
+            .init(key: "n", up: "？", down: "‘", alternatives: ["？", "?", "‘", "n"]),
+            .init(key: "m", up: "！", down: "’", alternatives: ["！", "!", "’", "m"]),
+        ]
+        return (row1, row2, row3)
+    }
+}

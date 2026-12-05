@@ -1,15 +1,23 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// 隐藏于工具栏胶囊内的 `UIPasteControl` 接收目标，可绕过 iOS 16+「允许粘贴」系统弹窗直接拿到剪贴板文本。
+/// 隐藏于工具栏胶囊内的 `UIPasteControl` 接收目标，可绕过 iOS 16+「允许粘贴」系统弹窗直接拿到剪贴板文本或链接。
 final class PasteTargetView: UIView {
     var onPasteText: ((String) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
-        isUserInteractionEnabled = true
-        alpha = 0.02
+        let config = UIPasteConfiguration(forAccepting: NSString.self)
+        config.addAcceptableTypeIdentifiers([
+            UTType.url.identifier,
+            UTType.plainText.identifier,
+            UTType.utf8PlainText.identifier,
+            UTType.text.identifier
+        ])
+        pasteConfiguration = config
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        alpha = 1.0
     }
 
     required init?(coder: NSCoder) {
@@ -19,7 +27,10 @@ final class PasteTargetView: UIView {
     override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
         itemProviders.contains {
             $0.canLoadObject(ofClass: NSString.self) ||
+            $0.canLoadObject(ofClass: NSURL.self) ||
+            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) ||
             $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) ||
+            $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) ||
             $0.hasItemConformingToTypeIdentifier(UTType.text.identifier)
         }
     }
@@ -28,6 +39,32 @@ final class PasteTargetView: UIView {
         if let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) {
             provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
                 if let text = (object as? NSString) as String? {
+                    DispatchQueue.main.async { self?.onPasteText?(text) }
+                }
+            }
+            return
+        }
+        if let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSURL.self) }) {
+            provider.loadObject(ofClass: NSURL.self) { [weak self] object, _ in
+                if let url = object as? URL {
+                    DispatchQueue.main.async { self?.onPasteText?(url.absoluteString) }
+                }
+            }
+            return
+        }
+        if let provider = itemProviders.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) }) {
+            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { [weak self] item, _ in
+                let text: String?
+                if let url = item as? URL {
+                    text = url.absoluteString
+                } else if let str = item as? String {
+                    text = str
+                } else if let data = item as? Data {
+                    text = String(data: data, encoding: .utf8)
+                } else {
+                    text = nil
+                }
+                if let text, !text.isEmpty {
                     DispatchQueue.main.async { self?.onPasteText?(text) }
                 }
             }

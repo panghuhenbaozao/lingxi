@@ -27,7 +27,9 @@ struct HomeTestView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    if let profile = signingProfile,
+                    if appState.isSettingsReadOnlySafeMode {
+                        settingsSafeModeBanner
+                    } else if let profile = signingProfile,
                        profile.healthLevel() == .expiringSoon || profile.healthLevel() == .expired {
                         signingExpiryBanner(profile)
                     } else if let voiceNotice = appState.voiceEngineBannerMessage, !voiceNotice.isEmpty {
@@ -69,6 +71,51 @@ struct HomeTestView: View {
                 let profile = AppGroup.currentProvisioningProfile()
                 signingProfile = profile
                 Task { await SigningReminderService.refreshScheduledRemindersIfEnabled(profile: profile) }
+            }
+        }
+    }
+
+    private var settingsSafeModeBanner: some View {
+        let tint = Color(Design.Palette.warning)
+        return LXCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
+                    LXIconTile(icon: "lock.shield.fill", tint: tint, size: 32)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("设置已进入只读安全保护模式")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(Design.Palette.ink))
+                        Text("检测到异常或新版配置文件，已暂停自动覆盖写盘以防覆盖旧配置。建议先备份资料，再前往「本机诊断」解除只读保护。")
+                            .font(.footnote)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                HStack(spacing: 10) {
+                    NavigationLink {
+                        BackupSettingsView()
+                    } label: {
+                        Text("先去备份")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(tint.opacity(0.14), in: Capsule())
+                            .foregroundStyle(tint)
+                    }
+                    .buttonStyle(.plain)
+
+                    NavigationLink {
+                        LocalDiagnosticsView()
+                    } label: {
+                        Text("管理保护模式")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color(Design.Palette.surface), in: Capsule())
+                            .foregroundStyle(Color(Design.Palette.ink))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -286,6 +333,10 @@ struct HomeTestView: View {
                 Divider().padding(.leading, 58)
                 NavigationLink { ToolbarSettingsView() } label: {
                     LXCleanRow(icon: "slider.horizontal.3", title: "工具栏与候选")
+                }
+                Divider().padding(.leading, 58)
+                NavigationLink { LingxiRecipePackView() } label: {
+                    LXCleanRow(icon: "shippingbox", title: "全套配方包", value: "一键套用 / 分享")
                 }
             }
             .buttonStyle(.plain)

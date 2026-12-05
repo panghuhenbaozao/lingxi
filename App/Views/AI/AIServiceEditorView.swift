@@ -173,8 +173,8 @@ struct AIServiceEditorView: View {
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     .font(.subheadline.monospaced())
                 if AIEndpointClassifier.isInsecureRemote(draft.baseURL) {
-                    Label("此地址不加密，Key 和内容将明文传输。", systemImage: "exclamationmark.triangle")
-                        .font(.footnote).foregroundStyle(.orange)
+                    Label("公网 http:// 会被 iOS 安全策略直接拦截，请改用 https://（局域网 IP 仍支持 http://）。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote).foregroundStyle(.red)
                 }
                 if AIEndpointClassifier.isLocal(draft.baseURL) {
                     Text("电脑上的本地模型请填电脑的局域网 IP，手机上的 localhost 不是电脑。")

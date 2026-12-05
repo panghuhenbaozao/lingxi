@@ -13,7 +13,10 @@ struct LocalDiagnosticsView: View {
     @State private var memoryMB: Double = 0
     @State private var perfSummaries: [PerfSummary] = []
     @State private var auditDenials: [PrivacyAuditEntry] = []
+    @State private var outboundSnapshots: [OutboundPrivacyAuditEntry] = []
     @State private var networkSnapshot = NetworkAuditSnapshot(totalExternalCount: 0, countsByCategory: [:])
+    @State private var confirmExitSafeMode = false
+    @State private var statusToast: String?
 
     private var signingHealth: ProvisioningProfileInfo.HealthLevel {
         signingProfile?.healthLevel() ?? .unknown
@@ -35,6 +38,42 @@ struct LocalDiagnosticsView: View {
 
     var body: some View {
         List {
+            if appState.isSettingsReadOnlySafeMode {
+                Section {
+                    HStack(alignment: .top, spacing: 12) {
+                        LXIconTile(icon: "lock.shield.fill", tint: Color(Design.Palette.warning), size: 36)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("设置已处于只读安全保护模式")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(Design.Palette.ink))
+                            Text("配置迁移检测到异常或更高版本格式，已暂停覆盖写入本地设置文件以防止意外清空。请先导出备份，确认无误后再解除保护。")
+                                .font(.footnote)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    if let backupURL = appState.settingsSafeModeBackupURL {
+                        LabeledContent("已保留备份文件", value: backupURL.lastPathComponent)
+                            .font(.footnote)
+                    }
+
+                    NavigationLink {
+                        BackupSettingsView()
+                    } label: {
+                        Label("先导出本机加密备份", systemImage: "externaldrive.badge.checkmark")
+                    }
+
+                    Button(role: .destructive) {
+                        confirmExitSafeMode = true
+                    } label: {
+                        Label("我已备份，解除只读保护并恢复写入", systemImage: "lock.open")
+                    }
+                } header: {
+                    Text("配置安全保护")
+                }
+            }
             Section {
                 Text("先检查状态，再决定是否分享")
                     .font(.headline)
@@ -173,10 +212,65 @@ struct LocalDiagnosticsView: View {
             } footer: {
                 Text("仅统计本机内存与耗时摘要，门禁记录不含任何输入内容。")
             }
+            Section {
+                if outboundSnapshots.isEmpty {
+                    HStack(spacing: 10) {
+                        LXIconTile(icon: "checkmark.shield.fill", tint: Color(Design.Palette.success), size: 30)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("本次会话 0 次 AI 外发记录")
+                                .font(.subheadline.weight(.semibold))
+                            Text("开启 AI 脱敏护盾后，每次主动外发前的脱敏快照都会在这里透明展示。")
+                                .font(.caption)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                        }
+                    }
+                } else {
+                    ForEach(outboundSnapshots) { entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(entry.host)
+                                    .font(.footnote.weight(.semibold))
+                                Spacer()
+                                Text(entry.redactedCount > 0 ? "已拦截 \(entry.redactedCount) 处" : "无敏感词")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(entry.redactedCount > 0 ? Color(Design.Palette.success) : Color(Design.Palette.stone))
+                            }
+                            if !entry.categories.isEmpty {
+                                Text("脱敏类别：" + entry.categories.joined(separator: " / "))
+                                    .font(.caption)
+                                    .foregroundStyle(Color(Design.Palette.accent))
+                            }
+                            Text(entry.sanitizedPreview)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .lineLimit(2)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    Button("清空出网脱敏审计") {
+                        OutboundPrivacyAuditTrail.clear()
+                        outboundSnapshots = []
+                    }
+                }
+            } header: {
+                Text("玻璃盒出网脱敏审计")
+            } footer: {
+                Text("仅存本机内存（重启自动清零），绝不保存原始敏感明文，也不会被纳入上方分享诊断。")
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("本机诊断与支持")
         .navigationBarTitleDisplayMode(.inline)
+        .lxToast($statusToast)
+        .confirmationDialog("解除设置只读安全保护？", isPresented: $confirmExitSafeMode, titleVisibility: .visible) {
+            Button("确认解除并恢复保存", role: .destructive) {
+                appState.exitSettingsSafeModeAndAllowWrites()
+                refreshReport()
+                statusToast = "已解除只读保护，后续设置修改将正常保存"
+            }
+        } message: {
+            Text("解除后，应用内修改的设置将重新写入磁盘。请确认你已先备份需要保留的资料。")
+        }
         .onAppear {
             refreshReport()
             Task { await SigningReminderService.refreshScheduledRemindersIfEnabled() }
@@ -220,6 +314,7 @@ struct LocalDiagnosticsView: View {
         memoryMB = Perf.currentMemoryMB()
         perfSummaries = Perf.allSummaries()
         auditDenials = PrivacyGate.recentDenials(limit: 10)
+        outboundSnapshots = OutboundPrivacyAuditTrail.recent(limit: 12)
         networkSnapshot = netSnap
     }
 }

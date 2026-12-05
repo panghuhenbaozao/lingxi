@@ -53,7 +53,7 @@ enum KeyboardSettingsPage: String, CaseIterable, Identifiable {
     private var keywords: String {
         switch self {
         case .aiServices: return "AI Key API 密钥 模型 DeepSeek Gemini Claude 通义 千问 中转 接口 地址 预算 余额 路由"
-        case .scheme: return "全拼 双拼 小鹤 自然码 五笔 九键 九宫格 26键 单手 高度 横屏 标点 布局包"
+        case .scheme: return "全拼 双拼 小鹤 自然码 五笔 九键 九宫格 26键 单手 高度 横屏 标点 布局包 配方 配方包 lingxipack 极客 创作者 关怀"
         case .feel: return "声音 音效 震动 振动 触感 气泡 按键 数字行 滑行 滑动 光标 空格 划动命令 快捷键"
         case .toolbar: return "候选 字号 字体 顶栏 按钮 排序 显示 皮肤 外观 壁纸"
         case .smart: return "纠错 联想 简繁 繁体 台湾 香港 无痕 隐身 学习 草稿 防丢 剪贴板 验证码 自动大写 空格 长辈 隐私 花样字体 趣味字体"

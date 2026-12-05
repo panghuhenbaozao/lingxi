@@ -150,6 +150,18 @@ struct SchemeLayoutSettingsView: View {
             }
 
             Section {
+                NavigationLink {
+                    LingxiRecipePackView()
+                } label: {
+                    LXNavRow(
+                        icon: "shippingbox.fill",
+                        title: "全套配方包 (.lingxipack)",
+                        subtitle: "极客 / 创作者 / 跨境双语 / 长辈关怀，一键套用或零密钥分享"
+                    )
+                }
+            }
+
+            Section {
                 Picker("中文标点样式", selection: $appState.settings.punctuationStyle) {
                     ForEach(PunctuationStyle.allCases) { p in
                         Text(p.displayName).tag(p)

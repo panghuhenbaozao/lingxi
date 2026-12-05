@@ -38,7 +38,8 @@ jobs:
       - name: Cache DerivedData for Tests
         uses: actions/cache@v4
         with:
-          path: build-test
+          # Cache only DerivedData products; never cache LingxiTests.xcresult.
+          path: build-test/Build
           key: ${{ runner.os }}-deriveddata-${{ hashFiles('project.yml', 'App/**/*.swift', 'Keyboard/**/*.swift', 'Shared/**/*.swift', 'Tests/**/*.swift') }}
           restore-keys: |
             ${{ runner.os }}-deriveddata-
@@ -53,6 +54,7 @@ jobs:
             DEST="generic/platform=iOS Simulator"
           fi
           echo "Using Simulator Destination: $DEST"
+          rm -rf build-test/LingxiTests.xcresult
           if ! xcodebuild test \
             -project Lingxi.xcodeproj \
             -scheme Lingxi \

@@ -128,6 +128,8 @@ final class AIServicesTests: XCTestCase {
         service.modelAliases["deepseek-chat"] = "V3"
         XCTAssertEqual(service.displayName(forModel: "deepseek-chat"), "V3")
         XCTAssertTrue(AIServiceValidator.issues(name: "A", baseURL: "https://", keys: ["key"], defaultModel: "m").contains(AIServiceValidator.invalidAddress))
+        XCTAssertTrue(AIServiceValidator.issues(name: "A", baseURL: "http://api.example.com/v1", keys: ["key"], defaultModel: "m").contains(AIServiceValidator.insecureRemoteAddress))
+        XCTAssertFalse(AIServiceValidator.issues(name: "A", baseURL: "http://192.168.1.10:11434/v1", keys: [], defaultModel: "m").contains(AIServiceValidator.insecureRemoteAddress))
         XCTAssertTrue(AIServiceValidator.issues(name: "A", baseURL: "https://example.com", keys: [], defaultModel: "m").contains(AIServiceValidator.missingKey))
     }
 

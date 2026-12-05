@@ -337,6 +337,98 @@ struct TouchCalibrationProfile: Codable, Equatable {
     var updatedAt: Int = Int(Date().timeIntervalSince1970)
 }
 
+/// 纯函数手型偏移洞察摘要（供「指尖热力星座图」与单测共用，不存任何输入内容）。
+struct TouchDriftInsight: Equatable {
+    struct DriftedKey: Identifiable, Equatable {
+        let key: String
+        let count: Int
+        let avgDX: Double
+        let avgDY: Double
+        let magnitude: Double
+
+        var id: String { key }
+
+        var arrowSymbol: String {
+            guard magnitude >= 0.8 else { return "•" }
+            if abs(avgDX) >= abs(avgDY) * 1.4 {
+                return avgDX > 0 ? "→" : "←"
+            }
+            if abs(avgDY) >= abs(avgDX) * 1.4 {
+                return avgDY > 0 ? "↓" : "↑"
+            }
+            if avgDX > 0 {
+                return avgDY > 0 ? "↘" : "↗"
+            }
+            return avgDY > 0 ? "↙" : "↖"
+        }
+
+        var directionLabel: String {
+            guard magnitude >= 0.8 else { return "居中稳定" }
+            var parts: [String] = []
+            if abs(avgDX) >= 0.6 {
+                parts.append(String(format: "向%@偏 %.1fpt", avgDX > 0 ? "右" : "左", abs(avgDX)))
+            }
+            if abs(avgDY) >= 0.6 {
+                parts.append(String(format: "向%@偏 %.1fpt", avgDY > 0 ? "下" : "上", abs(avgDY)))
+            }
+            return parts.isEmpty ? "居中稳定" : parts.joined(separator: " · ")
+        }
+    }
+
+    let totalSamples: Int
+    let calibratedKeyCount: Int
+    let averageDriftPt: Double
+    let dominantBiasSummary: String
+    let topDriftedKeys: [DriftedKey]
+
+    static func analyze(_ profile: TouchCalibrationProfile, minSamples: Int = 5) -> TouchDriftInsight {
+        let totalSamples = profile.perKey.values.reduce(0) { $0 + $1.count }
+        let calibrated: [DriftedKey] = profile.perKey.compactMap { key, stat in
+            guard key.count == 1, stat.count >= minSamples else { return nil }
+            let mag = hypot(stat.avgDX, stat.avgDY)
+            return DriftedKey(key: key.lowercased(), count: stat.count, avgDX: stat.avgDX, avgDY: stat.avgDY, magnitude: mag)
+        }.sorted { a, b in
+            if abs(a.magnitude - b.magnitude) > 0.01 { return a.magnitude > b.magnitude }
+            return a.count > b.count
+        }
+
+        guard !calibrated.isEmpty else {
+            let msg = totalSamples == 0
+                ? "尚未采集到落点样本，日常使用 26 键打字后将自动绘制你的指尖星座。"
+                : "已采集 \(totalSamples) 次击键，单键满 \(minSamples) 次后即点亮星座向量。"
+            return TouchDriftInsight(
+                totalSamples: totalSamples,
+                calibratedKeyCount: 0,
+                averageDriftPt: 0,
+                dominantBiasSummary: msg,
+                topDriftedKeys: []
+            )
+        }
+
+        let weightedDenom = Double(calibrated.reduce(0) { $0 + $1.count })
+        let meanDX = calibrated.reduce(0.0) { $0 + $1.avgDX * Double($1.count) } / max(1, weightedDenom)
+        let meanDY = calibrated.reduce(0.0) { $0 + $1.avgDY * Double($1.count) } / max(1, weightedDenom)
+        let avgMag = calibrated.reduce(0.0) { $0 + $1.magnitude } / Double(calibrated.count)
+
+        let bias: String
+        if hypot(meanDX, meanDY) < 0.8 {
+            bias = String(format: "整体落点居中稳定（均值偏移 %.1fpt）", avgMag)
+        } else {
+            let h = abs(meanDX) >= 0.5 ? (meanDX > 0 ? "偏右" : "偏左") : ""
+            let v = abs(meanDY) >= 0.5 ? (meanDY > 0 ? "偏下" : "偏上") : ""
+            bias = String(format: "习惯落点整体%@%@（平均偏移 %.1fpt，热区已自动补偿）", h, v, avgMag)
+        }
+
+        return TouchDriftInsight(
+            totalSamples: totalSamples,
+            calibratedKeyCount: calibrated.count,
+            averageDriftPt: avgMag,
+            dominantBiasSummary: bias,
+            topDriftedKeys: Array(calibrated.prefix(4))
+        )
+    }
+}
+
 final class TouchOffsetCalibrator {
     static let shared = TouchOffsetCalibrator()
     private static let fileName = "lingxi_touch_calibration.json"

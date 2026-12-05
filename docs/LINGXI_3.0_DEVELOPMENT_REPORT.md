@@ -1,7 +1,8 @@
 # 灵犀输入法 · 持续发展与全面优化报告
 
 - **文档版本**：1.0（2026-12-04）
-- **代码基线**：`main` @ `0b7e857`，`MARKETING_VERSION = 7.1.0`
+- **初版基线**：`main` @ `0b7e857`，`MARKETING_VERSION = 7.1.0`
+- **复核基线**：`main` @ `e1f1bbb`（2026-12-05），Waves 1-6 重构已合入
 - **审计范围**：`App/`、`Keyboard/`、`Shared/`、`Tests/`、`Server/`、`CloudflareWorker/`、`Tools/`、`docs/`、`project.yml`、CI
 - **作者立场**：本报告由工程侧独立完成，优先级与结论以可复现的代码事实为准；与既有审计（`docs/superpowers/reviews/2026-12-02-*.md`）冲突时，以当前代码为准，并在文中注明。
 - **执行授权**：用户已授权全权设计与推进；本报告是唯一的路线依据，后续实施计划从本报告派生。
@@ -56,6 +57,37 @@
 - 不在本周期内做端侧大语言模型（先做端侧**小模型**：纠错重排、语气分类）。
 - 不追求"功能数量对等"；允许删除/合并入口。
 - 不做平行重写仓库；不做跨平台（macOS/Android）。
+
+### 0.6 2026-12-05 复核更新（Waves 1-6 合入后）
+
+**规模变化**：Swift 84,551 行 / 167 文件 → **88,840 行 / 219 文件**；测试 254 → **302** 个；CI 在 `e1f1bbb` 的 Run 104 **已恢复绿灯**（此前 97-103 连续失败，均为编译/单测回归，已逐条修复）。
+
+**已落地（与本报告对应）**：
+
+- 键盘主文件 4,857 → 1,298 行，拆为 7 个 extension + `KeyboardPanelRegistry`；`KeyboardCompositionState`、`CandidateService`（代际丢弃 + 32 条 LRU）、`KeyboardSessionHabitBuffer` 已抽取。
+- `AppState` 设置/主题/AI 配置改为 350ms 去抖 + 前后台/切页 flush；`Shared/Debouncer.swift`。
+- `PrivacyGate` + 无痕六路径接入 + 500 条拒绝审计；`NetworkAuditTracker` 本地出网计数；`Redactor`。
+- `SchemaMigrationEngine`（设置 schema v2、迁移前备份、safeMode 状态）。
+- `AIClient` 2,748 → 1,756 行（拆出 ModelDiscovery/Parsers/Payloads/Types）；`CloudBackendClient` 2,244 → 1,470 行（拆出 `CloudBackendConfig`、`TypingHabitTracker`）。
+- 单后端：Worker 5.2.0 为生产，Python 降为契约参考；`docs/api/contract.json` + 双实现契约测试；两个后端的分析上报都改为**未授权 403 CONSENT_REQUIRED**。
+- CI：Guardrails 脚本、45 分钟超时、DerivedData 缓存、IPA 体积门禁、SHA256；`Tools/ci_guardrails.py` 接入。
+- ATS：两个 target 移除 `NSAllowsArbitraryLoads`；`PrivacyZeroNetworkTests`、测试拆分（Engine/Privacy/Storage/Product）。
+- 文档：README 130 行、DESIGN 令牌对齐代码、Changelog 迁出、PRIVACY/SECURITY/CONTRIBUTING/CHANGELOG 建立。
+
+**复核新增/仍开放的问题**（按严重度）：
+
+1. **P0 线上后端仍是旧版且管理看板匿名可读**：两个生产域名的 `/api/v1/health` 仍是 5.1.4 且返回 users/syncRecords/habitEvents 等计数；`/api/v1/dashboard/overview` 返回 HTTP 200。源码 5.2.0 已 fail-closed，但**未部署**。新增 `Tools/probe_backend.py`（只读）与 `docs/DEPLOY_BACKEND.md`。这是当前唯一会直接伤害用户信任的线上问题。
+2. **P1 键盘控制器仍是"一个类、多个文件"**：主文件缩小了，但 `KeyboardViewController*.swift` 合计 5,114 行、状态仍集中在同一对象；`HostAdapter` / `InputPipeline` / `CandidateCoordinator` 尚未按报告拆分。收益是编译与阅读，尚未获得可测试边界。
+3. **P1 设置 safeMode 只提示不阻断**：`SchemaMigrationEngine` 检测到"更高版本"时返回 `.safeMode`，但 `AppState` 仅展示错误，`persistSettingsNow` 仍会写盘，可能把新版本文件覆盖成旧 schema。需加只读标志或写盘前检查。
+4. **P1 密码轮换仍可能丢服务端独有数据**：`changePasswordAndRotateKey` 重置账本后用新盐重推本地数据；但 `pull` 对无法解密的新密钥旧密文返回 nil 并推进游标，服务端独有记录会被静默跳过。需要"旧钥全量拉取 → 重加密 → 推送 → 再轮换"或至少阻止游标前进并告警。
+5. **P1 ATS 移除与 HTTP 远程 AI 地址冲突**：编辑器仍允许 `http://` 远程地址（只提示明文），但 iOS 会直接拦截。应改为远程仅允许 https（局域网 http 保留），或在表单明确"iOS 会阻止"。
+6. **P2 零网络测试是"计数器为 0"，不是真正的网络拦截**：`ZeroNetworkSpyURLProtocol` 只注入测试自己的 session；`NetworkAuditTracker` 依赖各调用点主动记账。文案不能据此宣称"已证明零网络"。
+7. **P2 异步候选窗口（raw ≥ 8）内直接点候选不会先 `ensureCandidatesFreshBeforeCommit`**：可能提交上一次输入的候选；空格/回车路径已处理，候选条点击路径未处理。
+8. **P2 `UserLexicon.learn` 改为主线程 `queue.sync`，且 `lookup` 会同步 flush 待写批次**：极端情况下（App 同时写共享库）可让按键等待 `busy_timeout` 150ms。建议保留批量合并，但把 flush 从读路径移走或用内存叠加读。
+9. **P2 ChinaDirect IPv4 通道未设置显式 TLS verify block**：以 IP 作为 endpoint、以域名作 SNI，默认校验可能按 IP 验证主机名而失败；需真机验证或补 `sec_protocol_options_set_verify_block`（按 `host` 评估），否则这条兜底通道可能从未生效。
+10. **P2 大测试文件**：`FlagshipFeatureTests.swift` 1,622 行、`V5FeatureTests.swift` 1,194 行，仍高于 400 行/Suite 的目标；`L10n` 仅 2 处调用，脚手架尚未铺开。
+
+**结论**：Waves 1-6 把报告里"基础设施"一层基本做完了，CI 也重新变绿；下一阶段的瓶颈从"没有抽象"变成"抽象尚未收口 + 线上未部署"。先部署后端并补 safeMode/轮换两个数据安全口子，再继续拆控制器，收益最大。
 
 ---
 

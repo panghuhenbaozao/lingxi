@@ -191,6 +191,19 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
         <input id="relay-txt" class="in" placeholder="输入要秒传到 iPhone 键盘顶栏的长文本、网址或验证码…" />
         <button class="btn btn-p" onclick="pushRelay()">🚀 立即秒传到手机</button>
       </div>
+      <div style="margin-top:12px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--bg2)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+          <div style="font-size:13px;font-weight:700">⌨️ 电脑反向键盘（Windows/Mac 机械键盘 E2EE 直打进 iPhone）</div>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none">
+            <input id="rkb-enter" type="checkbox" checked /> Enter 直接发送（Shift+Enter 换行）
+          </label>
+        </div>
+        <textarea id="rkb-input" class="in" rows="3" placeholder="在这里像打字一样直接输入长段回复、小红书/朋友圈文案或代码片段，按 Enter 立即经 LXRL1 端到端加密推到手机键盘顶栏一键落入光标…" onkeydown="handleReverseKeyboardKey(event)"></textarea>
+        <div class="row" style="margin-top:8px;margin-bottom:0;justify-content:space-between">
+          <span id="rkb-meta" style="font-size:12px;color:var(--mut)">端到端加密通道待命 · 服务端不可见明文</span>
+          <button class="btn btn-p" onclick="pushReverseKeyboard()">⌨️ 发送到 iPhone 光标</button>
+        </div>
+      </div>
       <div class="feed" id="relay-feed"></div>
     </div>
   </section>
@@ -555,11 +568,12 @@ async function loadRelay() {
   if (!(r.items||[]).length) { f.innerHTML = '<div class="fi" style="color:var(--mut)">匹配码 ' + esc(code) + ' 暂无记录，可点击上方「模拟发短信验证码」或直接输入发送。</div>'; return; }
   for (const it of r.items) {
     const opened = await lxRelayOpen(it.contentText || '', code);
-    const displayText = opened.text;
+    const isRkb = opened.text.startsWith('LXKB1:');
+    const displayText = isRkb ? opened.text.slice(6) : opened.text;
     const d = document.createElement('div'); d.className = 'fi';
     const left = document.createElement('div');
     const tag = document.createElement('span'); tag.className = 'tag';
-    tag.textContent = it.extractedCode ? ('💬 验证码 ' + it.extractedCode) : (it.senderDevice || '跨屏');
+    tag.textContent = it.extractedCode ? ('💬 验证码 ' + it.extractedCode) : (isRkb ? '⌨️ 反向键盘' : (it.senderDevice || '跨屏'));
     left.append(tag);
     if (opened.encrypted) {
       const etag = document.createElement('span'); etag.className = 'tag'; etag.style.marginLeft = '6px';
@@ -594,6 +608,37 @@ async function pushRelay() {
   await api('POST', '/api/v1/relay/clipboard', { pairCode: c, contentText: wireText, senderDevice: 'Cloudflare Web' });
   document.getElementById('relay-txt').value = '';
   toast(sealed ? ('🔒 已端到端加密秒传至手机匹配码 ' + c) : ('已秒传至手机匹配码 ' + c));
+  loadRelay();
+}
+
+function handleReverseKeyboardKey(e) {
+  const el = document.getElementById('rkb-input');
+  const meta = document.getElementById('rkb-meta');
+  if (meta && el) meta.textContent = '已输入 ' + el.value.length + ' 字 · 按 Enter 立即 E2EE 推送';
+  const sendOnEnter = document.getElementById('rkb-enter')?.checked;
+  if (e.key === 'Enter' && !e.isComposing && ((sendOnEnter && !e.shiftKey) || e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    pushReverseKeyboard();
+  }
+}
+
+async function pushReverseKeyboard() {
+  const c = document.getElementById('relay-code').value.trim();
+  const el = document.getElementById('rkb-input');
+  const raw = (el?.value || '').trim();
+  if (!c || !raw) return toast('请先填写 6 位匹配码并输入内容');
+  const payload = 'LXKB1:' + raw;
+  const useE2EE = document.getElementById('relay-e2ee')?.checked;
+  let wireText = payload, sealed = false;
+  if (useE2EE) {
+    try { wireText = await lxRelaySeal(payload, c); sealed = wireText.startsWith(LXRL_PREFIX); }
+    catch (_) { toast('E2EE 不可用，已回退普通通道发送'); }
+  }
+  await api('POST', '/api/v1/relay/clipboard', { pairCode: c, contentText: wireText, senderDevice: '反向键盘' });
+  if (el) el.value = '';
+  const meta = document.getElementById('rkb-meta');
+  if (meta) meta.textContent = (sealed ? '🔒 已加密发送 ' : '已发送 ') + raw.length + ' 字至匹配码 ' + c;
+  toast(sealed ? ('⌨️🔒 已加密推送到 iPhone 键盘 (' + raw.length + '字)') : ('⌨️ 已推送到 iPhone 键盘'));
   loadRelay();
 }
 

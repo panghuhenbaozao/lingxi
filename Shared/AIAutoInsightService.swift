@@ -1084,6 +1084,7 @@ enum InlineOfflineMacroKind: String, Equatable {
     case toggleTraditional
     case cleanURL
     case platformSafe
+    case stealthNote
 }
 
 struct InlineAICommandMatch: Equatable {
@@ -1126,11 +1127,14 @@ enum InlineAICommandDetector {
 
     private static func builtInSlashMacros(translateTargetLang: String) -> [SlashMacroSpec] {
         [
+            SlashMacroSpec(token: "/note", title: "📝 暗道存闪念（不发送）", systemPrompt: "", preferFast: true, preferDeep: false, isThreeVariants: false, offlineMacro: .stealthNote),
             SlashMacroSpec(token: "/lint", title: "✓ 离线排版", systemPrompt: "", preferFast: true, preferDeep: false, isThreeVariants: false, offlineMacro: .lintFix),
             SlashMacroSpec(token: "/mask", title: "🛡 离线脱敏", systemPrompt: "", preferFast: true, preferDeep: false, isThreeVariants: false, offlineMacro: .privacyMask),
             SlashMacroSpec(token: "/trad", title: "繁⇄简互转", systemPrompt: "", preferFast: true, preferDeep: false, isThreeVariants: false, offlineMacro: .toggleTraditional),
             SlashMacroSpec(token: "/cleanurl", title: "🧼 净化链接", systemPrompt: "", preferFast: true, preferDeep: false, isThreeVariants: false, offlineMacro: .cleanURL),
             SlashMacroSpec(token: "/checkpost", title: "📢 防限流平替", systemPrompt: "", preferFast: true, preferDeep: false, isThreeVariants: false, offlineMacro: .platformSafe),
+            SlashMacroSpec(token: "/soft", title: "🧊 温和降火改写", systemPrompt: "你是高情商沟通专家。请保留用户的真实立场与底线，但将这段话改写得更温和、礼貌、体面且不卑不亢。只直接输出可直接发送的正文。", preferFast: true, preferDeep: false, isThreeVariants: false),
+            SlashMacroSpec(token: "/sharp", title: "⚡ 极简干脆改写", systemPrompt: "你是极致高效的文字编辑。请去掉所有废话与铺垫，将这段话浓缩成直接、清晰、有力量的一两句话。只直接输出可直接发送的正文。", preferFast: true, preferDeep: false, isThreeVariants: false),
             SlashMacroSpec(token: "/fix", title: "⚡ 纠错润色", systemPrompt: AIPresetAction.polish.systemPrompt, preferFast: true, preferDeep: false, isThreeVariants: false),
             SlashMacroSpec(token: "/en", title: "⚡ 译为英文", systemPrompt: AIPresetAction.translateEn.systemPrompt, preferFast: true, preferDeep: false, isThreeVariants: false),
             SlashMacroSpec(token: "/zh", title: "⚡ 译为中文", systemPrompt: AIPresetAction.translateZh.systemPrompt, preferFast: true, preferDeep: false, isThreeVariants: false),

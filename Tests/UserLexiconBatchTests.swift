@@ -16,11 +16,16 @@ final class UserLexiconBatchTests: XCTestCase {
         lexicon.learn(word: "测试词汇", py: "ce'shi'ci'hui")
         lexicon.learnBigram(prev: "我们", next: "一起")
 
-        // Synchronously querying triggers read barrier and flushes pending batch atomically.
+        // Hot-path lookup & predictNext overlay pending writes in memory without blocking on SQLite flush.
+        let lookupHits = lexicon.lookup(abbrList: ["csch"], limit: 10)
+        XCTAssertTrue(lookupHits.contains(where: { $0.word == "测试词汇" && $0.py == "ce'shi'ci'hui" }))
+        XCTAssertTrue(lexicon.predictNext(after: "我们", limit: 5).contains("一起"))
+        XCTAssertNotNil(lexicon.bigramBonuses(after: "我们", limit: 5)["一起"])
+
+        // Synchronously querying management APIs triggers read barrier and flushes pending batch atomically.
         XCTAssertTrue(lexicon.contains(word: "测试词汇", py: "ce'shi'ci'hui"))
         let entries = lexicon.allEntries(limit: 10)
         XCTAssertEqual(entries.first(where: { $0.word == "测试词汇" })?.freq, 2)
-        XCTAssertTrue(lexicon.predictNext(after: "我们", limit: 5).contains("一起"))
 
         lexicon.learn(word: "立刻撤销", py: "li'ke'che'xiao")
         if let rec = lexicon.learn(word: "瞬时误触", py: "shun'shi'wu'chu") {

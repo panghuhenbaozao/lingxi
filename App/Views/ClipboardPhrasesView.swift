@@ -65,7 +65,11 @@ struct ClipboardPhrasesView: View {
                     relaySSETask = ClipboardRelayService.shared.subscribeRealtimeStream(pairCode: relayConfig.pairCode) { items in
                         appState.reloadClipboard()
                         if let first = items.first {
-                            toolboxToast = "跨屏内容已加入记录：「\(first.contentText.prefix(24))」"
+                            if first.senderDevice == ReverseKeyboardEnvelope.deviceLabel {
+                                toolboxToast = "⌨️ 电脑反向键盘已送达：「\(first.contentText.prefix(24))」"
+                            } else {
+                                toolboxToast = "跨屏内容已加入记录：「\(first.contentText.prefix(24))」"
+                            }
                         }
                     }
                 }

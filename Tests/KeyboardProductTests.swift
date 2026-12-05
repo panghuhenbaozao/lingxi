@@ -223,4 +223,52 @@ final class KeyboardProductTests: XCTestCase {
         XCTAssertFalse(KeyboardSettingsPage.sync.matches("声音"))
         XCTAssertEqual(Set(KeyboardSettingsPage.allCases.map(\.id)).count, KeyboardSettingsPage.allCases.count)
     }
+
+    func testKeycapDefaultSwipeTableHasZeroDuplicatesAndRespectsEnglishHalfwidth() {
+        let cnRows = KeycapDefaultSwipeTable.rows(isEnglishMode: false, punctuationStyle: .fullwidth, inputScheme: .quanpin)
+        let cnAll = cnRows.row1 + cnRows.row2 + cnRows.row3
+        XCTAssertEqual(cnAll.count, 26)
+        let cnTokens = cnAll.flatMap { [$0.up, $0.down] }
+        XCTAssertEqual(Set(cnTokens).count, cnTokens.count, "中文全角模式 52 个默认上下划槽位不应有重复标点")
+        let cnN = cnAll.first { $0.key == "n" }
+        let cnM = cnAll.first { $0.key == "m" }
+        XCTAssertNotEqual(cnN?.up, cnN?.down, "N 键上下划不应重复")
+        XCTAssertNotEqual(cnM?.up, cnM?.down, "M 键上下划不应重复")
+
+        let enRows = KeycapDefaultSwipeTable.rows(isEnglishMode: true, punctuationStyle: .fullwidth, inputScheme: .quanpin)
+        let enAll = enRows.row1 + enRows.row2 + enRows.row3
+        XCTAssertEqual(enAll.count, 26)
+        let enTokens = enAll.flatMap { [$0.up, $0.down] }
+        XCTAssertEqual(Set(enTokens).count, enTokens.count, "英文模式 52 个默认上下划槽位不应有重复标点")
+        let forbiddenFullwidth = Set(["，", "。", "、", "；", "：", "？", "！", "「", "」", "『", "』", "【", "】", "《", "》", "（", "）", "“", "”", "～"])
+        for token in enTokens {
+            XCTAssertFalse(forbiddenFullwidth.contains(token), "英文模式不应出现中文全角标点：\(token)")
+        }
+    }
+
+    func testHostTraitAutoEnglishAndAutoCapitalizePolicies() {
+        XCTAssertFalse(InputStabilityGuard.shouldAutoSwitchToEnglish(trait: .webSearch, isSecureField: false))
+        XCTAssertTrue(InputStabilityGuard.shouldAutoSwitchToEnglish(trait: .url, isSecureField: false))
+        XCTAssertTrue(InputStabilityGuard.shouldAutoSwitchToEnglish(trait: .email, isSecureField: false))
+        XCTAssertTrue(InputStabilityGuard.shouldAutoSwitchToEnglish(trait: .standard, isSecureField: true))
+
+        XCTAssertFalse(InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: "", settingEnabled: true, isSecureField: false, trait: .url, policy: .sentences
+        ))
+        XCTAssertFalse(InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: "", settingEnabled: true, isSecureField: false, trait: .webSearch, policy: .sentences
+        ))
+        XCTAssertFalse(InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: "", settingEnabled: true, isSecureField: true, trait: .standard, policy: .sentences
+        ))
+        XCTAssertFalse(InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: "", settingEnabled: true, isSecureField: false, trait: .standard, policy: .none
+        ))
+        XCTAssertTrue(InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: "", settingEnabled: true, isSecureField: false, trait: .standard, policy: .sentences
+        ))
+        XCTAssertTrue(InputStabilityGuard.shouldAutoCapitalizeEnglish(
+            beforeCursor: "Hello ", settingEnabled: true, isSecureField: false, trait: .standard, policy: .words
+        ))
+    }
 }

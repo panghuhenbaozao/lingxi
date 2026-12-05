@@ -23,6 +23,8 @@ final class AppState: ObservableObject {
     private var lastPersistedSettings: LingxiSettings
     private var lastPersistedTheme: ThemeCustomization
     private var lastPersistedAIConfig: AIConfig
+    @Published private(set) var isSettingsReadOnlySafeMode = false
+    @Published private(set) var settingsSafeModeBackupURL: URL?
 
     @Published var settings: LingxiSettings {
         didSet {
@@ -187,8 +189,10 @@ final class AppState: ObservableObject {
         do { _ = try LingxiBackup.recoverInterruptedRestore(lexicon: lexicon) }
         catch { startupErrors.append("上次恢复未完成，请保留备份并重试：" + error.localizedDescription) }
         let migrationStatus = LingxiSettings.runStartupMigration()
-        if case .safeMode(let reason, _) = migrationStatus {
-            startupErrors.append(L10n.tr("migration.safeMode", fallback: "配置迁移已进入安全保护模式：\(reason)"))
+        if case .safeMode(let reason, let backupURL) = migrationStatus {
+            isSettingsReadOnlySafeMode = true
+            settingsSafeModeBackupURL = backupURL
+            startupErrors.append(L10n.tr("migration.safeMode", fallback: "配置迁移已进入只读安全保护模式（已暂停自动覆盖写盘）：\(reason)"))
         }
         let initialSettings = LingxiSettings.load(force: true)
         let initialTheme = ThemeCustomization.load(force: true)
@@ -218,9 +222,22 @@ final class AppState: ObservableObject {
         aiConfigSaveDebouncer.flushNow()
     }
 
+    /// 用户完成备份或确认继续使用当前版本覆盖后，可显式退出只读安全保护模式。
+    func exitSettingsSafeModeAndAllowWrites() {
+        isSettingsReadOnlySafeMode = false
+        settingsSafeModeBackupURL = nil
+    }
+
     @discardableResult
     private func persistSettingsNow() -> Bool {
         settingsSaveDebouncer.cancel()
+        if isSettingsReadOnlySafeMode {
+            isRefreshingState = true
+            settings = lastPersistedSettings
+            isRefreshingState = false
+            globalErrorMessage = "当前处于配置只读安全保护模式，为防止覆盖更高版本或已备份的原配置，已阻止写盘。请先导出备份后再继续。"
+            return false
+        }
         guard settings.save() else {
             isRefreshingState = true
             settings = lastPersistedSettings

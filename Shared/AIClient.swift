@@ -142,15 +142,30 @@ final class AIClient {
                 // 端侧 AI 隐私脱敏护盾：开启后发往外部模型前自动脱敏，收到流式回传后在本地无感还原
                 let shieldedTurns: [AIChatTurn]
                 let shieldMapping: [String: String]
+                let shieldCategories: [String]
                 if config.privacyShieldEnabled {
-                    let shielded = AIPrivacyShield.sanitizeTurns(cleanedTurns, customTerms: config.privacyCustomTerms)
+                    let shielded = AIPrivacyShield.sanitizeTurns(
+                        cleanedTurns,
+                        customTerms: config.privacyCustomTerms,
+                        style: config.privacyMaskingStyle
+                    )
                     shieldedTurns = shielded.turns
                     shieldMapping = shielded.mapping
+                    shieldCategories = shielded.hits.map(\.category)
                 } else {
                     shieldedTurns = cleanedTurns
                     shieldMapping = [:]
+                    shieldCategories = []
                 }
                 let fallbackPrompt = shieldedTurns.last?.content ?? ""
+                OutboundPrivacyAuditTrail.record(
+                    endpointURL: config.activeBaseURL,
+                    featureTag: featureTag,
+                    shieldEnabled: config.privacyShieldEnabled,
+                    redactedCategories: shieldCategories,
+                    sanitizedText: fallbackPrompt,
+                    isIncognito: LingxiSettings.load().incognitoModeEnabled
+                )
                 let shouldRestore = config.privacyShieldEnabled && config.privacyAutoRestore && !shieldMapping.isEmpty
                 var answerRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shouldRestore ? shieldMapping : [:])
                 var thoughtRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shouldRestore ? shieldMapping : [:])
@@ -255,7 +270,7 @@ final class AIClient {
                         includePersonalContext: includePersonalContext
                     )
                     if !shieldMapping.isEmpty {
-                        finalSystem += "\n【隐私占位符约束】输入文本中的 [PHONE_n]、[ID_n]、[EMAIL_n]、[CARD_n]、[SECRET_n]、[IP_n]、[PRIV_n] 为受保护占位符，请在输出中按原样保留这些占位符，不要篡改或省略方括号。"
+                        finalSystem += AIPrivacyShield.systemConstraint(style: config.privacyMaskingStyle, mapping: shieldMapping)
                     }
 
                     report(config, model: chosenModel, notice: nil)
@@ -514,13 +529,28 @@ final class AIClient {
                 // 端侧隐私脱敏护盾：多模态看图提问词同样在出网前脱敏、回流时无闪烁还原
                 var shieldMapping: [String: String] = [:]
                 let shieldedPrompt: String
+                let visionShieldCategories: [String]
                 if config.privacyShieldEnabled {
-                    let res = AIPrivacyShield.sanitize(prompt, customTerms: config.privacyCustomTerms)
+                    let res = AIPrivacyShield.sanitize(
+                        prompt,
+                        customTerms: config.privacyCustomTerms,
+                        style: config.privacyMaskingStyle
+                    )
                     shieldedPrompt = res.sanitizedText
                     shieldMapping = res.mapping
+                    visionShieldCategories = res.hits.map(\.category)
                 } else {
                     shieldedPrompt = prompt
+                    visionShieldCategories = []
                 }
+                OutboundPrivacyAuditTrail.record(
+                    endpointURL: config.activeBaseURL,
+                    featureTag: "vision",
+                    shieldEnabled: config.privacyShieldEnabled,
+                    redactedCategories: visionShieldCategories,
+                    sanitizedText: shieldedPrompt,
+                    isIncognito: LingxiSettings.load().incognitoModeEnabled
+                )
                 let shouldRestore = config.privacyShieldEnabled && config.privacyAutoRestore && !shieldMapping.isEmpty
                 var thoughtRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shieldMapping)
                 var answerRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shieldMapping)
@@ -617,7 +647,7 @@ final class AIClient {
                     }
                     var finalSystem = Self.mergeSystem(base: systemInstruction, userPrompt: shieldedPrompt, config: config)
                     if !shieldMapping.isEmpty {
-                        finalSystem += "\n【隐私占位符约束】输入文本中的 [PHONE_n]、[ID_n]、[EMAIL_n]、[CARD_n]、[SECRET_n]、[IP_n]、[PRIV_n] 为受保护占位符，请在输出中按原样保留这些占位符，不要篡改或省略方括号。"
+                        finalSystem += AIPrivacyShield.systemConstraint(style: config.privacyMaskingStyle, mapping: shieldMapping)
                     }
 
                     report(config, model: chosenModel, notice: nil)

@@ -851,6 +851,9 @@ extension KeyboardViewController {
     }
 
     func selectCandidate(at index: Int) {
+        if candidateComputeTask != nil && !rawComposing.isEmpty {
+            ensureCandidatesFreshBeforeCommit()
+        }
         guard currentCandidates.indices.contains(index) else { return }
         markUserKeystroke()
         lastSpaceTapTime = 0
@@ -1127,6 +1130,25 @@ extension KeyboardViewController {
                 isURLField: kbType == .URL || kbType == .webSearch,
                 englishPrefix: ""
             ))
+        }
+
+        // 2.5 灵犀 8.0 · 0ms 光标内「第二大脑」上下文幽灵召回（刚打出「地址/税号/邮箱/手机」或笔记标题，免开面板直接浮出）
+        if !isSecureField && !settings.incognitoModeEnabled {
+            for (idx, recall) in AmbientContextRecallEngine.recallForBeforeCursor(
+                contextBefore,
+                isIncognito: settings.incognitoModeEnabled,
+                isSecureField: isSecureField,
+                limit: 3
+            ).enumerated() {
+                suggestions.append(PinyinCandidate(
+                    word: recall.text,
+                    py: "",
+                    lp: 8.5 - Double(idx) * 0.2,
+                    consumed: 0,
+                    isExact: true,
+                    source: .smartHelper
+                ))
+            }
         }
 
         // 3. 中文场景下的 Emoji 推荐与二元上下文下一词预测

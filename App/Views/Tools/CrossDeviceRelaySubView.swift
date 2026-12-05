@@ -27,10 +27,10 @@ struct CrossDeviceRelaySubView: View {
                 HStack(alignment: .top, spacing: 12) {
                     LXIconTile(icon: "laptopcomputer.and.iphone", size: 42)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("电脑和手机互传文字")
+                        Text("跨屏剪贴板与电脑反向键盘")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(Design.Palette.ink))
-                        Text("两边输入同一个 6 位码即可，无需登录。身份证、银行卡、密码会被自动拦截。")
+                        Text("输入同一个 6 位码，电脑浏览器既可秒传文字，也可直接当外接键盘按 Enter 端到端加密打字，实时落入手机顶栏「落入光标」。敏感证件号与密码自动拦截。")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                             .fixedSize(horizontal: false, vertical: true)
@@ -44,7 +44,7 @@ struct CrossDeviceRelaySubView: View {
                     TextField("000000", text: $relayConfig.pairCode)
                         .keyboardType(.numberPad)
                         .focused($codeFocused)
-                        .font(.system(size: 30, weight: .bold, design: .monospaced))
+                        .font(.title.weight(.bold).monospaced())
                         .kerning(6)
                         .foregroundStyle(isCodeValid ? Color(Design.Palette.ink) : Color(Design.Palette.error))
                         .onChange(of: relayConfig.pairCode) { newValue in
@@ -152,7 +152,7 @@ struct CrossDeviceRelaySubView: View {
                     .padding(10)
                     .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: Design.Radius.input, style: .continuous))
                     stepRow(2, "输入和手机上相同的 6 位匹配码")
-                    stepRow(3, "手机点「发送」，或在电脑上发送后手机点「接收」")
+                    stepRow(3, "用「电脑反向键盘」按 Enter 直接加密推送，或在手机点「接收」后在键盘顶栏点「落入光标」一键上屏")
                 }
                 .padding(.vertical, 4)
             } header: {
