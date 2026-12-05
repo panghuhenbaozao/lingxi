@@ -198,6 +198,7 @@ struct LocalDiagnosticsView: View {
         } else {
             signingSummary = "no-embedded-mobileprovision"
         }
+        let netSnap = NetworkAuditTracker.snapshot()
         let rawReport = """
         Lingxi local diagnostics
         Version: \(version) (\(build))
