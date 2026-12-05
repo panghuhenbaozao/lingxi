@@ -19,6 +19,7 @@ final class PinyinEngine {
     private static let maxTotalCachedRows = 12_000
     private static let maxBigramCacheEntries = 48
 
+    private var db: OpaquePointer?
     private var dbURL: URL?
     private var abbrStmt: OpaquePointer?
     private var t9Stmt: OpaquePointer?
