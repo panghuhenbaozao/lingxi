@@ -350,10 +350,11 @@ struct TouchDriftInsight: Equatable {
 
         var arrowSymbol: String {
             guard magnitude >= 0.8 else { return "•" }
-            if abs(avgDX) >= abs(avgDY) * 1.4 {
+            // 标准八方位等分（每扇区 45°，边界 tan(67.5°) ≈ 2.414）
+            if abs(avgDX) >= abs(avgDY) * 2.414 {
                 return avgDX > 0 ? "→" : "←"
             }
-            if abs(avgDY) >= abs(avgDX) * 1.4 {
+            if abs(avgDY) >= abs(avgDX) * 2.414 {
                 return avgDY > 0 ? "↓" : "↑"
             }
             if avgDX > 0 {

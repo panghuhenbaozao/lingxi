@@ -262,6 +262,7 @@ final class Lingxi80BreakthroughTests: XCTestCase {
         XCTAssertEqual(insight.calibratedKeyCount, 2)
         XCTAssertEqual(insight.topDriftedKeys.first?.key, "e")
         XCTAssertEqual(insight.topDriftedKeys.first?.arrowSymbol, "↘")
+        XCTAssertEqual(insight.topDriftedKeys.last?.arrowSymbol, "→")
         XCTAssertTrue(insight.dominantBiasSummary.contains("偏右"))
     }
 }
