@@ -753,7 +753,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     func markUserKeystroke() {
         lastUserKeystrokeTime = CACurrentMediaTime()
-        if !allowsPersonalLearning { resetHabitSession() }
+        if !allowsPersonalLearning { habitBuffer.reset() }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
