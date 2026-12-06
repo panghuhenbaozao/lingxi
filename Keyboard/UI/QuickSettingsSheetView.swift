@@ -16,7 +16,6 @@ final class QuickSettingsSheetView: UIView {
 
     private let scrollView = LingxiScrollView()
     private let stackView = UIStackView()
-    private let configurationPasteTarget = PasteTargetView()
     private var bridgeStatusMessage: String?
     private var bridgeStatusIsError = false
     private var theme: ResolvedTheme?
@@ -28,10 +27,6 @@ final class QuickSettingsSheetView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        addSubview(configurationPasteTarget)
-        configurationPasteTarget.onPasteText = { [weak self] text in
-            self?.onImportConfiguration?(text)
-        }
         scrollView.showsVerticalScrollIndicator = true
         addSubview(scrollView)
 
@@ -255,33 +250,32 @@ final class QuickSettingsSheetView: UIView {
             receiveLabel.font = .systemFont(ofSize: 13, weight: .semibold)
             receiveLabel.textColor = theme.keyText
             receiveRow.addArrangedSubview(receiveLabel)
-            let pasteHost = UIView()
-            pasteHost.translatesAutoresizingMaskIntoConstraints = false
-            pasteHost.layer.cornerRadius = 17
-            pasteHost.layer.cornerCurve = .continuous
-            pasteHost.clipsToBounds = true
-            pasteHost.setContentHuggingPriority(.required, for: .horizontal)
-            pasteHost.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-            var pasteConfig = UIPasteControl.Configuration()
-            pasteConfig.displayMode = .iconAndLabel
-            pasteConfig.cornerStyle = .capsule
-            pasteConfig.baseBackgroundColor = theme.accentFill
-            pasteConfig.baseForegroundColor = theme.accentText
-            let paste = UIPasteControl(configuration: pasteConfig)
-            paste.target = configurationPasteTarget
-            paste.translatesAutoresizingMaskIntoConstraints = false
-            paste.accessibilityLabel = "粘贴并接收 App 配置"
-            pasteHost.addSubview(paste)
-            NSLayoutConstraint.activate([
-                pasteHost.heightAnchor.constraint(equalToConstant: 34),
-                pasteHost.widthAnchor.constraint(greaterThanOrEqualToConstant: 88),
-                paste.leadingAnchor.constraint(equalTo: pasteHost.leadingAnchor),
-                paste.trailingAnchor.constraint(equalTo: pasteHost.trailingAnchor),
-                paste.topAnchor.constraint(equalTo: pasteHost.topAnchor),
-                paste.bottomAnchor.constraint(equalTo: pasteHost.bottomAnchor)
-            ])
-            receiveRow.addArrangedSubview(pasteHost)
+            let pasteBtn = ActionClosureButton(type: .system)
+            let pasteIcon = UIImage(
+                systemName: "doc.on.clipboard",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            )
+            pasteBtn.setImage(pasteIcon, for: .normal)
+            pasteBtn.setTitle(" 粘贴并接收", for: .normal)
+            pasteBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+            pasteBtn.backgroundColor = theme.accentFill
+            pasteBtn.tintColor = theme.accentText
+            pasteBtn.setTitleColor(theme.accentText, for: .normal)
+            pasteBtn.layer.cornerRadius = 16
+            pasteBtn.layer.cornerCurve = .continuous
+            pasteBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+            pasteBtn.setContentHuggingPriority(.required, for: .horizontal)
+            pasteBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            pasteBtn.accessibilityLabel = "粘贴并接收 App 配置"
+            pasteBtn.actionHandler = { [weak self] in
+                guard let self else { return }
+                if let text = UIPasteboard.general.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.onImportConfiguration?(text)
+                } else {
+                    self.showBridgeStatus("未读取到配置口令，请先在 App 复制并在弹窗点「允许粘贴」", isError: true)
+                }
+            }
+            receiveRow.addArrangedSubview(pasteBtn)
             stackView.addArrangedSubview(receiveRow)
 
             if SideloadConfigBridge.loadState().receipt != nil {

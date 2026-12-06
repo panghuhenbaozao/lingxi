@@ -568,8 +568,10 @@ extension KeyboardViewController {
             refreshToolbar()
             return
         }
-        // 严格启用零弹窗模式（allowProactiveStringRead: false），防止打开键盘时弹出系统「允许粘贴」提示
-        pasteMonitor.refresh(settings: settings, force: force, allowProactiveStringRead: false) { [weak self] _ in
+        // 开启「允许完全访问」与「自动读取剪贴板预览」时，每个新 changeCount 最多主动读取一次正文以直接展示复制内容与验证码；
+        // 关闭该开关或用户拒绝系统粘贴弹窗时自动退化为原生「查看 / 粘贴」按钮，同一条目绝不重复弹窗。
+        let allowPreviewRead = hasFullAccess && settings.autoReadClipboardPreview
+        pasteMonitor.refresh(settings: settings, force: force, allowProactiveStringRead: allowPreviewRead) { [weak self] _ in
             self?.refreshToolbar()
         }
     }

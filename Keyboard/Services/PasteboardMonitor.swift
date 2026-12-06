@@ -1,93 +1,4 @@
 import UIKit
-import UniformTypeIdentifiers
-
-/// 隐藏于工具栏胶囊内的 `UIPasteControl` 接收目标，可绕过 iOS 16+「允许粘贴」系统弹窗直接拿到剪贴板文本或链接。
-final class PasteTargetView: UIView {
-    var onPasteText: ((String) -> Void)?
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        let config = UIPasteConfiguration(forAccepting: NSString.self)
-        config.addAcceptableTypeIdentifiers([
-            UTType.url.identifier,
-            UTType.plainText.identifier,
-            UTType.utf8PlainText.identifier,
-            UTType.text.identifier
-        ])
-        pasteConfiguration = config
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-        alpha = 1.0
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
-        itemProviders.contains {
-            $0.canLoadObject(ofClass: NSString.self) ||
-            $0.canLoadObject(ofClass: NSURL.self) ||
-            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) ||
-            $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) ||
-            $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) ||
-            $0.hasItemConformingToTypeIdentifier(UTType.text.identifier)
-        }
-    }
-
-    override func paste(itemProviders: [NSItemProvider]) {
-        if let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) {
-            provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
-                if let text = (object as? NSString) as String? {
-                    DispatchQueue.main.async { self?.onPasteText?(text) }
-                }
-            }
-            return
-        }
-        if let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSURL.self) }) {
-            provider.loadObject(ofClass: NSURL.self) { [weak self] object, _ in
-                if let url = object as? URL {
-                    DispatchQueue.main.async { self?.onPasteText?(url.absoluteString) }
-                }
-            }
-            return
-        }
-        if let provider = itemProviders.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) }) {
-            provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { [weak self] item, _ in
-                let text: String?
-                if let url = item as? URL {
-                    text = url.absoluteString
-                } else if let str = item as? String {
-                    text = str
-                } else if let data = item as? Data {
-                    text = String(data: data, encoding: .utf8)
-                } else {
-                    text = nil
-                }
-                if let text, !text.isEmpty {
-                    DispatchQueue.main.async { self?.onPasteText?(text) }
-                }
-            }
-            return
-        }
-        guard let provider = itemProviders.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.text.identifier) }) else {
-            return
-        }
-        provider.loadItem(forTypeIdentifier: UTType.text.identifier, options: nil) { [weak self] item, _ in
-            let text: String?
-            if let s = item as? String {
-                text = s
-            } else if let data = item as? Data {
-                text = String(data: data, encoding: .utf8)
-            } else {
-                text = nil
-            }
-            if let text {
-                DispatchQueue.main.async { self?.onPasteText?(text) }
-            }
-        }
-    }
-}
 
 /// 剪贴板顶部提醒胶囊状态。
 enum ClipboardBannerState: Equatable {
@@ -96,15 +7,16 @@ enum ClipboardBannerState: Equatable {
     case readyPreview(item: ClipboardItem)
 }
 
-/// 剪贴板变更侦测器，兼顾 iOS 16+ 零弹窗体验、跨屏剪贴板接力与智能验证码提取。
-/// 当用户新复制内容、跨设备秒传或收到验证码时，顶栏自动切换为全宽剪贴板/验证码智能胶囊；
-/// 用户点击粘贴或关闭后，才标记当前 changeCount 与 pendingBannerItem 已处理并恢复常规顶栏。
+/// 剪贴板变更侦测器：
+/// - 当开启「允许完全访问」与「自动读取剪贴板预览」时，对每个新 `changeCount` 最多主动读取一次正文并直接展示完整预览与验证码；
+/// - 若用户关闭自动预览或在系统「允许粘贴」弹窗点拒绝，同一 `changeCount` 不再重复弹窗，优雅回退为「查看 / 粘贴」原生按钮（彻底告别第三方键盘扩展中 `UIPasteControl` 远程槽位渲染为空白蓝框的问题）。
 final class PasteboardMonitor {
     private(set) var bannerState: ClipboardBannerState = .hidden
     private var dismissedChangeCount: Int = -1
     private var activeChangeCount: Int = -1
     private var lastCheckedAt: CFTimeInterval = 0
     private var lastObservedChangeCount: Int = -1
+    private var lastProactiveReadChangeCount: Int = -1
 
     func refresh(
         settings: LingxiSettings,
@@ -183,33 +95,56 @@ final class PasteboardMonitor {
             return
         }
 
-        // 3.5 若 App Group / 跨屏接力已有待展示条目，直接展示零弹窗预览
-        if let pending = ClipboardStore.pendingBannerItem() {
+        // 3.5 若 App Group / 跨屏接力已有「电脑反向键盘」待展示条目，优先直接展示零弹窗预览
+        let pendingItem = ClipboardStore.pendingBannerItem()
+        if let pending = pendingItem, pending.isReverseKeyboard {
             activeChangeCount = currentCount
             bannerState = .readyPreview(item: pending)
             onChange(bannerState)
             return
         }
 
-        // 4. 仅在明确允许主动读取时才读取 pb.string；键盘冷启动/唤起默认走 Apple 零弹窗 detectPatterns + UIPasteControl，
-        // 彻底杜绝 iOS 16+ 每次打开键盘弹出「允许粘贴」系统弹窗阻塞焦点！
-        if allowProactiveStringRead && (settings.autoReadClipboardPreview || settings.smartOTPExtraction) {
-            if let text = pb.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // L1 安全防线：若剪贴板为身份证号、银行卡号、私钥或显式密码，立即屏蔽并跳过横幅提示
-                if ClipboardClassifier.isSensitiveContent(text) {
-                    dismissedChangeCount = currentCount
-                    ClipboardStore.markChangeCountHandled(currentCount)
-                    bannerState = .hidden
-                    onChange(.hidden)
-                    return
-                }
-                if let item = ClipboardStore.record(text, changeCount: nil) {
+        // 4. 开启「自动读取剪贴板预览」且拥有完全访问时，对每个新 changeCount 最多读取一次正文以直接显示预览与验证码；
+        // 放在普通 pendingItem 之前，避免用户未关闭上一条预览就复制新内容时仍残留旧预览。
+        // 若用户点了「不允许粘贴」(pb.string == nil)，同一 changeCount 绝不重复弹窗，平滑回退到「查看 / 粘贴」原生按钮。
+        let shouldRead = InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: currentCount,
+            lastAttemptedChangeCount: lastProactiveReadChangeCount,
+            hasFullAccess: allowProactiveStringRead,
+            isIncognito: settings.incognitoModeEnabled,
+            isSecureField: false,
+            autoReadPreviewEnabled: settings.autoReadClipboardPreview
+        )
+        if shouldRead {
+            lastProactiveReadChangeCount = currentCount
+            if let text = pb.string {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    // L1 安全防线：若剪贴板为身份证号、银行卡号、私钥、显式密码或配置交接口令，立即屏蔽并跳过横幅提示
+                    if ClipboardClassifier.isSensitiveContent(trimmed) {
+                        dismissedChangeCount = currentCount
+                        ClipboardStore.markChangeCountHandled(currentCount)
+                        bannerState = .hidden
+                        onChange(.hidden)
+                        return
+                    }
+                    let item = ClipboardStore.record(trimmed, changeCount: nil)
+                        ?? ClipboardItem(text: trimmed)
                     activeChangeCount = currentCount
                     bannerState = .readyPreview(item: item)
                     onChange(bannerState)
                     return
                 }
             }
+        }
+
+        // 4.5 若未主动读取新系统剪贴板，且 pending 不是上一条未关闭的旧系统复制，则展示跨屏接力/主 App 写入的待展示条目
+        let isFreshRelayPending = !(activeChangeCount >= 0 && currentCount != activeChangeCount)
+        if let pending = pendingItem, isFreshRelayPending, !shouldRead {
+            activeChangeCount = currentCount
+            bannerState = .readyPreview(item: pending)
+            onChange(bannerState)
+            return
         }
 
         let patterns: Set<UIPasteboard.DetectionPattern> = [.probableWebURL, .number, .probableWebSearch]
@@ -229,6 +164,35 @@ final class PasteboardMonitor {
                 onChange(state)
             }
         }
+    }
+
+    /// 用户主动点按「查看」后将剪贴板内容展开为完整顶栏预览（含验证码提取 / 净链 / 防诈雷达）。
+    /// 命中敏感规则时返回 nil 并自动收起横幅，避免敏感信息驻留顶栏。
+    @discardableResult
+    func revealPreview(_ rawText: String, settings: LingxiSettings) -> ClipboardItem? {
+        let count = UIPasteboard.general.changeCount
+        lastProactiveReadChangeCount = count
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            dismissCurrent()
+            return nil
+        }
+        if ConcealedPasteboard.isConcealed() || ClipboardClassifier.isSensitiveContent(trimmed) {
+            dismissedChangeCount = count
+            ClipboardStore.markChangeCountHandled(count)
+            activeChangeCount = -1
+            bannerState = .hidden
+            return nil
+        }
+        let item: ClipboardItem
+        if settings.incognitoModeEnabled {
+            item = ClipboardItem(text: trimmed)
+        } else {
+            item = ClipboardStore.record(trimmed, changeCount: nil) ?? ClipboardItem(text: trimmed)
+        }
+        activeChangeCount = count
+        bannerState = .readyPreview(item: item)
+        return item
     }
 
     func handleCapturedPaste(_ text: String, settings: LingxiSettings) -> (item: ClipboardItem?, shouldOfferOTPChoice: Bool) {

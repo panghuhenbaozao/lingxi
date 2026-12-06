@@ -37,6 +37,7 @@ final class TopToolbarView: UIView {
         case undoDelete
         case insertOTP(String)
         case pasteCaptured(String)
+        case previewClipboardFallback
         case directPasteFallback
         case askAIForClipboard(String)
         case clipboardIntentAI(ClipboardIntentAction, String)
@@ -120,8 +121,6 @@ final class TopToolbarView: UIView {
     // 剪贴板 / 短信验证码全栏独占接管胶囊（Full-Bar Takeover）
     private let bannerContainer = UIView()
     private let bannerStack = UIStackView()
-    private let pasteTargetView = PasteTargetView()
-    private var pasteControl: UIPasteControl?
     private var currentBannerState: ClipboardBannerState = .hidden
     private var lastBannerKey = ""
 
@@ -159,11 +158,6 @@ final class TopToolbarView: UIView {
     }
 
     private func setupViews() {
-        pasteTargetView.onPasteText = { [weak self] text in
-            self?.onCapturedPaste?(text)
-        }
-        addSubview(pasteTargetView)
-
         bottomHairline.isUserInteractionEnabled = false
         addSubview(bottomHairline)
 
@@ -629,7 +623,6 @@ final class TopToolbarView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 10, bounds.height > 10 else { return }
-        pasteTargetView.frame = CGRect(x: 2, y: 2, width: 4, height: 4)
         bottomHairline.frame = CGRect(x: 0, y: bounds.height - 0.5, width: bounds.width, height: 0.5)
 
         if hasComposingBar {
@@ -741,9 +734,6 @@ final class TopToolbarView: UIView {
         )
         bannerContainer.layer.cornerRadius = bannerH / 2
         bannerStack.frame = bannerContainer.bounds.insetBy(dx: 6, dy: 2)
-        if let pasteControl {
-            pasteControl.setNeedsLayout()
-        }
 
         wordActionContainer.frame = bounds
         wordActionScrollView.frame = wordActionContainer.bounds
@@ -1050,76 +1040,78 @@ final class TopToolbarView: UIView {
 
         switch currentBannerState {
         case .hidden:
-            pasteControl = nil
             bannerContainer.isHidden = true
             bannerContainer.alpha = 1.0
             bannerContainer.transform = .identity
 
         case .detectedNewContent(_, let isURL, let isNumber):
             bannerContainer.isHidden = false
-            // 严禁对包含 UIPasteControl 的祖先容器做 alpha=0 / scale 动画：
-            // Apple 远程安全槽 (_UISlotView) 校验祖先透明度与单位矩阵，非 1.0/非单位矩阵会导致按钮渲染为淡蓝空白直角块。
-            bannerContainer.layer.removeAllAnimations()
-            bannerContainer.alpha = 1.0
-            bannerContainer.transform = .identity
+            if wasHidden && !UIAccessibility.isReduceMotionEnabled {
+                bannerContainer.alpha = 0.0
+                bannerContainer.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
+                UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                    self.bannerContainer.alpha = 1.0
+                    self.bannerContainer.transform = .identity
+                }
+            } else {
+                bannerContainer.alpha = 1.0
+                bannerContainer.transform = .identity
+            }
 
             let badge = makeTagBadge(
                 icon: isURL ? "link" : (isNumber ? "number.square.fill" : "doc.on.clipboard.fill"),
-                text: isURL ? "新链接" : (isNumber ? "验证码/数字" : "刚复制"),
+                text: isURL ? "新链接" : (isNumber ? "验证码" : "刚复制"),
                 theme: theme
             )
+
+            // 彻底摒弃第三方键盘扩展中频繁渲染为空白蓝块的 UIPasteControl，改用清晰稳定的原生胶囊按钮：
+            // 点按提示文字或「查看」立即展开完整复制正文预览；点按「粘贴」直接上屏。
             let hintBtn = ActionClosureButton(type: .system)
-            let hintTitle = isURL ? "刚复制了链接" : (isNumber ? "刚复制了数字/验证码" : "刚复制了新内容")
+            let hintTitle: String
+            if hasFullAccess {
+                hintTitle = isURL ? "点按查看新链接" : (isNumber ? "点按查看数字/验证码" : "点按查看复制内容")
+            } else {
+                hintTitle = "开启「完全访问」后可预览"
+            }
             hintBtn.setTitle(hintTitle, for: .normal)
             hintBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
             hintBtn.titleLabel?.lineBreakMode = .byTruncatingTail
             hintBtn.contentHorizontalAlignment = .leading
-            hintBtn.setTitleColor(theme.keyText, for: .normal)
-            hintBtn.accessibilityLabel = "\(hintTitle)，点按直接粘贴"
+            hintBtn.setTitleColor(hasFullAccess ? theme.keyText : theme.keyHintText, for: .normal)
+            hintBtn.accessibilityLabel = hasFullAccess ? "\(hintTitle)，展开预览正文" : hintTitle
             hintBtn.setContentHuggingPriority(.defaultLow, for: .horizontal)
             hintBtn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             hintBtn.actionHandler = { [weak self] in
-                guard let self, self.hasFullAccess else { return }
-                self.onAction?(.directPasteFallback)
+                self?.onAction?(.previewClipboardFallback)
             }
-
-            // 用独立圆角胶囊容器包裹 UIPasteControl 并给予 ≥32pt 高度与 ≥76pt 宽度，
-            // 避免直接放入 frame 布局 UIStackView 或被压成 26pt 导致远程槽位绘制为空白直角块。
-            let pasteHost = UIView()
-            pasteHost.translatesAutoresizingMaskIntoConstraints = false
-            pasteHost.layer.cornerRadius = 16
-            pasteHost.layer.cornerCurve = .continuous
-            pasteHost.clipsToBounds = true
-            pasteHost.setContentHuggingPriority(.required, for: .horizontal)
-            pasteHost.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-            var cfg = UIPasteControl.Configuration()
-            cfg.displayMode = .iconAndLabel
-            cfg.cornerStyle = .capsule
-            cfg.baseBackgroundColor = theme.accentFill
-            cfg.baseForegroundColor = theme.accentText
-            let control = UIPasteControl(configuration: cfg)
-            control.target = pasteTargetView
-            control.translatesAutoresizingMaskIntoConstraints = false
-            control.accessibilityLabel = "免弹窗粘贴刚复制的内容"
-            pasteHost.addSubview(control)
-            NSLayoutConstraint.activate([
-                pasteHost.heightAnchor.constraint(equalToConstant: 32),
-                pasteHost.widthAnchor.constraint(greaterThanOrEqualToConstant: 78),
-                control.leadingAnchor.constraint(equalTo: pasteHost.leadingAnchor),
-                control.trailingAnchor.constraint(equalTo: pasteHost.trailingAnchor),
-                control.topAnchor.constraint(equalTo: pasteHost.topAnchor),
-                control.bottomAnchor.constraint(equalTo: pasteHost.bottomAnchor)
-            ])
-            self.pasteControl = control
 
             bannerStack.addArrangedSubview(badge)
             bannerStack.addArrangedSubview(hintBtn)
-            bannerStack.addArrangedSubview(pasteHost)
+            if hasFullAccess {
+                let previewBtn = makeCapsuleButton(
+                    title: "查看",
+                    bg: theme.specialKeyFill,
+                    fg: theme.keyText
+                ) { [weak self] in
+                    self?.onAction?(.previewClipboardFallback)
+                }
+                previewBtn.accessibilityLabel = "读取并预览刚复制的内容"
+
+                let pasteBtn = makeCapsuleButton(
+                    title: "粘贴",
+                    bg: theme.accentFill,
+                    fg: theme.accentText
+                ) { [weak self] in
+                    self?.onAction?(.directPasteFallback)
+                }
+                pasteBtn.accessibilityLabel = "直接粘贴刚复制的内容"
+
+                bannerStack.addArrangedSubview(previewBtn)
+                bannerStack.addArrangedSubview(pasteBtn)
+            }
             bannerStack.addArrangedSubview(makeCloseButton(tint: theme.keyHintText))
 
         case .readyPreview(let item):
-            pasteControl = nil
             bannerContainer.isHidden = false
             if wasHidden && !UIAccessibility.isReduceMotionEnabled {
                 bannerContainer.alpha = 0.0

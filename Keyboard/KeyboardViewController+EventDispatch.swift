@@ -449,10 +449,53 @@ extension KeyboardViewController {
             insertFinalText(text, checkPairing: false, recordTypingStats: false)
             pasteMonitor.dismissCurrent()
             refreshToolbar()
+        case .previewClipboardFallback:
+            guard hasFullAccess else {
+                toolbarView.showTransientNotice("请在系统设置开启「允许完全访问」以查看剪贴板")
+                return
+            }
+            if ConcealedPasteboard.isConcealed() {
+                pasteMonitor.dismissCurrent()
+                refreshToolbar()
+                toolbarView.showTransientNotice("🔒 保险箱受保护内容，已跳过预览")
+                return
+            }
+            if let text = UIPasteboard.general.string {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix(SideloadConfigBridge.tokenPrefix) {
+                    switchToPanel(.quickSettings)
+                    importBridgeTokenAsync(trimmed, pasteboardChangeCount: UIPasteboard.general.changeCount)
+                    return
+                }
+                if trimmed.isEmpty {
+                    pasteMonitor.dismissCurrent()
+                    refreshToolbar()
+                    return
+                }
+                if pasteMonitor.revealPreview(text, settings: settings) != nil {
+                    refreshToolbar()
+                } else {
+                    refreshToolbar()
+                    toolbarView.showTransientNotice("🛡️ 含敏感证件/银行卡/密码，已拦截预览")
+                }
+            } else {
+                toolbarView.showTransientNotice("未获粘贴授权 · 可在设置→灵犀→从其他App粘贴设为允许")
+            }
         case .directPasteFallback:
-            if !ConcealedPasteboard.isConcealed(),
-               let text = UIPasteboard.general.string, !text.isEmpty {
+            guard hasFullAccess else {
+                toolbarView.showTransientNotice("请在系统设置开启「允许完全访问」")
+                return
+            }
+            if ConcealedPasteboard.isConcealed() {
+                pasteMonitor.dismissCurrent()
+                refreshToolbar()
+                toolbarView.showTransientNotice("🔒 保险箱受保护内容，请用系统长按粘贴")
+                return
+            }
+            if let text = UIPasteboard.general.string, !text.isEmpty {
                 handleCapturedPasteFromToolbar(text)
+            } else {
+                toolbarView.showTransientNotice("未获粘贴授权 · 请在系统弹窗点「允许粘贴」")
             }
         case .askAIForClipboard(let text):
             openAIPanel(preferredAction: .replyClipboard, explicitClipboard: text)

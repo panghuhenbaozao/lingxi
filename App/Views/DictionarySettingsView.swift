@@ -628,9 +628,11 @@ private struct SmartInputSettingsView: View {
             Section {
                 LXToggleRow("顶栏剪贴板快捷粘贴", subtitle: "复制内容后键盘顶栏出现一键粘贴", isOn: $appState.settings.clipboardBannerEnabled)
                 LXToggleRow("自动识别短信验证码", isOn: $appState.settings.smartOTPExtraction)
-                LXToggleRow("自动读取剪贴板预览", subtitle: "需要在系统弹窗里允许粘贴", isOn: $appState.settings.autoReadClipboardPreview)
+                LXToggleRow("自动读取剪贴板预览", subtitle: "打开键盘时直接显示刚复制的正文与验证码", isOn: $appState.settings.autoReadClipboardPreview)
             } header: {
                 Text("剪贴板")
+            } footer: {
+                Text("若不想每次弹出「允许粘贴」，可在 iPhone「设置 → 灵犀输入法 → 从其他 App 粘贴」中改为「允许」。关闭自动读取时，顶栏会显示「查看 / 粘贴」按钮，按需读取。")
             }
 
             Section {

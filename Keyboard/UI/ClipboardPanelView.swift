@@ -27,8 +27,7 @@ final class ClipboardPanelView: UIView {
 
     private let headerStack = UIStackView()
     private let subActionBar = UIView()
-    private let pasteTarget = PasteTargetView()
-    private var pasteNowControl: UIPasteControl?
+    private let readClipboardButton = ActionClosureButton(type: .system)
     private let mergeToggleButton = ActionClosureButton(type: .system)
     private let mergeCommitButton = ActionClosureButton(type: .system)
     private let clearUnpinnedButton = ActionClosureButton(type: .system)
@@ -56,21 +55,29 @@ final class ClipboardPanelView: UIView {
     }
 
     private func setupViews() {
-        pasteTarget.onPasteText = { [weak self] text in
-            // 保险箱复制的敏感内容与无痕模式均不写入剪贴板历史
-            if !ConcealedPasteboard.isConcealed() && !LingxiSettings.load().incognitoModeEnabled {
-                _ = ClipboardStore.record(text, changeCount: UIPasteboard.general.changeCount)
-            }
-            self?.reloadContent()
-        }
-        addSubview(pasteTarget)
-
         headerStack.axis = .horizontal
         headerStack.distribution = .fillEqually
         headerStack.spacing = 5
         addSubview(headerStack)
 
         addSubview(subActionBar)
+
+        let clipIcon = UIImage(
+            systemName: "doc.on.clipboard",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        )
+        readClipboardButton.setImage(clipIcon, for: .normal)
+        readClipboardButton.setTitle(" 读取剪贴板", for: .normal)
+        readClipboardButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        readClipboardButton.titleLabel?.adjustsFontSizeToFitWidth = true
+        readClipboardButton.titleLabel?.minimumScaleFactor = 0.8
+        readClipboardButton.layer.cornerRadius = 15
+        readClipboardButton.layer.cornerCurve = .continuous
+        readClipboardButton.accessibilityLabel = "读取当前系统剪贴板并加入记录"
+        readClipboardButton.actionHandler = { [weak self] in
+            self?.handleManualClipboardRead()
+        }
+        subActionBar.addSubview(readClipboardButton)
 
         mergeToggleButton.setTitle("拼段", for: .normal)
         mergeToggleButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -137,7 +144,6 @@ final class ClipboardPanelView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 10, bounds.height > 10 else { return }
-        pasteTarget.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
 
         let pad: CGFloat = 8
         headerStack.frame = CGRect(x: pad, y: 6, width: bounds.width - pad * 2, height: 30)
@@ -146,10 +152,7 @@ final class ClipboardPanelView: UIView {
         subActionBar.frame = CGRect(x: pad, y: subY, width: bounds.width - pad * 2, height: 34)
         backButton.frame = CGRect(x: subActionBar.bounds.width - 54, y: 2, width: 54, height: 30)
 
-        if let pasteNowControl {
-            pasteNowControl.frame = CGRect(x: 0, y: 1, width: 108, height: 32)
-            pasteNowControl.setNeedsLayout()
-        }
+        readClipboardButton.frame = CGRect(x: 0, y: 2, width: 108, height: 30)
         if isMergeMode {
             mergeToggleButton.frame = CGRect(x: 0, y: 2, width: 56, height: 30)
             mergeCommitButton.frame = CGRect(x: 62, y: 2, width: min(140, max(92, backButton.frame.minX - 68)), height: 30)
@@ -198,25 +201,38 @@ final class ClipboardPanelView: UIView {
         mergeCommitButton.layer.cornerRadius = 8
         mergeCommitButton.layer.cornerCurve = .continuous
 
-        rebuildPasteControl(theme: theme)
+        readClipboardButton.backgroundColor = theme.accentFill
+        readClipboardButton.tintColor = theme.accentText
+        readClipboardButton.setTitleColor(theme.accentText, for: .normal)
         rebuildHeader()
         reloadContent()
     }
 
-    private func rebuildPasteControl(theme: ResolvedTheme) {
-        pasteNowControl?.removeFromSuperview()
-        var cfg = UIPasteControl.Configuration()
-        cfg.displayMode = .iconAndLabel
-        cfg.cornerStyle = .capsule
-        cfg.baseBackgroundColor = theme.accentFill
-        cfg.baseForegroundColor = theme.accentText
-        let control = UIPasteControl(configuration: cfg)
-        control.target = pasteTarget
-        control.layer.cornerRadius = 16
-        control.layer.cornerCurve = .continuous
-        control.clipsToBounds = true
-        subActionBar.addSubview(control)
-        pasteNowControl = control
+    private func handleManualClipboardRead() {
+        if ConcealedPasteboard.isConcealed() {
+            readClipboardButton.setTitle(" 跳过保险箱", for: .normal)
+            return
+        }
+        guard let text = UIPasteboard.general.string else {
+            readClipboardButton.setTitle(" 未获授权", for: .normal)
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            readClipboardButton.setTitle(" 剪贴板为空", for: .normal)
+            return
+        }
+        if ClipboardClassifier.isSensitiveContent(trimmed) {
+            readClipboardButton.setTitle(" 已拦截敏感", for: .normal)
+            return
+        }
+        if LingxiSettings.load().incognitoModeEnabled {
+            readClipboardButton.setTitle(" 无痕不记录", for: .normal)
+            return
+        }
+        _ = ClipboardStore.record(trimmed, changeCount: UIPasteboard.general.changeCount)
+        readClipboardButton.setTitle(" 读取剪贴板", for: .normal)
+        reloadContent()
     }
 
     private static let draftTimeFormatter: DateFormatter = {
@@ -277,7 +293,8 @@ final class ClipboardPanelView: UIView {
         guard let theme else { return }
 
         let showHistoryControls = (currentTab == .history)
-        pasteNowControl?.isHidden = !showHistoryControls || isMergeMode
+        readClipboardButton.isHidden = !showHistoryControls || isMergeMode
+        readClipboardButton.setTitle(" 读取剪贴板", for: .normal)
         mergeToggleButton.isHidden = !showHistoryControls
         clearUnpinnedButton.isHidden = !showHistoryControls || isMergeMode
         mergeCommitButton.isHidden = !(showHistoryControls && isMergeMode)
@@ -294,7 +311,7 @@ final class ClipboardPanelView: UIView {
         case .history:
             let items = ClipboardStore.items()
             if items.isEmpty {
-                listStack.addArrangedSubview(makeEmptyLabel("暂无剪贴板记录\n点击左上角按钮可直接读取当前系统剪贴板（零弹窗）", theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("暂无剪贴板记录\n点左上角「读取剪贴板」即可导入当前复制内容；\n在系统设置将「从其他 App 粘贴」设为「允许」后可自动免弹窗预览", theme: theme))
             } else {
                 for item in items {
                     listStack.addArrangedSubview(makeClipboardRow(item: item, theme: theme))

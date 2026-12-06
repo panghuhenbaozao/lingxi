@@ -159,4 +159,24 @@ public enum InputStabilityGuard {
                 || beforeCursor.hasSuffix("\n")
         }
     }
+
+    /// 判断本次键盘刷新是否应主动读取 `UIPasteboard.general.string` 以在顶栏直接预览正文与验证码。
+    /// 同一 `changeCount` 最多尝试读取一次，避免用户在 iOS「允许粘贴」弹窗点拒绝后反复弹出打扰。
+    static func shouldProactivelyReadClipboardPreview(
+        changeCount: Int,
+        lastAttemptedChangeCount: Int,
+        hasFullAccess: Bool,
+        isIncognito: Bool,
+        isSecureField: Bool,
+        autoReadPreviewEnabled: Bool
+    ) -> Bool {
+        guard hasFullAccess,
+              !isIncognito,
+              !isSecureField,
+              autoReadPreviewEnabled,
+              changeCount >= 0 else {
+            return false
+        }
+        return changeCount != lastAttemptedChangeCount
+    }
 }

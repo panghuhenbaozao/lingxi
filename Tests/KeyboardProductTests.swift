@@ -271,4 +271,38 @@ final class KeyboardProductTests: XCTestCase {
             beforeCursor: "Hello ", settingEnabled: true, isSecureField: false, trait: .standard, policy: .words
         ))
     }
+
+    func testProactiveClipboardPreviewReadGuardIsOncePerChangeCountAndRespectsPrivacy() {
+        XCTAssertTrue(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 10, lastAttemptedChangeCount: -1,
+            hasFullAccess: true, isIncognito: false, isSecureField: false, autoReadPreviewEnabled: true
+        ))
+        // 同一 changeCount 拒绝后绝不重复弹窗
+        XCTAssertFalse(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 10, lastAttemptedChangeCount: 10,
+            hasFullAccess: true, isIncognito: false, isSecureField: false, autoReadPreviewEnabled: true
+        ))
+        // 新复制内容 changeCount 递增后恢复读取
+        XCTAssertTrue(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 11, lastAttemptedChangeCount: 10,
+            hasFullAccess: true, isIncognito: false, isSecureField: false, autoReadPreviewEnabled: true
+        ))
+        // 无完全访问 / 无痕 / 密码框 / 关闭自动预览均禁止主动读取
+        XCTAssertFalse(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 12, lastAttemptedChangeCount: 11,
+            hasFullAccess: false, isIncognito: false, isSecureField: false, autoReadPreviewEnabled: true
+        ))
+        XCTAssertFalse(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 12, lastAttemptedChangeCount: 11,
+            hasFullAccess: true, isIncognito: true, isSecureField: false, autoReadPreviewEnabled: true
+        ))
+        XCTAssertFalse(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 12, lastAttemptedChangeCount: 11,
+            hasFullAccess: true, isIncognito: false, isSecureField: true, autoReadPreviewEnabled: true
+        ))
+        XCTAssertFalse(InputStabilityGuard.shouldProactivelyReadClipboardPreview(
+            changeCount: 12, lastAttemptedChangeCount: 11,
+            hasFullAccess: true, isIncognito: false, isSecureField: false, autoReadPreviewEnabled: false
+        ))
+    }
 }
