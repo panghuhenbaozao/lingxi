@@ -1,4 +1,46 @@
 import Foundation
+import QuartzCore
+
+/// 退格重选记录（上屏后按 ⌫ 立刻撤销文本、恢复拼音，并同步回退 UserLexicon 误学记录）。
+struct SelectionUndoRecord: Equatable {
+    let committedText: String
+    let rawComposing: String
+    let prevLastCommittedWord: String?
+    let inTranslateBuffer: Bool
+    let learnRecord: UserLearnRecord?
+    let extraLearnRecord: UserLearnRecord?
+    let createdAt: TimeInterval
+
+    /// 退格重选仅在上屏后极短时间窗内有效（对齐微信/Gboard 手感），
+    /// 超时后按普通删除处理，避免用户正常删字时拼音被意外恢复回来。
+    static let validityWindow: TimeInterval = 6.0
+
+    init(
+        committedText: String,
+        rawComposing: String,
+        prevLastCommittedWord: String?,
+        inTranslateBuffer: Bool,
+        learnRecord: UserLearnRecord?,
+        extraLearnRecord: UserLearnRecord?,
+        createdAt: TimeInterval = CACurrentMediaTime()
+    ) {
+        self.committedText = committedText
+        self.rawComposing = rawComposing
+        self.prevLastCommittedWord = prevLastCommittedWord
+        self.inTranslateBuffer = inTranslateBuffer
+        self.learnRecord = learnRecord
+        self.extraLearnRecord = extraLearnRecord
+        self.createdAt = createdAt
+    }
+
+    func isExpired(at now: TimeInterval = CACurrentMediaTime()) -> Bool {
+        now - createdAt > Self.validityWindow
+    }
+
+    var isExpired: Bool {
+        isExpired()
+    }
+}
 
 /// 键盘后悔键的纯值类型状态机。正文仅保留在当前键盘进程内，绝不写入 App Group 或云同步。
 enum KeyboardUndoOperation: Equatable {
