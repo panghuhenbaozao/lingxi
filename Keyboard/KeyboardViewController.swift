@@ -107,7 +107,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         let v = ExpandedCandidatesView()
         v.apply(theme: resolvedTheme)
         v.applyCandidateFontSize(CGFloat(settings.candidateFontSize))
-        v.onSelectCandidate = { [weak self] idx in self?.selectCandidate(at: idx) }
+        v.onSelectCandidate = { [weak self] candidate, rank in self?.selectCandidate(candidate, rank: rank) }
         v.onLongPressCandidate = { [weak self] idx, _ in self?.handleLongPressCandidate(at: idx) }
         v.onSelectSyllable = { [weak self] sylIdx in
             guard let self else { return }
@@ -550,18 +550,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
               text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(SideloadConfigBridge.tokenPrefix) else {
             return false
         }
-        return importBridgeToken(text, pasteboardChangeCount: currentCount)
-    }
-
-    @discardableResult
-    private func importBridgeToken(_ text: String, pasteboardChangeCount: Int) -> Bool {
-        guard hasFullAccess else { return false }
-        engine?.releaseMemory()
-        let ok: Bool = autoreleasepool {
-            SideloadConfigBridge.importPairingToken(text)
-        }
-        finishBridgeTokenImport(ok: ok, pasteboardChangeCount: pasteboardChangeCount)
-        return ok
+        // 口令解码（LZFSE + 8 层 Codable + 词库 SQLite 写）很重，绝不在主线程同步执行：
+        // 统一交给异步导入，这里只表示「已找到口令并启动导入」，真正的结果由回调刷新。
+        importBridgeTokenAsync(text, pasteboardChangeCount: currentCount)
+        return true
     }
 
     func importBridgeTokenAsync(_ text: String, pasteboardChangeCount: Int) {
@@ -1112,6 +1104,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             }
             if needsRefresh {
                 refreshUI()
+                // 宿主特性触发的中英自动切换同样会改变数字行，高度必须同步重算。
+                updatePreferredHeight()
             }
         }
     }
@@ -1195,8 +1189,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     // MARK: - 事件绑定
 
     private func wireCallbacks() {
-        toolbarView.onSelectCandidate = { [weak self] idx in
-            self?.selectCandidate(at: idx)
+        toolbarView.onSelectCandidate = { [weak self] candidate, rank in
+            self?.selectCandidate(candidate, rank: rank)
         }
         toolbarView.onLongPressCandidate = { [weak self] idx, _ in
             self?.handleLongPressCandidate(at: idx)

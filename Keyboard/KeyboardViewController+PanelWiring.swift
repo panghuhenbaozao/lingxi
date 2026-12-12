@@ -156,12 +156,17 @@ extension KeyboardViewController {
             self.insertDirectlyIntoHost(text)
             self.switchToPanel(.letters)
         }
-        panel.onReplaceBeforeCursor = { [weak self] deleteCount, replacement in
+        panel.onReplaceBeforeCursor = { [weak self] expectedSource, replacement in
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
             self.exitTransientAIAndTranslateModes()
             let currentBefore = self.textDocumentProxy.documentContextBeforeInput ?? ""
-            let safeDelete = min(max(0, deleteCount), currentBefore.count)
+            // 必须先校验宿主文本确实以「口述原文」结尾，再决定删几个字符。
+            // 否则用户移动过光标、或输入框里有选中文本时，盲删会删掉用户根本没说的内容。
+            let safeDelete = InputStabilityGuard.safeEnglishReplacementDeleteLength(
+                expectedPrefix: expectedSource,
+                documentBeforeInput: currentBefore
+            )
             self.performEdit {
                 for _ in 0..<safeDelete {
                     self.textDocumentProxy.deleteBackward()

@@ -11,7 +11,9 @@ import UIKit
 ///   4. 任何权限不足或系统限制均即时给出明确原因与一键「全屏同传」「✨ 译框内听写」兜底，绝不静默没反应！
 final class VoiceInputPanelView: UIView {
     var onInsertText: ((String) -> Void)?
-    var onReplaceBeforeCursor: ((Int, String) -> Void)?
+    /// 用译文原地替换光标前的口述原文。第一个参数是**期望被替换掉的原文**，
+    /// 控制器必须按它校验宿主文本，匹配才删，避免光标移动或有选中文本时删错字符。
+    var onReplaceBeforeCursor: ((String, String) -> Void)?
     var onFetchHostInputContext: (() -> String)?
     var onWarmUpHostVoiceEngine: ((@escaping (Bool) -> Void) -> Void)?
     var onOpenFullVoiceWorkbench: ((VoiceTranslateMode, @escaping (Bool) -> Void) -> Void)?
@@ -38,6 +40,8 @@ final class VoiceInputPanelView: UIView {
     private var transcriptText = ""
     private var translatedText = ""
     private var pendingReplaceCount = 0
+    /// 与 `pendingReplaceCount` 对应的期望原文（供控制器校验后再删，避免盲删错字符）
+    private var pendingReplaceSource: String?
     private var statusMessage = "点击左下「🎙️ 开始说话」，直接在键盘内实时语音转换"
 
     // Tier 1: 键盘内免跳转 WKWebView 麦克风 + SFSpeechAudioBufferRecognitionRequest（零 AVAudioEngine，彻底绕过 561017449）
@@ -953,6 +957,7 @@ final class VoiceInputPanelView: UIView {
         transcriptText = source
         translatedText = ""
         pendingReplaceCount = replaceLen
+        pendingReplaceSource = source
         lastTranslatedSourceSnapshot = ""
         statusMessage = "✨ 正在将刚说的话转为「\(mode.targetLanguageLabel)」…"
         refreshDisplays()
@@ -1048,6 +1053,7 @@ final class VoiceInputPanelView: UIView {
             source = host
             transcriptText = host
             pendingReplaceCount = host.count
+            pendingReplaceSource = host
         }
         let report = VoiceTranscriptCleaner.clean(source)
         translatedText = report.cleaned
@@ -1093,9 +1099,10 @@ final class VoiceInputPanelView: UIView {
         guard !out.isEmpty else { return }
         stopAllRecording(runFinalTranslate: false)
         if pendingReplaceCount > 0, let replace = onReplaceBeforeCursor {
-            let count = pendingReplaceCount
+            let expectedSource = pendingReplaceSource ?? ""
             pendingReplaceCount = 0
-            replace(count, out)
+            pendingReplaceSource = nil
+            replace(expectedSource, out)
         } else {
             onInsertText?(out)
         }

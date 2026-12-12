@@ -102,7 +102,8 @@ extension AIAssistantPanelView {
             copyCardBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
             copyCardBtn.actionHandler = { [weak copyCardBtn] in
                 UIPasteboard.general.string = item.output
-                _ = ClipboardStore.record(item.output)
+                // 传 changeCount：否则本次复制会立刻触发顶栏粘贴横幅，用户刚复制的内容自己弹自己。
+                _ = ClipboardStore.record(item.output, changeCount: UIPasteboard.general.changeCount)
                 copyCardBtn?.setTitle("✓已复制", for: .normal)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                     copyCardBtn?.setTitle("复制", for: .normal)

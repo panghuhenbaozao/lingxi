@@ -61,7 +61,7 @@ final class TopToolbarView: UIView {
     }
 
     var onAction: ((Action) -> Void)?
-    var onSelectCandidate: ((Int) -> Void)?
+    var onSelectCandidate: ((candidate: PinyinCandidate, rank: Int) -> Void)?
     var onLongPressCandidate: ((Int, UIView) -> Void)?
     var onToggleExpandCandidates: (() -> Void)?
 
@@ -177,8 +177,8 @@ final class TopToolbarView: UIView {
         composingScrollView.addSubview(composingChipContainer)
 
         candidateBar.isHidden = true
-        candidateBar.onSelectCandidate = { [weak self] idx in
-            self?.onSelectCandidate?(idx)
+        candidateBar.onSelectCandidate = { [weak self] candidate, rank in
+            self?.onSelectCandidate?(candidate: candidate, rank: rank)
         }
         candidateBar.onLongPressCandidate = { [weak self] idx, view in
             self?.onLongPressCandidate?(idx, view)

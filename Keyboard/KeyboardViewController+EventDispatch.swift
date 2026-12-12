@@ -28,6 +28,9 @@ extension KeyboardViewController {
                 shiftState = .shifted
                 clearAllComposing()
                 refreshUI()
+                // 中英切换会改变数字行（T9 下中文隐藏、英文显示），高度必须同步重算，
+                // 否则键盘高度会偏差 34pt 直到下一次事件。
+                updatePreferredHeight()
             } else {
                 shiftState = (shiftState == .lowercase) ? .shifted : .lowercase
                 refreshCanvas()
@@ -39,6 +42,7 @@ extension KeyboardViewController {
             shiftState = (shiftState == .capsLocked) ? .lowercase : .capsLocked
             clearAllComposing()
             refreshUI()
+            updatePreferredHeight()
 
         case .backspaceTap:
             feedback.triggerKeyFeedback(tone: .delete, settings: settings, hasFullAccess: hasFullAccess)

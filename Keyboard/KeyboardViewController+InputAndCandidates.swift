@@ -851,18 +851,24 @@ extension KeyboardViewController {
         }
     }
 
-    func selectCandidate(at index: Int) {
+    /// 提交用户点到的候选词。
+    ///
+    /// 提交前若异步候选计算仍在进行，会同步重算候选（`ensureCandidatesFreshBeforeCommit`），
+    /// 而重算会改变 `currentCandidates` 的内容与顺序。因此必须在刷新**之前**就把用户点到的
+    /// 候选本身（而不是下标）固定下来，再按这份快照提交 —— 否则用旧下标去索引刷新后的新列表，
+    /// 上屏的会是用户并没有看到的那个词。
+    func selectCandidate(_ picked: PinyinCandidate, rank: Int) {
         if candidateComputeTask != nil && !rawComposing.isEmpty {
             ensureCandidatesFreshBeforeCommit()
         }
-        guard currentCandidates.indices.contains(index) else { return }
         markUserKeystroke()
         lastSpaceTapTime = 0
         // 选词反馈：一次按键级震动 + 一声音效即可，不再叠加 triggerCursorTick（双震会粘连）。
         feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
         feedback.triggerCursorSound(settings: settings)
         clearUndoBuffer()
-        let cand = currentCandidates[index]
+        // 固定用户点到的那个候选，后续刷新与提交都以它为准。
+        let cand = picked
         if rawComposing.count >= 2 && VModeToolEngine.isPasswordQuery(String(rawComposing.dropFirst())) {
             skipNextDraftCapture = true
         }
@@ -954,7 +960,7 @@ extension KeyboardViewController {
             }
         }
 
-        commitCandidate(cand, candidateRank: index)
+        commitCandidate(cand, candidateRank: rank)
     }
 
     func commitCandidate(_ cand: PinyinCandidate, candidateRank: Int? = 0) {

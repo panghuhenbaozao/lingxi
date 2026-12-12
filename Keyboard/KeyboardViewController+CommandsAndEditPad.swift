@@ -20,7 +20,8 @@ extension KeyboardViewController {
                 ?? ClipboardStore.items().first?.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if let pasted, !pasted.isEmpty {
                 commitRawIfNeeded()
-                insertFinalText(pasted, checkPairing: false)
+                // 划动粘贴进来的是剪贴板内容，不是手打：不计入当前输入方案的手打字数与最快一分钟。
+                insertFinalText(pasted, checkPairing: false, recordTypingStats: false)
                 refreshUI()
             }
         case .undo:
