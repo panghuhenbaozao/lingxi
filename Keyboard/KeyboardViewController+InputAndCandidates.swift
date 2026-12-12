@@ -486,7 +486,7 @@ extension KeyboardViewController {
         recomputeCandidates(allowWubiAutoCommit: false, forceSynchronous: true)
     }
 
-    private func invalidateEngineAndCandidateCaches() {
+    func invalidateEngineAndCandidateCaches() {
         engine?.invalidateCache()
         if let candidateService {
             Task { await candidateService.invalidateCache() }
