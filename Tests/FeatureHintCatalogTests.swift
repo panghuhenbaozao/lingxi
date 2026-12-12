@@ -90,8 +90,9 @@ final class FeatureHintCatalogTests: XCTestCase {
 
         for hint in FeatureHintCatalog.defaultHints {
             for word in hint.text.split(separator: " ") where word.hasPrefix("/") {
-                XCTAssertTrue(offlineTokens.contains(String(word)),
-                              "「\(hint.id)」介绍了 \(word)，但它不是离线宏——会把用户引到需要密钥的功能上")
+                let token = "/" + word.dropFirst().prefix(while: { $0.isASCII && ($0.isLetter || $0.isNumber) })
+                XCTAssertTrue(offlineTokens.contains(token),
+                              "「\(hint.id)」介绍了 \(token)，但它不是离线宏——会把用户引到需要密钥的功能上")
             }
         }
     }

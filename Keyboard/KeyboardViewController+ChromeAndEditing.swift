@@ -389,7 +389,7 @@ extension KeyboardViewController {
         if idx < 0 {
             // 光标前全是空白，一次性删掉这段空白
             let count = chars.count
-            setUndoBuffer(text: before, deletedCount: count, title: "恢复删除")
+            setUndoBuffer(text: before, title: "恢复删除", deletedCount: count)
             performEdit {
                 for _ in 0..<count { self.textDocumentProxy.deleteBackward() }
             }
@@ -428,7 +428,7 @@ extension KeyboardViewController {
         guard deleteCount > 0 else { return }
         let deleted = String(chars[(chars.count - deleteCount)..<chars.count])
         // 必须在 performEdit 之前记录：deleteBackward 是异步 XPC，此刻正文仍是删除前的状态。
-        setUndoBuffer(text: deleted, deletedCount: deleteCount, title: "恢复删除")
+        setUndoBuffer(text: deleted, title: "恢复删除", deletedCount: deleteCount)
         performEdit {
             for _ in 0..<deleteCount { self.textDocumentProxy.deleteBackward() }
         }

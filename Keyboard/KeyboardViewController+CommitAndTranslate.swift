@@ -668,7 +668,11 @@ extension KeyboardViewController {
         refreshToolbar()
     }
 
-    func setInsertionUndo(_ inserted: String, title: String = "撤销插入") {
+    func setInsertionUndo(
+        _ inserted: String,
+        title: String = "撤销插入",
+        selectionUndo: SelectionUndoRecord? = nil
+    ) {
         guard !inserted.isEmpty, !settings.incognitoModeEnabled, !isSecureField else { return }
         // 调用方在 performEdit 之后调用：hostSnapshot 已同步推进到插入后的状态，直接取用即可。
         // 快照不可用时退化为「插入前文本 + inserted」的本地推算。
@@ -684,6 +688,7 @@ extension KeyboardViewController {
             currentText: inserted,
             title: title,
             createdAt: CACurrentMediaTime(),
+            selectionUndo: selectionUndo,
             documentBeforeAfterEdit: afterEdit
         ))
         armUndoHideTimer()
@@ -726,12 +731,13 @@ extension KeyboardViewController {
                   documentBeforeInput: textDocumentProxy.documentContextBeforeInput,
                   now: CACurrentMediaTime()
               ) else {
-            // popValid 失败时已自行清空历史；这里负责停表、收起按钮并解释原因。
+            // 必须在 removeAll() 清零标记前读取 wasLastPopRejected
+            let wasRejected = undoHistory.wasLastPopRejected
             undoHistory.removeAll()
             undoHideTimer?.invalidate()
             undoHideTimer = nil
             refreshToolbar()
-            if undoHistory.wasLastPopRejected {
+            if wasRejected {
                 toolbarView.showTransientNotice("内容已变化，为避免误删，已取消撤销")
             }
             return
@@ -739,8 +745,6 @@ extension KeyboardViewController {
         undoHideTimer?.invalidate()
         undoHideTimer = nil
         lastSelectionUndo = nil
-        let deletedOriginalText = undo.operation == .replaceText ? undo.originalText : ""
-        let hostBeforeUndo = textDocumentProxy.documentContextBeforeInput
         switch undo.operation {
         case .restoreComposing:
             if isTranslateMode {

@@ -159,7 +159,7 @@ extension KeyboardViewController {
                 if !isSecureField {
                     _ = ClipboardStore.record(sel, changeCount: hasFullAccess ? UIPasteboard.general.changeCount : nil)
                 }
-                setUndoBuffer(text: sel, deletedCount: sel.count, title: "恢复剪切内容")
+                setUndoBuffer(text: sel, title: "恢复剪切内容", deletedCount: sel.count)
                 performEdit { self.textDocumentProxy.deleteBackward() }
             }
         case .paste:

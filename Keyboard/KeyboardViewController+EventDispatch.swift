@@ -574,8 +574,8 @@ extension KeyboardViewController {
                         // 宿主正文被清空：这是纯删除，原文可原样恢复。
                         setUndoBuffer(
                             text: originalFull.isEmpty ? match.command : originalFull,
-                            deletedCount: match.fullMatchCount,
-                            title: "恢复已清空内容"
+                            title: "恢复已清空内容",
+                            deletedCount: match.fullMatchCount
                         )
                         KeyboardVibrator.shared.mediumTap()
                         performEdit {

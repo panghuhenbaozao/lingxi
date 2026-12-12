@@ -417,7 +417,7 @@ extension KeyboardViewController {
         }
         let deleted = String(deletedReversed.reversed())
         TypingStatsStore.shared.recordDelete(count: count, context: typingStatsContext())
-        setUndoBuffer(text: deleted, deletedCount: count, title: "恢复删除")
+        setUndoBuffer(text: deleted, title: "恢复删除", deletedCount: count)
         performEdit {
             for _ in 0..<count {
                 self.textDocumentProxy.deleteBackward()
@@ -1054,6 +1054,7 @@ extension KeyboardViewController {
             rawComposing = ""
             lockedT9Syllables.removeAll()
             t9LeftSyllables.removeAll()
+            let wasCorrected = (currentCorrectedHint != nil)
             currentTokens = []
             currentCorrectedHint = nil
             wubiEmptyCode = false
@@ -1074,16 +1075,22 @@ extension KeyboardViewController {
             }
             pendingPhraseSegments.removeAll()
             if !prevRaw.isEmpty && aiPromptDraft == nil {
-                let restoredBefore = replacingMarkedLen > 0
-                    ? String((beforeSnapshot ?? "").dropLast(replacingMarkedLen))
-                    : beforeSnapshot
-                setUndoBuffer(
-                    text: restoredBefore ?? "",
-                    currentText: actualInserted,
-                    wasComposing: false,
-                    title: currentCorrectedHint == nil ? "撤销选词" : "撤销纠错",
-                    selectionUndo: lastSelectionUndo
+                let selectionRecord = SelectionUndoRecord(
+                    committedText: actualInserted,
+                    rawComposing: prevRaw,
+                    prevLastCommittedWord: prevWord,
+                    inTranslateBuffer: wasInTranslate,
+                    learnRecord: learnedRecord,
+                    extraLearnRecord: combinedLearnRecord
                 )
+                lastSelectionUndo = selectionRecord
+                if !wasInTranslate && !actualInserted.isEmpty {
+                    setInsertionUndo(
+                        actualInserted,
+                        title: wasCorrected ? "撤销纠错" : "撤销选词",
+                        selectionUndo: selectionRecord
+                    )
+                }
             } else {
                 lastSelectionUndo = nil
             }
@@ -1093,7 +1100,6 @@ extension KeyboardViewController {
 
     func commitRawIfNeeded() {
         guard !rawComposing.isEmpty else { return }
-        let beforeSnapshot = hostSnapshot.isValid ? hostSnapshot.beforeInput : textDocumentProxy.documentContextBeforeInput
         let clean = rawComposing.replacingOccurrences(of: "'", with: "")
         let willInsertToHost = !clean.isEmpty && aiPromptDraft == nil && !isTranslateMode
         let replacingMarkedLen = (willInsertToHost && hasActiveMarkedText) ? activeMarkedTextLength : 0
