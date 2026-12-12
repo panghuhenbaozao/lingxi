@@ -1,0 +1,99 @@
+name: Engine Eval Baseline
+
+# 独立的引擎评测流水线：在 macOS runner 上用真实 Swift PinyinEngine 跑评测，
+# 产出权威基线数字并上传 artifact，与已提交基线对比，指标退化则标红。
+# 不影响 build-ipa.yml 的现有构建/测试 job。
+
+on:
+  push:
+    branches: [ main, master, 'feat/**' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  engine-eval:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Structural Guardrails
+        run: python3 Tools/ci_guardrails.py
+
+      - name: Install Python eval dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pypinyin opencc-python-reimplemented
+
+      - name: Build eval corpus and input strings
+        run: |
+          python3 Tools/eval/build_corpus.py
+          python3 Tools/eval/gen_inputs.py
+          test -f Tools/eval/out/inputs.tsv
+          echo "inputs rows: $(grep -vc '^#' Tools/eval/out/inputs.tsv)"
+
+      - name: Diagnose sys_bigrams language model
+        run: python3 Tools/eval/bigram_diagnose.py
+
+      - name: Select Xcode & Install XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -version
+
+      - name: Run Swift engine eval sweep
+        env:
+          LINGXI_EVAL_FULL: "1"
+          LINGXI_EVAL_OUT: ${{ github.workspace }}/build/eval-out
+        run: |
+          set -o pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "import sys,json; devs=[d for k,v in json.load(sys.stdin)['devices'].items() if 'iOS' in k for d in v if 'iPhone' in d.get('name','') and d.get('isAvailable')]; print(devs[0]['udid'] if devs else '')")
+          if [ -n "$SIM_ID" ]; then
+            DEST="platform=iOS Simulator,id=$SIM_ID"
+          else
+            DEST="generic/platform=iOS Simulator"
+          fi
+          echo "Using Simulator Destination: $DEST"
+          rm -rf build-eval/LingxiTests.xcresult
+          if ! xcodebuild test \
+            -project Lingxi.xcodeproj \
+            -scheme Lingxi \
+            -configuration Debug \
+            -destination "$DEST" \
+            -derivedDataPath build-eval \
+            -only-testing:LingxiTests/EngineEvalTests/testEngineEvalBaselineSweep \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee eval-test.log; then
+            ERR_SUMMARY=$(grep -iE "(error:|failed|TEST FAILED)" eval-test.log | head -n 12 | tr '\r\n' ' | ' | cut -c1-1200 || true)
+            echo "::error::EVAL_TEST_ERRORS: ${ERR_SUMMARY}"
+            exit 1
+          fi
+          test -f build/eval-out/metrics_swift.json
+          test -f build/eval-out/metrics_swift.md
+
+      - name: Compare against committed baseline
+        run: python3 Tools/eval/compare_baseline.py \
+          --current build/eval-out/metrics_swift.json \
+          --baseline EvalCorpus/eval_baseline.json
+
+      - name: Upload eval results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lingxi-engine-eval
+          path: |
+            build/eval-out/metrics_swift.json
+            build/eval-out/metrics_swift.md
+            Tools/eval/out/bigram_diagnose.json
+            Tools/eval/out/bigram_diagnose.md
+          if-no-files-found: ignore
+          retention-days: 30

@@ -1,0 +1,41 @@
+{
+  "source": "Tatoeba cmn (https://tatoeba.org), CC BY 2.0 FR",
+  "raw_file": "EvalCorpus/_raw/cmn_sentences.tsv.bz2",
+  "raw_sha256": "688ad4e0a171731b99737b488757173a41bef495561b3db906c114aba673ccfc",
+  "license": "CC BY 2.0 FR (https://creativecommons.org/licenses/by/2.0/fr/)",
+  "categories": {
+    "chat": {
+      "zh": "聊天口语",
+      "count": 2000
+    },
+    "work": {
+      "zh": "工作",
+      "count": 700
+    },
+    "news": {
+      "zh": "新闻",
+      "count": 700
+    },
+    "tech": {
+      "zh": "技术",
+      "count": 700
+    }
+  },
+  "total": 4100,
+  "length_buckets": {
+    "short": [
+      2,
+      6
+    ],
+    "mid": [
+      7,
+      15
+    ],
+    "long": [
+      16,
+      60
+    ]
+  },
+  "name_fraction_cap": 0.05,
+  "generated_by": "Tools/eval/build_corpus.py"
+}
