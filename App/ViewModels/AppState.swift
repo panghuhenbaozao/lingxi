@@ -213,6 +213,15 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.refreshDeferredStores()
             self.runLocalAutopilotIfNeeded(force: false)
+            // 上次改密码/轮换密钥中途失败或被杀掉进程：后台续跑，避免云端数据永久失联。
+            // 续跑失败会保留轮换状态与旧密钥，下次启动再试，并向用户展示原因。
+            do {
+                if await CloudBackendClient.shared.resumeRotationIfNeeded() != nil {
+                    self.refreshAll()
+                }
+            } catch {
+                self.globalErrorMessage = error.localizedDescription
+            }
         }
     }
 

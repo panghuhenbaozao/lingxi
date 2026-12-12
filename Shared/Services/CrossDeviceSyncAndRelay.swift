@@ -231,19 +231,27 @@ public struct ClipboardRelayConfig: Codable, Equatable {
 public final class ClipboardRelayService {
     public static let shared = ClipboardRelayService()
 
-    private let session: URLSession
-    private let sseSession: URLSession
+    private let sessionConfiguration: URLSessionConfiguration
+    private let sseSessionConfiguration: URLSessionConfiguration
+    /// 出网会话一律由 `NetworkSessionGate` 提供（唯一 URLSession 工厂 + 无痕/未授权 fail-closed）。
+    /// 未授权时为 nil，调用点必须放弃本次出网，而不是绕过闸门自建会话。
+    private var session: URLSession? {
+        NetworkSessionGate.makeSession(category: .relay, configuration: sessionConfiguration)
+    }
+    private var sseSession: URLSession? {
+        NetworkSessionGate.makeSession(category: .relay, configuration: sseSessionConfiguration)
+    }
 
     public init(timeout: TimeInterval = 10) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = timeout + 5
-        self.session = URLSession(configuration: cfg)
+        self.sessionConfiguration = cfg
 
         let sseCfg = URLSessionConfiguration.ephemeral
         sseCfg.timeoutIntervalForRequest = 35
         sseCfg.timeoutIntervalForResource = 90
-        self.sseSession = URLSession(configuration: sseCfg)
+        self.sseSessionConfiguration = sseCfg
     }
 
     /// 生成随机 6 位数字跨屏匹配码
@@ -301,7 +309,10 @@ public final class ClipboardRelayService {
             "senderDevice": senderDevice
         ])
 
-        NetworkAuditTracker.record(.relay)
+        guard let session = session else {
+            // 闸门拒绝（无痕/未授权）：放弃本次出网，绝不自建会话绕过。
+            throw CloudBackendError.badRequest(NetworkGateError.denied(.relay).message)
+        }
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("跨屏秒传失败，请检查后端连接")
@@ -334,6 +345,10 @@ public final class ClipboardRelayService {
         guard let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: baseURL + "/api/v1/relay/clipboard?code=\(encoded)") else {
             throw CloudBackendError.invalidURL
+        }
+        guard let session = session else {
+            // 闸门拒绝（无痕/未授权）：放弃本次出网，绝不自建会话绕过。
+            throw CloudBackendError.badRequest(NetworkGateError.denied(.relay).message)
         }
         let (data, resp) = try await session.data(from: url)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -373,7 +388,6 @@ public final class ClipboardRelayService {
         onUpdate: @escaping @MainActor ([RelayedClipboardItem]) -> Void
     ) -> Task<Void, Never> {
         let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        let streamSession = self.sseSession
         return Task {
             while !Task.isCancelled && Self.isValidPairCode(code) {
                 let baseURL = CloudBackendConfig.load().normalizedBaseURL
@@ -385,7 +399,8 @@ public final class ClipboardRelayService {
                 req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 req.timeoutInterval = 30
                 do {
-                    NetworkAuditTracker.record(.relay)
+                    // 每轮重新取会话：无痕/未授权时闸门会拒绝，立即停流而不是自建会话绕过。
+                    guard let streamSession = self.sseSession else { return }
                     let (bytes, resp) = try await streamSession.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -885,12 +900,16 @@ public struct CommunityLexiconPack: Codable, Equatable, Identifiable {
 public final class CommunityLexiconService {
     public static let shared = CommunityLexiconService()
     private static let subscribedFileName = "lingxi_community_subscriptions.json"
-    private let remoteSession: URLSession = {
+    private let remoteSessionConfiguration: URLSessionConfiguration = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
-        return URLSession(configuration: cfg)
+        return cfg
     }()
+    /// 出网会话一律由 `NetworkSessionGate` 提供（唯一 URLSession 工厂 + 无痕/未授权 fail-closed）。
+    private var remoteSession: URLSession? {
+        NetworkSessionGate.makeSession(category: .cloudSync, configuration: remoteSessionConfiguration)
+    }
     private static let customPacksFileName = "lingxi_community_custom_packs.json"
     private static let remotePacksFileName = "lingxi_community_remote_packs.json"
     private static let canonicalIDAliases: [String: String] = [
@@ -1074,7 +1093,7 @@ public final class CommunityLexiconService {
             if let rawURL = pack.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
                rawURL.lowercased().hasPrefix("https://"),
                let url = URL(string: rawURL),
-               let (data, resp) = try? await remoteSession.data(from: url),
+               let (data, resp) = try? await remoteSession?.data(from: url),
                let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                data.count <= 2 * 1024 * 1024,
                let text = String(data: data, encoding: .utf8),
@@ -1102,7 +1121,11 @@ public final class CommunityLexiconService {
         guard let url = URL(string: baseURL + "/api/v1/community/packs") else {
             throw CloudBackendError.invalidURL
         }
-        let (data, resp) = try await remoteSession.data(from: url)
+        guard let session = remoteSession else {
+            // 闸门拒绝（无痕/未授权）：放弃本次出网，绝不自建会话绕过。
+            throw CloudBackendError.badRequest(NetworkGateError.denied(.cloudSync).message)
+        }
+        let (data, resp) = try await session.data(from: url)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("拉取社区词典仓失败")
         }

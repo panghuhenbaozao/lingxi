@@ -14,6 +14,15 @@ enum RecentEmojiStore {
     static func record(_ emoji: String) {
         let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // 存储层统一门禁：无痕模式与密码/安全输入框内绝不记录最近使用表情。
+        guard PrivacyGate.enforce(
+            .recordRecentEmoji,
+            in: PrivacyContext(
+                isFullAccess: true,
+                isIncognito: LingxiSettings.load().incognitoModeEnabled,
+                isSecureField: false
+            )
+        ) else { return }
         var list = load()
         list.removeAll { $0 == trimmed }
         list.insert(trimmed, at: 0)

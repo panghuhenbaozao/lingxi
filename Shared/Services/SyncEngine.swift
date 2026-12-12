@@ -312,6 +312,18 @@ public struct SyncRunReport: Equatable {
     public let pulled: Int
     public let applied: Int
     public let conflicts: Int
+    /// 拉取过程中无法用当前密钥解密、被跳过的远端记录条数。
+    /// > 0 表示服务端存在本机读不懂的密文（密钥轮换中途、密文被篡改、或跨账号串号），
+    /// 对应的游标没有被推进，用户必须看到这条错误而不是「同步完成」。
+    public let undecryptable: Int
+
+    public init(pushed: Int, pulled: Int, applied: Int, conflicts: Int, undecryptable: Int = 0) {
+        self.pushed = pushed
+        self.pulled = pulled
+        self.applied = applied
+        self.conflicts = conflicts
+        self.undecryptable = undecryptable
+    }
 }
 
 /// 同步编排器：依赖全部来自 M1/M2 的协议与地基，M3 只替换 SyncService 实现。
@@ -348,7 +360,8 @@ public final class SyncEngine {
                 .init(namespace: .keymap, fileName: "lingxi_custom_keymap.json"),
                 .init(namespace: .styleDNA, fileName: "lingxi_style_dna.json"),
                 .init(namespace: .writingLibrary, fileName: WritingLibrary.fileName),
-                .init(namespace: .fillCards, fileName: "personal_fill_cards.json")
+                .init(namespace: .fillCards, fileName: "personal_fill_cards.json"),
+                .init(namespace: .touchCalibration, fileName: TouchOffsetCalibrator.fileName)
             ]),
             TypingStatsSyncSource(),
             AIUsageSyncSource(),
@@ -384,6 +397,7 @@ public final class SyncEngine {
         var namespaces = Set(source.watchedNamespaces.map { $0.rawValue })
         namespaces.formUnion(ledger.records.keys.map { String($0.split(separator: "/")[0]) })
         let maxPagesPerNamespace = 500
+        var undecryptableTotal = 0
         for entry in namespaces.sorted() {
             let ns = SyncNamespace(rawValue: entry)
             var cursor = ledger.cursors[entry] ?? 0
@@ -391,6 +405,7 @@ public final class SyncEngine {
             while pagesFetched < maxPagesPerNamespace {
                 let page = try await sync.pull(namespace: ns, since: cursor)
                 pagesFetched += 1
+                undecryptableTotal += page.undecryptable
                 pulled.append(contentsOf: page.changes)
                 let advanced = page.nextCursor > cursor
                 if advanced {
@@ -422,7 +437,8 @@ public final class SyncEngine {
             pushed: localChanges.count,
             pulled: pulled.count,
             applied: applied,
-            conflicts: conflictCount
+            conflicts: conflictCount,
+            undecryptable: undecryptableTotal
         )
     }
 }

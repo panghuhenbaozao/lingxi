@@ -19,9 +19,12 @@ final class PrivacyGateTests: XCTestCase {
 
     func testDefaultContextDeniesEveryAction() {
         let context = PrivacyContext()
-        for action in PrivacyAction.allCases {
+        for action in PrivacyAction.allCases where action != .localVoiceLoopback {
             XCTAssertFalse(PrivacyGate.allows(action, in: context), "\(action) must be denied by default")
         }
+        // 本机回环（127.0.0.1）不离开设备、不属于外网出网，默认上下文下放行；
+        // 它的边界是密码/安全输入框，见 testLoopbackAndRecentEmojiRules。
+        XCTAssertTrue(PrivacyGate.allows(.localVoiceLoopback, in: context))
     }
 
     func testPermissiveContextAllowsEveryAction() {
@@ -66,6 +69,26 @@ final class PrivacyGateTests: XCTestCase {
         XCTAssertEqual(PrivacyGate.evaluate(.callAI, in: context), .allowed)
         XCTAssertEqual(PrivacyGate.evaluate(.recordAIHistory, in: context), .allowed)
         XCTAssertEqual(PrivacyGate.evaluate(.recordAIUsage, in: context), .allowed)
+    }
+
+    func testLoopbackAndRecentEmojiRules() {
+        // 无痕：最近使用表情必须拒绝（属于从用户行为学习并落盘），本机回环放行（不离开设备）。
+        var incognito = permissive
+        incognito.isIncognito = true
+        XCTAssertEqual(PrivacyGate.evaluate(.recordRecentEmoji, in: incognito), .denied(.incognito))
+        XCTAssertEqual(PrivacyGate.evaluate(.localVoiceLoopback, in: incognito), .allowed)
+
+        // 密码/安全输入框：两者都必须拒绝。
+        var secure = permissive
+        secure.isSecureField = true
+        XCTAssertEqual(PrivacyGate.evaluate(.recordRecentEmoji, in: secure), .denied(.secureField))
+        XCTAssertEqual(PrivacyGate.evaluate(.localVoiceLoopback, in: secure), .denied(.secureField))
+
+        // 未开启完全访问：最近使用表情属于键盘侧落盘，必须拒绝；本机回环不受影响。
+        var noFullAccess = permissive
+        noFullAccess.isFullAccess = false
+        XCTAssertEqual(PrivacyGate.evaluate(.recordRecentEmoji, in: noFullAccess), .denied(.noFullAccess))
+        XCTAssertEqual(PrivacyGate.evaluate(.localVoiceLoopback, in: noFullAccess), .allowed)
     }
 
     func testStatisticsToggleOnlyAffectsStatistics() {

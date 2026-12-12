@@ -142,15 +142,20 @@ enum VoiceIPCBridge {
 
     // MARK: - 键盘侧双通道客户端（强制绕过系统 VPN/代理，零重复命令竞争）
 
-    private static let fastSession: URLSession = {
+    private static let fastSessionConfiguration: URLSessionConfiguration = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 0.75
         cfg.timeoutIntervalForResource = 1.1
         cfg.waitsForConnectivity = false
         cfg.connectionProxyDictionary = [:]
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
+        return cfg
     }()
+    /// 出网会话一律由 `NetworkSessionGate` 提供（唯一 URLSession 工厂 + fail-closed）。
+    /// 回环通道虽不离开设备，密码/安全输入框内同样必须拒绝。
+    private static var fastSession: URLSession? {
+        NetworkSessionGate.makeSession(category: .voiceLocal, configuration: fastSessionConfiguration)
+    }
 
     static func probeHostEngine() async -> VoiceProbeResult {
         if AppGroup.isAvailable, let shared = readStateFromShared(), shared.isHeartbeatFresh {
@@ -163,8 +168,11 @@ enum VoiceIPCBridge {
         req.httpMethod = "GET"
         req.assumesHTTP3Capable = false
         do {
-            NetworkAuditTracker.record(.voiceLocal)
-            let (data, resp) = try await fastSession.data(for: req)
+            // 闸门拒绝（密码/安全输入框等）时不得再走无鉴权的回环通道，直接视为不可用。
+            guard let session = fastSession else {
+                return VoiceProbeResult(state: nil, channel: "none", detail: "已按隐私设置拦截本机语音回环")
+            }
+            let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return VoiceProbeResult(state: nil, channel: "none", detail: "后台语音未启动")
             }
@@ -220,8 +228,11 @@ enum VoiceIPCBridge {
         req.httpMethod = "GET"
         req.assumesHTTP3Capable = false
         do {
-            NetworkAuditTracker.record(.voiceLocal)
-            let (data, resp) = try await fastSession.data(for: req)
+            // 闸门拒绝（密码/安全输入框等）时不得再走无鉴权的回环通道。
+            guard let session = fastSession else {
+                return readStateFromShared()
+            }
+            let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return readStateFromShared()
             }

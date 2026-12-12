@@ -432,7 +432,8 @@ struct TouchDriftInsight: Equatable {
 
 final class TouchOffsetCalibrator {
     static let shared = TouchOffsetCalibrator()
-    private static let fileName = "lingxi_touch_calibration.json"
+    /// 触控偏移校准数据文件名（云同步与备份共用同一常量，避免名字漂移）
+    static let fileName = "lingxi_touch_calibration.json"
     private let queue = DispatchQueue(label: "com.lingxi.touchcalib", qos: .utility)
     private var profile: TouchCalibrationProfile
     private var pendingWrites = 0

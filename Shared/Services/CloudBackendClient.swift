@@ -525,7 +525,12 @@ enum ChinaDirectIPv4Transport {
 public final class CloudBackendClient: AuthService, SyncService, InsightService {
     public static let shared = CloudBackendClient()
 
-    private let urlSession: URLSession
+    private let sessionConfiguration: URLSessionConfiguration
+    /// 出网会话一律由 `NetworkSessionGate` 提供（唯一 URLSession 工厂 + 无痕/未授权 fail-closed）。
+    /// 未授权时为 nil，请求点必须放弃本次出网，而不是绕过闸门自建会话。
+    private var urlSession: URLSession? {
+        NetworkSessionGate.makeSession(category: .cloudSync, configuration: sessionConfiguration)
+    }
     private let refreshLock = NSLock()
     private var inFlightRefreshTask: Task<AuthSession?, Error>?
     private static let maxPushBatchSize = 150
@@ -540,7 +545,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         cfg.allowsExpensiveNetworkAccess = true
         cfg.allowsConstrainedNetworkAccess = true
         cfg.waitsForConnectivity = false
-        self.urlSession = URLSession(configuration: cfg)
+        self.sessionConfiguration = cfg
     }
 
     // MARK: AuthService
@@ -746,7 +751,24 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
               let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
             throw CloudBackendError.badRequest("Apple 通行密钥回调数据无效，请重新验证")
         }
-        return try persistAuthResponse(dict, isLocalOnly: false)
+        let session = try persistAuthResponse(dict, isLocalOnly: false)
+        ensureKeylessE2EEMasterSecret()
+        return session
+    }
+
+    /// 免密登录（Passkey / Face ID 硬件密钥）没有用户口令可派生主密钥。
+    /// 若不处理，写云时会走 `legacyE2EESyncKeyMaterial()` 分支，静默降级成服务端可解密的 LXE1，
+    /// 直接违背「服务器在数学上读不到你的数据」。这里在本地生成一把随机 256 位主密钥并写入
+    /// 钥匙串（同步到 iCloud 以便换机恢复），让这类账号同样走真正的 LXE2 零知识加密。
+    private func ensureKeylessE2EEMasterSecret() {
+        if let existing = CloudCredentialStore.loadE2EEMasterSecret(), !existing.isEmpty {
+            return
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        for index in bytes.indices {
+            bytes[index] = UInt8.random(in: 0...255)
+        }
+        CloudCredentialStore.saveKeylessE2EEMasterSecret(Data(bytes))
     }
 
     /// Face ID / 触控 ID 通过后，使用本机持久 P-256 硬件私钥签名直连 Cloudflare `/api/v1/auth/apple-device`。
@@ -779,13 +801,16 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         }
         do {
             let dict = try await requestJSON(method: "POST", path: "/api/v1/auth/apple-device", body: payload, requireAuth: false)
-            return try persistAuthResponse(dict, isLocalOnly: false)
+            let session = try persistAuthResponse(dict, isLocalOnly: false)
+            ensureKeylessE2EEMasterSecret()
+            return session
         } catch let err as CloudBackendError {
             if case .networkFailure = err, allowOfflineFallback {
                 let rec = LocalAccountVault.upsertQuick(
                     username: cleanName.isEmpty ? "Apple 用户" : cleanName,
                     email: "faceid-\(hardwareID.prefix(8))@lingxi.local"
                 )
+                ensureKeylessE2EEMasterSecret()
                 return persistLocalSession(for: rec)
             }
             throw err
@@ -1059,10 +1084,16 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 schemaVersion: ver
             )
         }
-        // 若本页存在无法用当前密钥解密的远端记录，禁止静默推进游标跳过服务端独有数据。
+        // 若本页存在无法用当前密钥解密的远端记录，禁止静默推进游标跳过服务端独有数据，
+        // 并把条数透出给调用方（SyncEngine 汇总进报告、UI 必须向用户展示）。
         let safeNextCursor = undecryptableCount > 0 ? since : nextCursor
         let safeHasMore = undecryptableCount > 0 ? false : hasMore
-        return SyncPage(changes: changes, nextCursor: safeNextCursor, hasMore: safeHasMore)
+        return SyncPage(
+            changes: changes,
+            nextCursor: safeNextCursor,
+            hasMore: safeHasMore,
+            undecryptable: undecryptableCount
+        )
     }
 
     public func push(_ changes: [SyncChange]) async throws -> [SyncConflict] {
@@ -1154,6 +1185,14 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         var cfg = CloudBackendConfig.load()
         cfg.lastSyncedAt = Date()
         cfg.lastSyncSummary = "推送 \(report.pushed) 项 · 拉取 \(report.pulled) 项 · 应用 \(report.applied) 项"
+        if report.undecryptable > 0 {
+            // 服务端存在本机读不懂的密文：对应的游标没有被推进，必须让用户看到，不能被「同步完成」掩盖。
+            let warning = "云端有 \(report.undecryptable) 项记录本机当前密钥无法解密，已暂停推进同步游标以免跳过这些数据。请检查账号密钥状态后重试。"
+            cfg.lastSyncWarning = warning
+            cfg.save()
+            throw CloudBackendError.badRequest(warning)
+        }
+        cfg.lastSyncWarning = nil
         cfg.save()
         return report
     }
@@ -1297,18 +1336,41 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     }
 
     /// L2 密钥学：修改账号密码并轮换服务端 E2EE 派生盐。
-    /// 先用旧密钥全量拉取合并服务端独有数据，再切换新盐并用新密钥全量重加密推送，防止轮换后旧密文失联。
+    ///
+    /// 两阶段提交，任何一步失败都不会让云端数据失联：
+    /// 1. **旧钥全量拉取**：先用旧密钥把其他设备写在云端的记录合并回本地；若旧密钥已经读不懂
+    ///    服务端密文，说明账号状态本身有问题，直接中止，绝不带着隐患轮换。
+    /// 2. **服务端提交**：改密 + 轮换盐。这一步一旦成功就不可回滚（服务端状态已变）。
+    /// 3. **新钥重加密推送** → 4. **回读校验** → 5. **提交**：校验通过才清掉轮换状态与旧密钥。
+    ///
+    /// 中途失败或被杀掉进程：状态与旧密钥都持久化在 App Group，重启后调用
+    /// `resumeRotationIfNeeded()` 续跑；只有服务端盐尚未轮换时才允许回滚到旧密钥。
     public func changePasswordAndRotateKey(newPassword: String) async throws -> String {
         guard newPassword.count >= 8 else {
             throw CloudBackendError.badRequest("新密码长度不能少于 8 位")
         }
+        // 已有未完成的轮换：不重复发起（重复轮换盐只会让数据更乱），改为续跑。
+        if let pending = CloudKeyRotationState.load(), pending.isInProgress {
+            return try await resumeRotation(pending)
+        }
+
+        let previousSalt = CloudBackendConfig.load().e2eeSalt
+        let previousSecret = CloudCredentialStore.loadE2EEMasterSecret()
+
+        // 1. 轮换前仅重置游标（保留本地已同步记录指纹防误覆写远端），用旧密钥全量拉取。
         if isRealCloudAuthenticated {
-            // 1. 轮换前仅重置游标（保留本地已同步记录指纹防误覆写远端），用旧密钥全量拉取合并其他设备的云端记录
             let ledgerStore = SyncLedgerStore()
             var preRotateLedger = ledgerStore.load()
             preRotateLedger.cursors = [:]
             ledgerStore.save(preRotateLedger)
-            _ = try await SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource()).syncNow()
+            let pullReport = try await SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource()).syncNow()
+            if pullReport.undecryptable > 0 {
+                // 旧密钥已读不懂服务端密文：此时轮换必然让这部分数据永久失联，先中止。
+                CloudKeyRotationState.clear()
+                throw CloudBackendError.badRequest(
+                    "云端有 \(pullReport.undecryptable) 项记录本机当前密钥无法解密，已中止改密码以免数据失联。请先在「同步」里处理后再改密码。"
+                )
+            }
         }
         let dict = try await requestJSON(
             method: "POST",
@@ -1317,18 +1379,122 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             requireAuth: true
         )
         let newSalt = (dict["newE2eeSalt"] as? String) ?? (dict["e2eeSalt"] as? String) ?? ""
-        if !newSalt.isEmpty {
-            var cfg = CloudBackendConfig.load()
-            cfg.e2eeSalt = newSalt
-            cfg.save()
-            if let zkSecret = CloudCredentialStore.deriveClientMasterSecret(password: newPassword, salt: newSalt) {
-                CloudCredentialStore.saveE2EEMasterSecret(zkSecret)
-            }
-            // 2. 清空同步账本游标，用新密码+新盐派生的零知识密钥全量重加密推送所有本地+刚拉回的数据
-            SyncLedgerStore().save(SyncLedger())
-            _ = try await syncAllImportantDataAndHabits()
+        guard !newSalt.isEmpty else {
+            throw CloudBackendError.badRequest("服务端未返回新的加密盐，轮换已中止，旧密钥保持不变")
         }
-        return newSalt
+        guard let newSecret = CloudCredentialStore.deriveClientMasterSecret(password: newPassword, salt: newSalt) else {
+            throw CloudBackendError.badRequest("新密钥派生失败，轮换已中止，旧密钥保持不变")
+        }
+
+        // 持久化未提交的轮换状态：新旧两套密钥都在，确认成功前绝不丢旧密钥。
+        CloudKeyRotationState.save(CloudKeyRotationState(
+            phase: .awaitingReEncrypt,
+            previousSalt: previousSalt,
+            previousMasterSecretB64: previousSecret?.base64EncodedString(),
+            newSalt: newSalt,
+            newMasterSecretB64: newSecret.base64EncodedString()
+        ))
+
+        // 3 + 4 + 5：切新钥 → 重加密推送 → 回读校验 → 提交。
+        installRotationKey(salt: newSalt, secret: newSecret)
+        do {
+            let pushReport = try await reencryptAndPushAllNamespaces()
+            if pushReport.undecryptable > 0 {
+                throw CloudBackendError.badRequest("重加密推送时有 \(pushReport.undecryptable) 项无法处理，轮换未提交")
+            }
+            let undecryptable = try await verifyRotationOnServer()
+            if undecryptable > 0 {
+                throw CloudBackendError.badRequest("服务端仍有 \(undecryptable) 项记录无法用新密钥解密，轮换未提交")
+            }
+            // 校验通过：本地已经是新密钥，清掉轮换状态与旧密钥。
+            CloudKeyRotationState.clear()
+            return newSalt
+        } catch {
+            // 服务端盐已在上一步提交，无法回滚到旧盐；保留新密钥与轮换状态，供重启后续跑。
+            throw CloudBackendError.badRequest(
+                "密码已修改，但云端数据用新密钥重加密尚未完成，已保留轮换状态以便继续：\(error.localizedDescription)。请稍后重试。"
+            )
+        }
+    }
+
+    /// 切换本地密钥到指定盐 + 主密钥（仅用于轮换流程，正常登录走各自的分支）。
+    private func installRotationKey(salt: String, secret: Data) {
+        var cfg = CloudBackendConfig.load()
+        cfg.e2eeSalt = salt
+        cfg.save()
+        CloudCredentialStore.saveE2EEMasterSecret(secret)
+    }
+
+    /// 用当前（新）密钥清空账本并全量重加密推送所有本地数据。
+    private func reencryptAndPushAllNamespaces() async throws -> SyncRunReport {
+        SyncLedgerStore().save(SyncLedger())
+        let engine = SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource())
+        return try await engine.syncNow()
+    }
+
+    /// 只读回拉校验：不写账本、不改本地文件，统计服务端有多少条记录无法用当前（新）密钥解开。
+    /// 依赖 `pull` 的 fail-closed 行为——解不开的记录既不返回、也不推进游标。
+    private func verifyRotationOnServer() async throws -> Int {
+        let namespaces = SyncEngine.makeFullSyncSource().watchedNamespaces
+        var undecryptable = 0
+        for namespace in namespaces {
+            var cursor: UInt64 = 0
+            var pages = 0
+            while pages < 500 {
+                let page = try await pull(namespace: namespace, since: cursor)
+                undecryptable += page.undecryptable
+                pages += 1
+                guard page.hasMore, page.nextCursor > cursor else { break }
+                cursor = page.nextCursor
+            }
+        }
+        return undecryptable
+    }
+
+    /// 续跑未完成的轮换。服务端盐在阶段二就已提交，因此这里用已持久化的新密钥继续重加密推送并校验。
+    /// 返回新盐；若已回滚则返回 nil。
+    public func resumeRotationIfNeeded() async throws -> String? {
+        guard let pending = CloudKeyRotationState.load(), pending.isInProgress else { return nil }
+        guard let newSecret = pending.newMasterSecret else {
+            // 状态里的新密钥不可用（文件损坏等）：只能回滚到旧密钥，并明确告知用户。
+            let rolledBack = rollbackRotation(pending, reason: "轮换状态里的新密钥已不可用")
+            return rolledBack ? nil : pending.newSalt
+        }
+        installRotationKey(salt: pending.newSalt, secret: newSecret)
+        do {
+            let pushReport = try await reencryptAndPushAllNamespaces()
+            if pushReport.undecryptable > 0 {
+                throw CloudBackendError.badRequest("续跑时有 \(pushReport.undecryptable) 项无法处理")
+            }
+            let bad = try await verifyRotationOnServer()
+            if bad > 0 {
+                throw CloudBackendError.badRequest("续跑校验时服务端仍有 \(bad) 项无法用新密钥解密")
+            }
+            CloudKeyRotationState.clear()
+            return pending.newSalt
+        } catch {
+            throw CloudBackendError.badRequest(
+                "上次改密码未完成，已保留轮换状态以便继续：\(error.localizedDescription)。请稍后重试。"
+            )
+        }
+    }
+
+    /// 回滚到旧密钥。仅当服务端盐尚未轮换时才安全：一旦服务端盐已变，
+    /// 回滚会让下次登录用服务端的新盐派生出与本地旧密钥不匹配的密钥，反而锁死账号。
+    @discardableResult
+    private func rollbackRotation(_ pending: CloudKeyRotationState, reason: String) -> Bool {
+        let cfg = CloudBackendConfig.load()
+        if !pending.newSalt.isEmpty, cfg.e2eeSalt == pending.newSalt {
+            return false
+        }
+        var restored = cfg
+        restored.e2eeSalt = pending.previousSalt
+        restored.save()
+        if let oldSecret = pending.previousMasterSecret {
+            CloudCredentialStore.saveE2EEMasterSecret(oldSecret)
+        }
+        CloudKeyRotationState.clear()
+        return true
     }
 
     /// 第六部分 PIPL/GDPR：向服务端写入不可变授权审计流水 (`consent_records`)
@@ -1385,6 +1551,11 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         requireAuth: Bool,
         allowRetryOn401: Bool = true
     ) async throws -> [String: Any] {
+        // 出网闸门：三个通道（标准 URLSession、IPv4 优选直连、备用节点）必须一并放行或一并拦截。
+        // 否则 NW 通道会绕过 URLSession 工厂把请求发出去，无痕/未授权时就不是零上传了。
+        guard NetworkSessionGate.authorize(.cloudSync) else {
+            throw CloudBackendError.badRequest(NetworkGateError.denied(.cloudSync).message)
+        }
         if requireAuth, path != "/api/v1/auth/refresh", let session = currentSession, session.needsRefresh, !session.accessToken.hasPrefix("lx_local_") {
             _ = try? await refreshIfNeeded()
         }
@@ -1401,9 +1572,9 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         var statusCode: Int?
         var responseData: Data?
         var lastNetError: Error?
-        NetworkAuditTracker.record(.cloudSync)
 
         // 通道 1：标准 URLSession（关闭易被国内运营商限速的 HTTP/3 QUIC，纯 TCP TLS 1.3 直连）
+        // 出网计数由 NetworkSessionGate 在真正建连时记录，这里不再重复记账。
         func tryURLSession(base: String) async throws -> (Int, Data) {
             guard let url = URL(string: base + path) else {
                 throw CloudBackendError.invalidURL
@@ -1417,7 +1588,11 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             if body != nil {
                 req.httpBody = rawBodyData
             }
-            let (data, response) = try await urlSession.data(for: req)
+            guard let session = urlSession else {
+                // 闸门拒绝（无痕/未授权）：放弃本次出网，绝不自建会话绕过。
+                throw CloudBackendError.badRequest(NetworkGateError.denied(.cloudSync).message)
+            }
+            let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse else {
                 throw CloudBackendError.networkFailure("无效的服务器响应")
             }

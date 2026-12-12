@@ -10,6 +10,9 @@ from drifting back into known failure modes:
 - dangerous APIs (try!, print, main.sync, extension-unsafe defaults)
 - documentation losing its required entry points
 - README turning back into a feature wall
+- a Swift type referenced from a target that does not compile it
+- a `private` controller member used from another extension file
+- the keyboard controller / test files growing again after being split
 
 Exit code 0 = pass, 1 = at least one error.
 """
@@ -20,6 +23,7 @@ import json
 import pathlib
 import re
 import sys
+from collections import defaultdict
 from typing import Iterable
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -44,6 +48,26 @@ FORBIDDEN_SWIFT = (
 EXTENSION_ONLY_FORBIDDEN = (
     ("UserDefaults.standard", re.compile(r"UserDefaults\.standard")),
 )
+
+# 出网闸门：所有 URLSession 建连必须经过 Shared/NetworkSessionGate.swift。
+# 否则「未授权零上传」只能靠各调用点自觉记账，新增调用点就会漏记。
+DIRECT_SESSION_FORBIDDEN = (
+    # 词边界必备：否则 tryURLSession( 这类函数名会被误判为直建会话。
+    ("direct URLSession(", re.compile(r"\bURLSession\s*\(")),
+    ("URLSession.shared", re.compile(r"\bURLSession\s*\.\s*shared\b")),
+)
+# 原始 Network.framework 连接同样绕过出网闸门：只允许已审计的现有调用点，新增必须评审。
+RAW_CONNECTION_FORBIDDEN = (
+    ("NWConnection(", re.compile(r"\bNWConnection\s*\(")),
+)
+RAW_CONNECTION_ALLOWLIST = (
+    "Shared/Services/CloudBackendClient.swift",
+    "Shared/Services/CrossDeviceSyncAndRelay.swift",
+)
+# 唯一允许直接构造 URLSession 的生产文件（出网闸门工厂本身）。
+DIRECT_SESSION_ALLOWLIST = ("Shared/NetworkSessionGate.swift",)
+# Tests/ 允许自建 session：URLProtocol 间谍需要自己装配 session 才能验证拦截行为。
+DIRECT_SESSION_EXEMPT_DIRS = ("Tests/",)
 
 IMAGE_DECODE_FORBIDDEN = (
     ("UIImage(data:", re.compile(r"UIImage\s*\(\s*data\s*:")),
@@ -149,6 +173,181 @@ def forbidden_errors() -> list[str]:
     return errors
 
 
+def direct_session_errors_for_text(rel: str, raw_text: str) -> list[str]:
+    """单文件版本的出网闸门检查，便于直接单测。"""
+    if rel.startswith(DIRECT_SESSION_EXEMPT_DIRS):
+        return []
+    text = _STRIP_SWIFT_LITERALS(raw_text)
+    errors: list[str] = []
+    if rel not in DIRECT_SESSION_ALLOWLIST:
+        for label, pattern in DIRECT_SESSION_FORBIDDEN:
+            for match in pattern.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: forbidden `{label}`; 出网建连必须走 "
+                    "Shared/NetworkSessionGate（无痕/未授权时 fail-closed），"
+                    "否则「未授权零上传」只能靠调用点自觉记账"
+                )
+    if rel not in RAW_CONNECTION_ALLOWLIST:
+        for label, pattern in RAW_CONNECTION_FORBIDDEN:
+            for match in pattern.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: forbidden `{label}`; 原始连接绕过 NetworkSessionGate，"
+                    "新增调用点需评审后加入 RAW_CONNECTION_ALLOWLIST"
+                )
+    return errors
+
+
+def direct_session_errors() -> list[str]:
+    """拒绝在出网闸门工厂之外直接构造 URLSession（Tests/ 除外：间谍 session 需要自建）。"""
+    errors: list[str] = []
+    for path in swift_files():
+        rel = path.relative_to(ROOT).as_posix()
+        errors.extend(direct_session_errors_for_text(rel, path.read_text(encoding="utf-8", errors="replace")))
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# 跨 target 可见性预检（Windows 上无法编译 Swift，只能等 20+ 分钟 CI 才暴露）。
+# 与 project.yml 保持一致：每个 target 编译哪些源码。
+TARGET_SOURCES = {
+    "Lingxi": (("App/", "Shared/"), ("Keyboard/Engine/PinyinSyllables.swift",)),
+    "LingxiKeyboard": (("Keyboard/", "Shared/"), ()),
+    "LingxiTests": (("Tests/", "Shared/", "Keyboard/Engine/"), ()),
+}
+TOP_LEVEL_TYPE_RE = re.compile(
+    r"^[ \t]*(?:@\w+(?:\([^)]*\))?\s+)*"
+    r"(?:(?:public|internal|private|fileprivate|final|open|indirect)\s+)*"
+    r"(?:struct|class|enum|protocol|actor|typealias)\s+([A-Z][A-Za-z0-9_]*)"
+)
+TYPE_REFERENCE_RE = re.compile(r"(?<![\w.])([A-Z][A-Za-z0-9_]*)\b")
+
+
+def top_level_types(stripped_text: str) -> set[str]:
+    """只收集花括号深度为 0 的类型声明（嵌套类型不跨文件可见性判断）。"""
+    names: set[str] = set()
+    depth = 0
+    for line in stripped_text.splitlines():
+        if depth == 0:
+            match = TOP_LEVEL_TYPE_RE.match(line)
+            if match:
+                names.add(match.group(1))
+        depth += line.count("{") - line.count("}")
+    return names
+
+
+def _in_target(rel: str, target: str) -> bool:
+    prefixes, files = TARGET_SOURCES[target]
+    return rel.startswith(prefixes) or rel in files
+
+
+def target_visibility_errors_for_texts(raw_texts: dict[str, str]) -> list[str]:
+    """某个 target 引用了只在其他 target 源码里声明的本仓库类型 → 该 target 必然编译失败。"""
+    texts = {rel: _STRIP_SWIFT_LITERALS(text) for rel, text in raw_texts.items()}
+    declared = {rel: top_level_types(text) for rel, text in texts.items()}
+    owners: dict[str, set[str]] = defaultdict(set)
+    for rel, names in declared.items():
+        for name in names:
+            owners[name].add(rel)
+    errors: list[str] = []
+    for target in TARGET_SOURCES:
+        members = [rel for rel in texts if _in_target(rel, target)]
+        visible: set[str] = set()
+        for rel in members:
+            visible |= declared[rel]
+        for rel in members:
+            reported: set[str] = set()
+            for match in TYPE_REFERENCE_RE.finditer(texts[rel]):
+                name = match.group(1)
+                if name in owners and name not in visible and name not in reported:
+                    reported.add(name)
+                    line = texts[rel].count("\n", 0, match.start()) + 1
+                    where = ", ".join(sorted(owners[name]))
+                    errors.append(
+                        f"{rel}:{line}: `{name}` is declared only in {where}, "
+                        f"which target {target} does not compile; move it to Shared/ or drop the reference"
+                    )
+    return errors
+
+
+CONTROLLER_PREFIX = "Keyboard/KeyboardViewController"
+PRIVATE_MEMBER_RE = re.compile(
+    r"\b(?:private|fileprivate)\s+(?:(?:static|final|lazy|weak|override|@objc)\s+)*"
+    r"(?:func|var|let)\s+([a-zA-Z_][A-Za-z0-9_]*)"
+)
+MEMBER_DECL_RE = re.compile(r"\b(?:func|var|let|case)\s+([a-zA-Z_][A-Za-z0-9_]*)")
+
+
+def private_cross_file_errors_for_texts(raw_texts: dict[str, str]) -> list[str]:
+    """KeyboardViewController 的 extension 分散在多个文件：private 成员跨文件调用必然编译失败。"""
+    texts = {
+        rel: _STRIP_SWIFT_LITERALS(text)
+        for rel, text in raw_texts.items()
+        if rel.startswith(CONTROLLER_PREFIX) and rel.endswith(".swift")
+    }
+    privates = {rel: set(PRIVATE_MEMBER_RE.findall(text)) for rel, text in texts.items()}
+    declared = {rel: set(MEMBER_DECL_RE.findall(text)) for rel, text in texts.items()}
+    errors: list[str] = []
+    for owner_rel in sorted(privates):
+        for name in sorted(privates[owner_rel]):
+            use_re = re.compile(r"(?<![\w.])" + re.escape(name) + r"\b|\bself\." + re.escape(name) + r"\b")
+            for rel in sorted(texts):
+                if rel == owner_rel or name in declared[rel]:
+                    continue
+                match = use_re.search(texts[rel])
+                if match:
+                    line = texts[rel].count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: uses `{name}`, which is private in {owner_rel}; "
+                        "other extension files cannot see it (make it internal)"
+                    )
+    return errors
+
+
+def repository_swift_texts() -> dict[str, str]:
+    return {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8", errors="replace")
+        for path in swift_files()
+    }
+
+
+def keyboard_controller_budget(allowlist: dict) -> tuple[list[str], list[str]]:
+    """键盘控制器拆分棘轮：KeyboardViewController*.swift 合计行数只降不升。"""
+    maximum = allowlist.get("max_keyboard_controller_total_lines")
+    if maximum is None:
+        return [], []
+    files = sorted((ROOT / "Keyboard").glob("KeyboardViewController*.swift"))
+    total = sum(count_lines(path) for path in files)
+    if total > int(maximum):
+        return [
+            f"KeyboardViewController*.swift: {total} lines in total > budget {maximum}; "
+            "move logic into HostAdapter / InputPipeline / CandidateCoordinator instead of growing the controller"
+        ], []
+    if total < int(maximum):
+        return [], [f"KeyboardViewController*.swift: {total} lines (< budget {maximum}). Lower the budget to lock in the gain."]
+    return [], []
+
+
+def test_file_limit_errors(allowlist: dict) -> tuple[list[str], list[str]]:
+    """测试文件单独的行数棘轮：新测试文件默认上限更低，存量大文件只降不升。"""
+    default_max = int(allowlist.get("default_max_test_swift_lines", 800))
+    limits = allowlist.get("max_test_swift_lines", {})
+    errors: list[str] = []
+    warnings: list[str] = []
+    for path in swift_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if not rel.startswith("Tests/"):
+            continue
+        lines = count_lines(path)
+        allowed = int(limits.get(rel, default_max))
+        if lines > allowed:
+            errors.append(f"{rel}: {lines} lines > test-file limit {allowed}; split the suite by feature")
+        elif rel in limits and lines < allowed:
+            warnings.append(f"{rel}: {lines} lines (< test allowlist {allowed}). Lower it to lock in the gain.")
+    return errors, warnings
+
+
 DESIGN_CHANGELOG_RE = re.compile(r"^##\s+Changelog\b", re.M)
 
 
@@ -196,6 +395,14 @@ def evaluate() -> tuple[list[str], list[str]]:
     errors.extend(line_errors)
     warnings.extend(line_warnings)
     errors.extend(forbidden_errors())
+    errors.extend(direct_session_errors())
+    swift_texts = repository_swift_texts()
+    errors.extend(target_visibility_errors_for_texts(swift_texts))
+    errors.extend(private_cross_file_errors_for_texts(swift_texts))
+    for check in (keyboard_controller_budget, test_file_limit_errors):
+        check_errors, check_warnings = check(allowlist)
+        errors.extend(check_errors)
+        warnings.extend(check_warnings)
     errors.extend(documentation_errors(allowlist))
     warnings.extend(project_warnings())
     return errors, warnings

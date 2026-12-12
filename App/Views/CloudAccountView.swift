@@ -306,6 +306,12 @@ struct CloudAccountView: View {
                     }
                     .accessibilityHidden(true)
                 }
+                if let warning = appState.cloudConfig.lastSyncWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.warning))
+                        .lineLimit(3)
+                }
                 if let lastAt = appState.cloudConfig.lastSyncedAt {
                     Text("上次同步 \(lastAt.formatted(.relative(presentation: .named)))\(appState.cloudConfig.lastSyncSummary.isEmpty ? "" : " · " + appState.cloudConfig.lastSyncSummary)")
                         .font(.caption)

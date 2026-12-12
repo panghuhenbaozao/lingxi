@@ -41,6 +41,9 @@ public struct CloudBackendConfig: Codable, Equatable {
     public var autoSyncEnabled: Bool = true
     public var lastSyncedAt: Date?
     public var lastSyncSummary: String = ""
+    /// 最近一次同步里「服务端存在本机无法解密的密文」的告警。非空即表示有云端数据可能失联，
+    /// 必须在同步页明确展示，不能被「同步完成」掩盖。
+    public var lastSyncWarning: String?
 
     private static let fileName = "lingxi_cloud_config.json"
 
@@ -66,6 +69,7 @@ public struct CloudBackendConfig: Codable, Equatable {
         autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? true
         lastSyncedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
         lastSyncSummary = try c.decodeIfPresent(String.self, forKey: .lastSyncSummary) ?? ""
+        lastSyncWarning = try c.decodeIfPresent(String.self, forKey: .lastSyncWarning)
     }
 
     public static func load() -> CloudBackendConfig {
@@ -178,6 +182,22 @@ public enum CloudCredentialStore {
         }
     }
 
+    /// 免密登录（Passkey / Face ID 硬件密钥）没有用户口令可派生主密钥。
+    /// 这类账号的密钥写入**同步到 iCloud 钥匙串**，换机或重装后仍可恢复，
+    /// 从而走真正的 LXE2 零知识加密，而不是静默降级成服务端可解密的 LXE1。
+    public static func saveKeylessE2EEMasterSecret(_ secret: Data) {
+        guard !secret.isEmpty else { return }
+        if writeKeychain(account: "e2ee_master_secret", data: secret, synchronizable: true) {
+            var secrets = loadFallback()
+            secrets.e2eeMasterSecretB64 = nil
+            persistFallbackOrCleanup(secrets)
+            return
+        }
+        var secrets = loadFallback()
+        secrets.e2eeMasterSecretB64 = secret.base64EncodedString()
+        _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
+    }
+
     public static func loadE2EEMasterSecret() -> Data? {
         if let data = readKeychain(account: "e2ee_master_secret"), !data.isEmpty {
             return data
@@ -264,14 +284,15 @@ public enum CloudCredentialStore {
     }
 
     @discardableResult
-    private static func writeKeychain(account: String, data: Data) -> Bool {
+    private static func writeKeychain(account: String, data: Data, synchronizable: Bool = false) -> Bool {
         deleteKeychain(account: account)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrSynchronizable as String: synchronizable
         ]
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }

@@ -3,6 +3,7 @@ import Foundation
 enum AIClientError: LocalizedError {
     case missingAPIKey
     case invalidEndpoint
+    case insecureEndpoint
     case httpError(Int, String)
     case emptyResponse
 
@@ -12,6 +13,10 @@ enum AIClientError: LocalizedError {
             return "还没有可用的 AI 服务：请在灵犀 App 的「助手」页添加服务并填写 API Key（局域网里的 Ollama、LM Studio 不用填）。"
         case .invalidEndpoint:
             return "AI 接口地址格式无效"
+        case .insecureEndpoint:
+            // ATS 已在两个 target 移除 NSAllowsArbitraryLoads：公网明文 http 必然被 iOS 直接拦截，
+            // 这里提前失败并给出可操作的原因，避免用户看到一句看不懂的联网失败。
+            return "公网接口必须使用 https://（iOS 会拦截明文 http://）；只有本机与局域网地址可以保留 http://"
         case .httpError(let code, let message):
             switch code {
             case 401:

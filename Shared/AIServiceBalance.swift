@@ -147,12 +147,19 @@ enum AIServiceBalance {
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
-        let session = URLSession(configuration: configuration, delegate: RedirectBlocker(), delegateQueue: nil)
+        // 出网必须经过唯一工厂：无痕/未授权时拿不到会话，直接判网络失败（fail-closed）。
+        guard let session = NetworkSessionGate.makeSession(
+            category: .balance,
+            configuration: configuration,
+            delegate: RedirectBlocker(),
+            delegateQueue: nil
+        ) else {
+            throw AIServiceBalanceError.network
+        }
         defer { session.finishTasksAndInvalidate() }
         let data: Data
         let response: URLResponse
         do {
-            NetworkAuditTracker.record(.balance)
             (data, response) = try await session.data(for: request)
         } catch {
             if Task.isCancelled { throw CancellationError() }

@@ -41,6 +41,11 @@ enum PrivacyAction: String, CaseIterable, Codable {
     case recordAIHistory
     case recordAIUsage
     case syncToCloud
+    /// 本机回环（127.0.0.1）语音引擎通信：数据不离开设备，不属于外网出网，
+    /// 但密码/安全输入框内同样必须拒绝。
+    case localVoiceLoopback
+    /// 最近使用表情权重：属于从用户行为中学习并落盘的本地数据，无痕与密码框内必须拒绝。
+    case recordRecentEmoji
 
     var displayName: String {
         switch self {
@@ -54,6 +59,8 @@ enum PrivacyAction: String, CaseIterable, Codable {
         case .recordAIHistory: return "AI 对话历史"
         case .recordAIUsage: return "AI 用量记账"
         case .syncToCloud: return "云端加密同步"
+        case .localVoiceLoopback: return "本机语音回环"
+        case .recordRecentEmoji: return "最近使用表情"
         }
     }
 }
@@ -124,6 +131,16 @@ enum PrivacyGate {
             if context.isIncognito { return .denied(.incognito) }
             guard context.isFullAccess else { return .denied(.noFullAccess) }
             return context.isCloudSyncEnabled ? .allowed : .denied(.cloudSyncDisabled)
+        case .localVoiceLoopback:
+            // 本机回环：数据不离开设备，所以无痕模式不放行与否取决于它是否属于「外网出网」。
+            // 这里选择放行（与 .callAI 一致，都是用户主动发起、且不离开设备），
+            // 但密码/安全输入框内一律拒绝；历史与用量的落盘由存储层门禁负责。
+            guard !context.isSecureField else { return .denied(.secureField) }
+            return .allowed
+        case .recordRecentEmoji:
+            if context.isIncognito { return .denied(.incognito) }
+            guard !context.isSecureField else { return .denied(.secureField) }
+            return context.isFullAccess ? .allowed : .denied(.noFullAccess)
         }
     }
 

@@ -1,5 +1,12 @@
 {
   "max_swift_lines": {},
   "default_max_swift_lines": 2000,
-  "max_readme_lines": 150
+  "max_readme_lines": 150,
+  "max_keyboard_controller_total_lines": 5453,
+  "default_max_test_swift_lines": 800,
+  "max_test_swift_lines": {
+    "Tests/LingxiTests.swift": 940,
+    "Tests/Product/FlagshipFeatureTests.swift": 1622,
+    "Tests/Product/V5FeatureTests.swift": 1194
+  }
 }

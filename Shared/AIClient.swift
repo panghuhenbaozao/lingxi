@@ -4,19 +4,10 @@ import Foundation
 /// - 支持 OpenAI 兼容全生态（DeepSeek / Qwen / OpenRouter / SiliconFlow / Ollama / 自定义中转）
 /// - 支持动态拉取远端模型列表 (`fetchModels`) 与全协议思考模式 (`AIThinkingMode`)。
 final class AIClient {
-    /// 进程级共享连接池：彻底消除 SwiftUI 视图重绘与键盘扩展内频繁实例化 `AIClient` 造成的 `URLSession` 内存泄漏，
-    /// 并自动复用 HTTP/2 与 TLS 会话以降低连续 AI 请求的首字延迟（TTFT）。
-    private static let sharedSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 180
-        config.httpMaximumConnectionsPerHost = 6
-        config.waitsForConnectivity = false
-        return URLSession(configuration: config)
-    }()
+    /// 出网一律走 `NetworkSessionGate`（全仓库唯一 URLSession 工厂 + 无痕/未授权 fail-closed）。
+    /// 会话由闸门按分类缓存复用，因此仍然复用 HTTP/2 与 TLS，不会退化成每次重建。
 
     private let timeout: TimeInterval
-    var session: URLSession { Self.sharedSession }
 
     init(timeout: TimeInterval = 40) {
         self.timeout = max(5, timeout)
@@ -29,14 +20,29 @@ final class AIClient {
         return req
     }
 
+    /// 出网前的地址闸门：格式必须合法，且公网地址只允许 https。
+    ///
+    /// 两个 target 都已移除 `NSAllowsArbitraryLoads`，公网明文 http:// 会被 ATS 直接拦截，
+    /// 只会得到一句看不懂的联网失败。这里在真正建连前 fail-closed：只有本机 / 局域网地址
+    /// （`AIEndpointClassifier.isLocal`）可以保留 http://。
+    static func makeEndpointURL(_ endpoint: String) throws -> URL {
+        if AIEndpointClassifier.isInsecureRemote(endpoint) {
+            throw AIClientError.insecureEndpoint
+        }
+        return try Self.parseEndpointURL(endpoint)
+    }
+
+    private static func parseEndpointURL(_ endpoint: String) throws -> URL {
+        guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
+        return url
+    }
+
     func performDataRequest(_ request: URLRequest, category: NetworkAuditCategory = .ai) async throws -> (Data, URLResponse) {
-        NetworkAuditTracker.record(category)
-        return try await session.data(for: request)
+        try await NetworkSessionGate.data(for: request, category: category)
     }
 
     func performBytesRequest(_ request: URLRequest, category: NetworkAuditCategory = .ai) async throws -> (URLSession.AsyncBytes, URLResponse) {
-        NetworkAuditTracker.record(category)
-        return try await session.bytes(for: request)
+        try await NetworkSessionGate.bytes(for: request, category: category)
     }
 
     // MARK: - 统一流式推理（分离思考过程与纯净正文，支持单轮与多轮对话）
@@ -1006,7 +1012,7 @@ final class AIClient {
                 base = String(base.dropLast("/chat/completions".count))
             }
             let endpoint = "\(base)/audio/transcriptions"
-            guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
+            let url = try Self.makeEndpointURL(endpoint)
 
             let boundary = "LingxiAudio-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
             var body = Data()
@@ -1170,7 +1176,7 @@ final class AIClient {
         yield: @escaping (AIStreamChunk) -> Void
     ) async throws {
         let endpoint = (base.hasSuffix("/v1beta") || base.hasSuffix("/v1")) ? "\(base)/interactions" : "\(base)/v1beta/interactions"
-        guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
+        let url = try Self.makeEndpointURL(endpoint)
         var request = makeRequest(url: url, method: "POST")
         if !config.activeAPIKey.isEmpty {
             request.setValue(config.activeAPIKey, forHTTPHeaderField: "x-goog-api-key")
@@ -1467,7 +1473,7 @@ final class AIClient {
         onUsage: ((AITokenUsage) -> Void)? = nil,
         yield: @escaping (AIStreamChunk) -> Void
     ) async throws {
-        guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
+        let url = try Self.makeEndpointURL(endpoint)
 
         var request = makeRequest(url: url, method: "POST")
         if !config.activeAPIKey.isEmpty {
@@ -1664,7 +1670,7 @@ final class AIClient {
         } else {
             endpoint = "\(base)/v1/messages"
         }
-        guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
+        let url = try Self.makeEndpointURL(endpoint)
 
         var request = makeRequest(url: url, method: "POST")
         if !config.activeAPIKey.isEmpty {

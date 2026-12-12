@@ -60,6 +60,8 @@ public struct SyncNamespace: RawRepresentable, Equatable, Hashable, Codable {
     public static let aiUsage = SyncNamespace(rawValue: "ai_usage")
     public static let writingLibrary = SyncNamespace(rawValue: "writing_library")
     public static let fillCards = SyncNamespace(rawValue: "fill_cards")
+    /// 触控偏移校准（跨设备同步，避免换机后校准白做）
+    public static let touchCalibration = SyncNamespace(rawValue: "touch_calibration")
 }
 
 /// 单条同步变更。value 由调用方加密（E2EE 层负责），协议层不感知加密细节。
@@ -102,11 +104,16 @@ public struct SyncPage: Equatable, Codable {
     public let nextCursor: UInt64
     /// 是否还有更多（分页拉取）
     public let hasMore: Bool
+    /// 本页中无法用当前密钥解密、被跳过的记录条数。
+    /// 只要 > 0，调用方就**不得**把游标推进到 `nextCursor`（本实现已保证），并必须向用户报错，
+    /// 否则服务端独有的密文会被静默跳过、永久失联。
+    public let undecryptable: Int
 
-    public init(changes: [SyncChange], nextCursor: UInt64, hasMore: Bool) {
+    public init(changes: [SyncChange], nextCursor: UInt64, hasMore: Bool, undecryptable: Int = 0) {
         self.changes = changes
         self.nextCursor = nextCursor
         self.hasMore = hasMore
+        self.undecryptable = undecryptable
     }
 }
 
