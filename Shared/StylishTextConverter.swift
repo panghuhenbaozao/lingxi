@@ -1113,6 +1113,18 @@ public enum SelectionTextTransform: String, CaseIterable, Sendable {
         }
     }
 
+    /// 后悔键上显示的操作名，告诉用户按下去会撤回什么。
+    public var undoTitle: String {
+        switch self {
+        case .wrapCornerQuote: return "撤销加「」"
+        case .wrapBookTitle: return "撤销加《》"
+        case .wrapParen: return "撤销加（）"
+        case .wrapDoubleQuote: return "撤销加“”"
+        case .wrapMarkdownBold: return "撤销加粗"
+        case .cycleCase: return "撤销大小写切换"
+        }
+    }
+
     public func apply(to text: String) -> String {
         guard !text.isEmpty else { return text }
         switch self {

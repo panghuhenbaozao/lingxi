@@ -277,13 +277,19 @@ extension KeyboardViewController {
         let activeImpulseDraft: String? = nil
 
         let isIdlePredictionMode = !isActivelyComposing && !effectiveCandidates.isEmpty
+        let idleFeatureHint = evaluateFeatureHint(
+            isActivelyComposing: isActivelyComposing,
+            hasSelectedText: activeSelectedText?.isEmpty == false,
+            inlineCommand: inlineAICmd
+        )
         toolbarView.update(
             composingDisplay: composingDisplay,
             composingSyllables: composingSyllables,
             activeSyllableIndex: editingSyllableIndex,
             candidates: effectiveCandidates,
             expanded: isCandidatesExpanded,
-            showUndo: undoBuffer != nil,
+            showUndo: undoHistory.current != nil,
+            undoTitle: undoHistory.current?.title,
             bannerState: pasteMonitor.bannerState,
             aiPanelActive: activePanel == .ai,
             layoutMode: settings.layoutMode,
@@ -299,6 +305,10 @@ extension KeyboardViewController {
             isIncognito: settings.incognitoModeEnabled,
             impulseDraft: activeImpulseDraft
         )
+        // 功能发现提示排在最后：顶栏更新完成后再出，避免被同一帧的布局覆盖。
+        if let hint = idleFeatureHint {
+            toolbarView.showTransientNotice("\(hint.symbol) \(hint.text)")
+        }
     }
 
     // MARK: - v5.0 专业编辑台与长句点击音节免退格回溯改字
@@ -337,7 +347,7 @@ extension KeyboardViewController {
         if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
             let out = transform(sel)
             if out != sel && !out.isEmpty {
-                setUndoBuffer(text: sel, wasComposing: false)
+                setUndoBuffer(text: sel, currentText: out, title: "撤销改写")
                 KeyboardVibrator.shared.mediumTap()
                 performEdit {
                     self.textDocumentProxy.deleteBackward()
@@ -352,7 +362,7 @@ extension KeyboardViewController {
             guard !targetLine.isEmpty else { return }
             let out = transform(targetLine)
             if out != targetLine && !out.isEmpty {
-                setUndoBuffer(text: targetLine, wasComposing: false)
+                setUndoBuffer(text: targetLine, currentText: out, title: "撤销改写")
                 KeyboardVibrator.shared.mediumTap()
                 performEdit {
                     for _ in 0..<targetLine.count { self.textDocumentProxy.deleteBackward() }
@@ -364,7 +374,7 @@ extension KeyboardViewController {
 
     func deleteWordBeforeCursor() {
         if !rawComposing.isEmpty {
-            setUndoBuffer(text: rawComposing, wasComposing: true)
+            setUndoBuffer(text: rawComposing, wasComposing: true, title: "恢复拼音")
             clearAllComposing()
             refreshUI()
             return
@@ -379,7 +389,7 @@ extension KeyboardViewController {
         if idx < 0 {
             // 光标前全是空白，一次性删掉这段空白
             let count = chars.count
-            setUndoBuffer(text: before, wasComposing: false)
+            setUndoBuffer(text: before, deletedCount: count, title: "恢复删除")
             performEdit {
                 for _ in 0..<count { self.textDocumentProxy.deleteBackward() }
             }
@@ -417,7 +427,8 @@ extension KeyboardViewController {
         let deleteCount = chars.count - 1 - idx
         guard deleteCount > 0 else { return }
         let deleted = String(chars[(chars.count - deleteCount)..<chars.count])
-        setUndoBuffer(text: deleted, wasComposing: false)
+        // 必须在 performEdit 之前记录：deleteBackward 是异步 XPC，此刻正文仍是删除前的状态。
+        setUndoBuffer(text: deleted, deletedCount: deleteCount, title: "恢复删除")
         performEdit {
             for _ in 0..<deleteCount { self.textDocumentProxy.deleteBackward() }
         }

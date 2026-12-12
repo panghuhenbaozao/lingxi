@@ -852,6 +852,7 @@ final class TopToolbarView: UIView {
         candidates: [PinyinCandidate],
         expanded: Bool,
         showUndo: Bool,
+        undoTitle: String? = nil,
         bannerState: ClipboardBannerState,
         aiPanelActive: Bool,
         layoutMode: KeyboardLayoutMode,
@@ -923,6 +924,9 @@ final class TopToolbarView: UIView {
         candidateBar.isHidden = !hasCandidates
         idleContainer.isHidden = hasComposingBar
         undoButton.isHidden = !showUndo || !undoConfiguredVisible
+        let accessibleUndoTitle = undoTitle ?? "撤销"
+        undoButton.setTitle(" \(accessibleUndoTitle)", for: .normal)
+        undoButton.accessibilityLabel = accessibleUndoTitle
 
         if let cmd = activeInlineCommand {
             let prefixLabel = cmd.actionTitle.isEmpty ? "✨ 执行 AI" : cmd.actionTitle

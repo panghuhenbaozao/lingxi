@@ -531,7 +531,8 @@ extension KeyboardViewController {
             guard !sel.isEmpty else { return }
             let transformed = transform.apply(to: sel)
             guard transformed != sel else { return }
-            setUndoBuffer(text: sel, wasComposing: false)
+            // 选区被整体替换：insertText 会覆盖选中内容，撤销时需把 transformed 换回原文。
+            setUndoBuffer(text: sel, currentText: transformed, title: transform.undoTitle)
             KeyboardVibrator.shared.mediumTap()
             performEdit {
                 self.textDocumentProxy.insertText(transformed)
@@ -570,7 +571,12 @@ extension KeyboardViewController {
                         isIncognito: settings.incognitoModeEnabled,
                         isSecureField: isSecureField
                     ) != nil {
-                        setUndoBuffer(text: originalFull.isEmpty ? match.command : originalFull, wasComposing: false)
+                        // 宿主正文被清空：这是纯删除，原文可原样恢复。
+                        setUndoBuffer(
+                            text: originalFull.isEmpty ? match.command : originalFull,
+                            deletedCount: match.fullMatchCount,
+                            title: "恢复已清空内容"
+                        )
                         KeyboardVibrator.shared.mediumTap()
                         performEdit {
                             for _ in 0..<match.fullMatchCount {
@@ -590,7 +596,11 @@ extension KeyboardViewController {
                     return
                 }
                 if !transformed.isEmpty {
-                    setUndoBuffer(text: originalFull.isEmpty ? match.command : originalFull, wasComposing: false)
+                    setUndoBuffer(
+                        text: originalFull.isEmpty ? match.command : originalFull,
+                        currentText: transformed,
+                        title: "撤销转换"
+                    )
                     KeyboardVibrator.shared.mediumTap()
                     performEdit {
                         for _ in 0..<match.fullMatchCount {
@@ -697,7 +707,7 @@ extension KeyboardViewController {
             } else {
                 let report = CommunicationGuardEngine.analyzeEmotion(draft)
                 if let calm = report.quickCalmSuggestions.first {
-                    setUndoBuffer(text: draft, wasComposing: false)
+                    setUndoBuffer(text: draft, currentText: calm, title: "撤销降火")
                     for _ in 0..<draft.count {
                         textDocumentProxy.deleteBackward()
                     }

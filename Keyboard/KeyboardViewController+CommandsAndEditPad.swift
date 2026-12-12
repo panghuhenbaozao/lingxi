@@ -82,7 +82,7 @@ extension KeyboardViewController {
             guard !targetLine.isEmpty else { return }
             let fixed = OfflineTextLinter.autoFix(targetLine)
             if fixed != targetLine && !fixed.isEmpty {
-                setUndoBuffer(text: targetLine, wasComposing: false)
+                setUndoBuffer(text: targetLine, currentText: fixed, title: "撤销排版")
                 KeyboardVibrator.shared.mediumTap()
                 performEdit {
                     for _ in 0..<targetLine.count {
@@ -159,7 +159,7 @@ extension KeyboardViewController {
                 if !isSecureField {
                     _ = ClipboardStore.record(sel, changeCount: hasFullAccess ? UIPasteboard.general.changeCount : nil)
                 }
-                setUndoBuffer(text: sel, wasComposing: false)
+                setUndoBuffer(text: sel, deletedCount: sel.count, title: "恢复剪切内容")
                 performEdit { self.textDocumentProxy.deleteBackward() }
             }
         case .paste:
@@ -200,7 +200,7 @@ extension KeyboardViewController {
             if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
                 let formatted = TextFormatterToolbox.collapseBlankLines(sel)
                 if formatted != sel {
-                    setUndoBuffer(text: sel, wasComposing: false)
+                    setUndoBuffer(text: sel, currentText: formatted, title: "撤销合并空行")
                     performEdit {
                         self.textDocumentProxy.deleteBackward()
                         self.textDocumentProxy.insertText(formatted)

@@ -381,20 +381,21 @@ extension KeyboardViewController {
         if !rawComposing.isEmpty {
             let cleared = rawComposing
             clearAllComposing()
-            setUndoBuffer(text: cleared, wasComposing: true)
+            setUndoBuffer(text: cleared, wasComposing: true, title: "恢复拼音")
             refreshUI()
             return
         }
 
         if let draft = aiPromptDraft, !draft.isEmpty {
-            setUndoBuffer(text: draft, wasComposing: false)
+            // AI 草稿与翻译源文本都只在键盘内部，从未写入宿主正文，必须按草稿类型记录。
+            setUndoBuffer(text: draft, wasComposing: true, title: "恢复 AI 草稿")
             aiPromptDraft = ""
             refreshToolbar()
             return
         }
 
         if isTranslateMode && !translateSourceBuffer.isEmpty {
-            setUndoBuffer(text: translateSourceBuffer, wasComposing: false)
+            setUndoBuffer(text: translateSourceBuffer, wasComposing: true, title: "恢复翻译原文")
             cancelLiveTranslation()
             translateSourceBuffer = ""
             translatePreviewText = ""
@@ -416,12 +417,12 @@ extension KeyboardViewController {
         }
         let deleted = String(deletedReversed.reversed())
         TypingStatsStore.shared.recordDelete(count: count, context: typingStatsContext())
+        setUndoBuffer(text: deleted, deletedCount: count, title: "恢复删除")
         performEdit {
             for _ in 0..<count {
                 self.textDocumentProxy.deleteBackward()
             }
         }
-        setUndoBuffer(text: deleted, wasComposing: false)
         refreshToolbar()
     }
 
@@ -1073,13 +1074,15 @@ extension KeyboardViewController {
             }
             pendingPhraseSegments.removeAll()
             if !prevRaw.isEmpty && aiPromptDraft == nil {
-                lastSelectionUndo = SelectionUndoRecord(
-                    committedText: actualInserted,
-                    rawComposing: prevRaw,
-                    prevLastCommittedWord: prevWord,
-                    inTranslateBuffer: wasInTranslate,
-                    learnRecord: learnedRecord,
-                    extraLearnRecord: combinedLearnRecord
+                let restoredBefore = replacingMarkedLen > 0
+                    ? String((beforeSnapshot ?? "").dropLast(replacingMarkedLen))
+                    : beforeSnapshot
+                setUndoBuffer(
+                    text: restoredBefore ?? "",
+                    currentText: actualInserted,
+                    wasComposing: false,
+                    title: currentCorrectedHint == nil ? "撤销选词" : "撤销纠错",
+                    selectionUndo: lastSelectionUndo
                 )
             } else {
                 lastSelectionUndo = nil
@@ -1090,6 +1093,7 @@ extension KeyboardViewController {
 
     func commitRawIfNeeded() {
         guard !rawComposing.isEmpty else { return }
+        let beforeSnapshot = hostSnapshot.isValid ? hostSnapshot.beforeInput : textDocumentProxy.documentContextBeforeInput
         let clean = rawComposing.replacingOccurrences(of: "'", with: "")
         let willInsertToHost = !clean.isEmpty && aiPromptDraft == nil && !isTranslateMode
         let replacingMarkedLen = (willInsertToHost && hasActiveMarkedText) ? activeMarkedTextLength : 0
@@ -1152,20 +1156,49 @@ extension KeyboardViewController {
         }
 
         // 3. 中文场景下的 Emoji 推荐与二元上下文下一词预测
-        if !isEnglishMode && !isSecureField, let lastWord = lastCommittedWord {
-            if settings.emojiSuggestionEnabled {
+        if !isEnglishMode && !isSecureField {
+            // Emoji 推荐以「刚上屏的那个词」为输入，它依赖 lastCommittedWord，单独门控。
+            if settings.emojiSuggestionEnabled, let lastWord = lastCommittedWord {
                 for emoji in SmartCandidateHelper.emojiPredictions(forCommittedWord: lastWord) {
                     suggestions.append(PinyinCandidate(word: emoji, py: "", lp: 2.0, consumed: 0, isExact: false, source: .smartHelper))
                 }
             }
-            if settings.bigramPredictionEnabled,
-               let nextWords = engine?.predictNext(after: lastWord, userLearning: settings.userLearningEnabled, limit: 10) {
-                for (idx, w) in nextWords.enumerated() {
+            if settings.bigramPredictionEnabled, let engine {
+                // 上文不再只用「刚上屏的那一个词」：取光标前 1~4 字的连续汉字片段，越长权重越高，
+                // 与候选排序阶段的上文观对齐。打完「今天天气」后，『今天天气』『天气』都会参与预测，
+                // 而不只是『天气』。
+                // 注意这一支**不依赖** lastCommittedWord：进程刚启动、撤销重做之后它可能是 nil，
+                // 而光标前的正文仍然可用。只有正文里找不到汉字时才退回 lastCommittedWord。
+                var contextKeys = IdlePredictionContext.keys(fromBeforeCursor: contextBefore)
+                if contextKeys.isEmpty, let lastWord = lastCommittedWord,
+                   IdlePredictionContext.isEntirelyHan(lastWord) {
+                    contextKeys = [IdlePredictionContext.Key(text: lastWord, weight: IdlePredictionContext.minimumWeight, length: lastWord.count)]
+                }
+                // 同一个下一词只保留它最好的分数；分数 = 上文权重 - 名次 × 极小量，
+                // 保证更长（信息量更大）的上文整体排在前，同一名次内顺序也稳定。
+                // 分数落在 (0, 1]，再减 1 映射到 (-1, 0]：与此前 `lp: -idx` 的量级一致，
+                // 不会压过 Emoji 与智能助手候选。
+                var bestScore: [String: Double] = [:]
+                for key in contextKeys {
+                    let nextWords = engine.predictNext(
+                        after: key.text,
+                        userLearning: settings.userLearningEnabled,
+                        limit: 10
+                    )
+                    for (idx, w) in nextWords.enumerated() {
+                        let score = key.weight - Double(idx) * 0.001
+                        if score > (bestScore[w] ?? -.infinity) { bestScore[w] = score }
+                    }
+                }
+                let ranked = bestScore.sorted { lhs, rhs in
+                    lhs.value != rhs.value ? lhs.value > rhs.value : lhs.key < rhs.key
+                }
+                for w in ranked.prefix(10).map(\.key) {
                     let word = settings.traditionalChineseEnabled ? ChineseScriptConverter.toTraditional(w, variant: settings.traditionalVariant) : w
                     suggestions.append(PinyinCandidate(
                         word: word,
                         py: "",
-                        lp: Double(-idx),
+                        lp: (bestScore[w] ?? 0) - 1.0,
                         consumed: 0,
                         isExact: false,
                         source: .prediction

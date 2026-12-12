@@ -118,6 +118,8 @@ final class KeyboardCanvasView: UIView {
     private let globeOverlayButton = UIButton(type: .custom)
     private var calibratedOffsets: [Character: (dx: Double, dy: Double)] = [:]
     private var calibratedTapCounter: Int = 0
+    /// 最近一次普通字母击键的提交时刻，用于连打期间冻结校准快照（见 TouchHitboxSafetyPolicy.shouldFreezeSnapshot）。
+    private var lastLetterCommitAt: TimeInterval?
     private let glideTrailLayer = CAShapeLayer()
     private let popupView = KeyPopupView()
 
@@ -986,23 +988,42 @@ final class KeyboardCanvasView: UIView {
                 cancelLongPress(for: existingTouch)
                 activeTouches.removeValue(forKey: existingTouch)
                 setKeyPressed(track.keyID, pressed: false)
-                commitKey(key, track: track)
+                commitKey(key, track: track, isRolloverCommit: true)
             }
         }
     }
 
-    private func commitKey(_ key: KeyModel, track: ActiveTouch) {
-        if allowsTouchLearning, !track.longPressTriggered, !track.flickedSecondary,
-           !track.flickedDown, !track.glideActive,
+    private func commitKey(_ key: KeyModel, track: ActiveTouch, isRolloverCommit: Bool = false) {
+        // 校准采样。隐私（密码框 / 无痕）与学习开关已由宿主的 allowsTouchLearning 统一把关
+        // （PrivacyGate.learnWord + userLearningEnabled），关闭时整个采样分支不进入，
+        // 因此下方按「均已允许」传入，由策略函数只负责手势形态的排除：
+        // 长按选字、上下滑取副字符、滑行，以及被另一根手指按下「抢先提交」的键——
+        // 后者的抬起并不代表用户对该键的意图结束，其落点不代表稳定手型。
+        if allowsTouchLearning,
            case .character(let primary, _, _, _) = key.kind,
-           primary.count == 1, let letter = primary.lowercased().first, letter >= "a", letter <= "z" {
+           primary.count == 1, let letter = primary.lowercased().first, letter >= "a", letter <= "z",
+           TouchHitboxSafetyPolicy.shouldRecordLetterSample(
+            isLetterKey: true,
+            isSecureField: false,
+            isIncognito: false,
+            learningEnabled: true,
+            longPressTriggered: track.longPressTriggered,
+            flicked: track.flickedSecondary || track.flickedDown,
+            glideActive: track.glideActive,
+            wasRolloverCommit: isRolloverCommit
+           ) {
             TouchOffsetCalibrator.shared.recordTouch(key: String(letter),
                 dx: Double(track.startPoint.x - key.rect.midX), dy: Double(track.startPoint.y - key.rect.midY))
-            calibratedTapCounter += 1
-            if calibratedTapCounter >= 16 {
+            calibratedTapCounter = min(calibratedTapCounter + 1, 1_000)
+            // 快照刷新延后到连打间隙：与上一键间隔不足 120ms 时视为仍在同一击键序列中，
+            // 键位归属保持稳定、不在中途漂移；序列结束后的第一次击键再统一下发新快照。
+            let now = CACurrentMediaTime()
+            if calibratedTapCounter >= 16,
+               !TouchHitboxSafetyPolicy.shouldFreezeSnapshot(lastCommitAt: lastLetterCommitAt, now: now) {
                 calibratedTapCounter = 0
                 calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
             }
+            lastLetterCommitAt = now
         }
         switch key.kind {
         case .character(let primary, let secondary, let downPunct, _):
@@ -1210,8 +1231,9 @@ final class KeyboardCanvasView: UIView {
 
     private func nearestKey(at point: CGPoint) -> KeyModel? {
         guard !keys.isEmpty else { return nil }
-        // 1. 若落点位于按键核心内圈（留出 2.0pt 边缘缓冲供手型偏移校准平滑介入），100% 忠实命中手指视觉按键
-        if let coreHit = keys.first(where: { $0.rect.insetBy(dx: 2.0, dy: 2.0).contains(point) }) {
+        // 1. 若落点位于按键核心内圈（留出边缘缓冲供手型偏移校准平滑介入），100% 忠实命中手指视觉按键。
+        //    内圈的范围由 TouchHitboxSafetyPolicy.coreHitRect 统一定义，并有测试守卫。
+        if let coreHit = keys.first(where: { TouchHitboxSafetyPolicy.coreHitRect(for: $0.rect).contains(point) }) {
             return coreHit
         }
         // 2. 键缝与边缘区域（含 A 左侧、L 右侧、Shift-Z 与 M-⌫ 间隙）：
@@ -1222,8 +1244,10 @@ final class KeyboardCanvasView: UIView {
 
         let useDynamicBias = settings.dynamicKeyHitBoxEnabled && !validNextLetters.isEmpty && !isEnglishMode
         let hasCalib = allowsTouchLearning && !calibratedOffsets.isEmpty
-        var best: KeyModel?
-        var bestDist = CGFloat.infinity
+        // 每个键各算一次「原始几何距离」；拼音合法续键只另记一个带折扣的距离，
+        // 由 TouchHitboxSafetyPolicy.resolve 统一仲裁——它只允许偏置在键缝里小胜，不许大幅翻盘。
+        var contenders: [TouchHitboxSafetyPolicy.Contender<KeyModel>] = []
+        contenders.reserveCapacity(keys.count)
         for key in keys {
             var effRect = key.rect
             var letterChar: Character?
@@ -1243,16 +1267,16 @@ final class KeyboardCanvasView: UIView {
             let edgeDY = point.y - clampedY
             let centerDX = (point.x - effRect.midX) * 0.18
             let centerDY = (point.y - effRect.midY) * 0.18
-            var dist = edgeDX * edgeDX + edgeDY * edgeDY + centerDX * centerDX + centerDY * centerDY
-            if useDynamicBias, let ch = letterChar, validNextLetters.contains(ch) {
-                dist *= 0.86
-            }
-            if dist < bestDist {
-                bestDist = dist
-                best = key
-            }
+            let rawDist = edgeDX * edgeDX + edgeDY * edgeDY + centerDX * centerDX + centerDY * centerDY
+            let isBiased = useDynamicBias && letterChar.map { validNextLetters.contains($0) } == true
+            contenders.append(.init(
+                candidate: key,
+                rawDist: rawDist,
+                biasedDist: isBiased ? rawDist * TouchHitboxSafetyPolicy.validNextLetterBias : rawDist,
+                isBiasedValidNext: isBiased
+            ))
         }
-        return best
+        return TouchHitboxSafetyPolicy.resolve(contenders) { $0.id }
     }
 }
 

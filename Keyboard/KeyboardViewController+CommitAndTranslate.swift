@@ -212,16 +212,19 @@ extension KeyboardViewController {
     }
 
     func insertDirectlyIntoHost(_ text: String) {
+        // 盘古空格可能在正文前自动补一个空格，撤销时必须删掉「实际插入」的完整内容。
+        let willAddLeadingSpace = shouldAllowPanguSpace
+            && text != "\n"
+            && (settings.panguSpaceLetters || settings.panguSpaceDigits)
+            && PanguSpacer.needsLeadingSpace(
+                beforeCursor: activeContextBeforeCursor,
+                inserting: text,
+                spaceLetters: settings.panguSpaceLetters,
+                spaceDigits: settings.panguSpaceDigits
+            )
+        let actualInserted = willAddLeadingSpace ? " " + text : text
         performEdit {
-            if self.shouldAllowPanguSpace,
-               text != "\n",
-               (self.settings.panguSpaceLetters || self.settings.panguSpaceDigits),
-               PanguSpacer.needsLeadingSpace(
-                   beforeCursor: self.activeContextBeforeCursor,
-                   inserting: text,
-                   spaceLetters: self.settings.panguSpaceLetters,
-                   spaceDigits: self.settings.panguSpaceDigits
-               ) {
+            if willAddLeadingSpace {
                 self.textDocumentProxy.insertText(" " + text)
                 if self.hostSnapshot.isValid {
                     self.hostSnapshot.beforeInput = (self.hostSnapshot.beforeInput ?? "") + " " + text
@@ -234,6 +237,10 @@ extension KeyboardViewController {
                     self.hostSnapshot.selectedText = nil
                 }
             }
+        }
+        // 整段粘贴 / AI 成稿可能很长，只给可撤回范围内（≤ 4000 字）的插入提供后悔键。
+        if actualInserted != "\n", actualInserted.count <= KeyboardUndoHistory.maximumTextLength {
+            setInsertionUndo(actualInserted, title: "撤销插入")
         }
         if text != "\n" {
             TypingStatsStore.shared.recordCommit(text: text, context: typingStatsContext(typed: false))
@@ -615,34 +622,159 @@ extension KeyboardViewController {
         )
     }
 
-    // MARK: - 撤销删除
+    // MARK: - 统一安全后悔键
 
-    func setUndoBuffer(text: String, wasComposing: Bool) {
-        guard !text.isEmpty else { return }
-        undoBuffer = (text, wasComposing)
-        undoHideTimer?.invalidate()
-        undoHideTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: false) { [weak self] _ in
-            self?.clearUndoBuffer()
+    /// 记录一次「宿主正文即将被改动」的操作，供后悔键安全撤回。
+    /// - Parameters:
+    ///   - text: 原始内容（删除前的文字 / 被替换掉的原文 / 被清空的草稿）
+    ///   - currentText: 操作后位于光标前、由本次操作产生的内容；为空表示纯删除
+    ///   - deletedCount: 纯删除时删掉的字符数，用于本地推算操作完成后的光标前文本
+    func setUndoBuffer(
+        text: String,
+        currentText: String = "",
+        wasComposing: Bool = false,
+        title: String = "恢复删除",
+        deletedCount: Int? = nil,
+        selectionUndo: SelectionUndoRecord? = nil
+    ) {
+        guard !isSecureField, !settings.incognitoModeEnabled else {
+            clearUndoBuffer()
+            return
         }
+        let operation: KeyboardUndoOperation = wasComposing
+            ? .restoreComposing
+            : (currentText.isEmpty ? .restoreDeleted : .replaceText)
+        let beforeNow = hostSnapshot.isValid ? hostSnapshot.beforeInput : textDocumentProxy.documentContextBeforeInput
+        let afterEdit: String?
+        if wasComposing {
+            afterEdit = nil
+        } else if currentText.isEmpty {
+            // 纯删除：deleteBackward 是异步 XPC，记录时正文尚未变化，本地推算删除后的结果。
+            let count = deletedCount ?? text.count
+            afterEdit = beforeNow.map { $0.count >= count ? String($0.dropLast(count)) : "" }
+        } else {
+            afterEdit = (beforeNow ?? "") + currentText
+        }
+        undoHistory.record(KeyboardUndoEntry(
+            operation: operation,
+            originalText: text,
+            currentText: currentText,
+            title: title,
+            createdAt: CACurrentMediaTime(),
+            selectionUndo: selectionUndo,
+            documentBeforeAfterEdit: afterEdit
+        ))
+        armUndoHideTimer()
         refreshToolbar()
     }
 
+    func setInsertionUndo(_ inserted: String, title: String = "撤销插入") {
+        guard !inserted.isEmpty, !settings.incognitoModeEnabled, !isSecureField else { return }
+        // 调用方在 performEdit 之后调用：hostSnapshot 已同步推进到插入后的状态，直接取用即可。
+        // 快照不可用时退化为「插入前文本 + inserted」的本地推算。
+        let afterEdit: String
+        if hostSnapshot.isValid, let current = hostSnapshot.beforeInput {
+            afterEdit = current
+        } else {
+            afterEdit = (textDocumentProxy.documentContextBeforeInput ?? "") + inserted
+        }
+        undoHistory.record(KeyboardUndoEntry(
+            operation: .removeInserted,
+            originalText: "",
+            currentText: inserted,
+            title: title,
+            createdAt: CACurrentMediaTime(),
+            documentBeforeAfterEdit: afterEdit
+        ))
+        armUndoHideTimer()
+        refreshToolbar()
+    }
+
+    private func armUndoHideTimer() {
+        undoHideTimer?.invalidate()
+        undoHideTimer = Timer.scheduledTimer(withTimeInterval: KeyboardUndoHistory.validityWindow, repeats: false) { [weak self] _ in
+            self?.clearUndoBuffer()
+        }
+    }
+
     func clearUndoBuffer() {
-        guard undoBuffer != nil else { return }
-        undoBuffer = nil
+        guard undoHistory.removeAll() else { return }
         undoHideTimer?.invalidate()
         undoHideTimer = nil
         refreshToolbar()
     }
 
-    func restoreUndoBuffer() {
-        guard let undo = undoBuffer else { return }
-        clearUndoBuffer()
-        if undo.wasComposing {
-            rawComposing = undo.deletedText
-            recomputeCandidates()
-        } else {
-            insertFinalText(undo.deletedText, checkPairing: false, recordTypingStats: false)
+    private func undoSelectionLearning(_ undo: SelectionUndoRecord?) {
+        guard let undo else { return }
+        habitBuffer.undoLearnCount += 1
+        if let rec = undo.learnRecord {
+            engine?.userLexicon.undoLearn(rec)
+            learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
         }
+        if let extra = undo.extraLearnRecord {
+            engine?.userLexicon.undoLearn(extra)
+            learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
+        }
+        if undo.learnRecord != nil || undo.extraLearnRecord != nil {
+            invalidateEngineAndCandidateCaches()
+        }
+    }
+
+    func restoreUndoBuffer() {
+        guard !isSecureField, !settings.incognitoModeEnabled,
+              let undo = undoHistory.popValid(
+                  documentBeforeInput: textDocumentProxy.documentContextBeforeInput,
+                  now: CACurrentMediaTime()
+              ) else {
+            // popValid 失败时已自行清空历史；这里负责停表、收起按钮并解释原因。
+            undoHistory.removeAll()
+            undoHideTimer?.invalidate()
+            undoHideTimer = nil
+            refreshToolbar()
+            if undoHistory.wasLastPopRejected {
+                toolbarView.showTransientNotice("内容已变化，为避免误删，已取消撤销")
+            }
+            return
+        }
+        undoHideTimer?.invalidate()
+        undoHideTimer = nil
+        lastSelectionUndo = nil
+        let deletedOriginalText = undo.operation == .replaceText ? undo.originalText : ""
+        let hostBeforeUndo = textDocumentProxy.documentContextBeforeInput
+        switch undo.operation {
+        case .restoreComposing:
+            if isTranslateMode {
+                translateSourceBuffer = undo.originalText
+                scheduleLiveTranslation(for: undo.originalText)
+            } else if aiPromptDraft != nil {
+                aiPromptDraft = undo.originalText
+            } else {
+                rawComposing = undo.originalText
+                recomputeCandidates()
+            }
+        case .restoreDeleted:
+            _ = insertFinalText(undo.originalText, checkPairing: false, recordTypingStats: false)
+        case .removeInserted:
+            performEdit {
+                for _ in 0..<undo.currentText.count { self.textDocumentProxy.deleteBackward() }
+            }
+            invalidateHostContextSnapshot()
+        case .replaceText:
+            performEdit {
+                for _ in 0..<undo.currentText.count { self.textDocumentProxy.deleteBackward() }
+                self.textDocumentProxy.insertText(undo.originalText)
+            }
+            invalidateHostContextSnapshot()
+        }
+        if let selection = undo.selectionUndo {
+            undoSelectionLearning(selection)
+            TypingStatsStore.shared.recordQuickUndo(context: typingStatsContext())
+            if !selection.rawComposing.isEmpty, aiPromptDraft == nil, !isTranslateMode {
+                rawComposing = selection.rawComposing
+                lastCommittedWord = selection.prevLastCommittedWord
+                recomputeCandidates()
+            }
+        }
+        refreshUI()
     }
 }

@@ -342,8 +342,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         set { composition.isLastInputFromGlide = newValue }
     }
 
-    // 撤销删除、双击空格句号与防吞字时序保护
-    var undoBuffer: (deletedText: String, wasComposing: Bool)?
+    // 统一后悔键、双击空格句号与防吞字时序保护；正文只存在于当前进程内存
+    var undoHistory = KeyboardUndoHistory()
     var undoHideTimer: Timer?
     var lastSpaceTapTime: CFTimeInterval = 0
     var lastInternalEditTime: CFTimeInterval = 0
@@ -499,6 +499,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         candidateComputeTask?.cancel()
         candidateComputeTask = nil
         candidateGeneration &+= 1
+        clearUndoBuffer()
         undoHideTimer?.invalidate()
         undoHideTimer = nil
 
