@@ -1,0 +1,106 @@
+# 每日只读监控：防止“线上与 git 漂移”以及安全回归悄悄发生。
+# 每天定时跑一次，任何一项不满足即让 job 失败（GitHub 会按仓库通知设置发邮件）。
+# 检查项：
+#   1. /api/v1/health 不含用户/同步计数（防止计数重新泄露）。
+#   2. /api/v1/dashboard/overview 未鉴权返回非 200（fail-closed，防止重新开放）。
+#   3. 线上 health 返回的 commit SHA == 本次 main 的 commit SHA（防止线上跑的是旧代码）。
+
+name: Backend Probe (Daily)
+
+on:
+  schedule:
+    # 每天 03:17 UTC（避开整点高峰）
+    - cron: "17 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  probe:
+    name: 生产只读探测 + 漂移检测
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 记录 main 的期望 commit
+        id: sha
+        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 探测两域名 + 校验 commit 漂移
+        env:
+          EXPECTED_SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          python - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+
+          expected = os.environ["EXPECTED_SHA"].strip()
+          urls = [
+              "https://lingxi-ime.pages.dev",
+              "https://lingxi-cloud.1455952.workers.dev",
+          ]
+          sensitive = {"users", "optedInUsers", "syncRecords", "activeDevices",
+                       "habitEvents", "aiApiLogs", "b2bClients", "b2bBillableUnits"}
+          ua = {"User-Agent": "lingxi-probe/1.0"}
+          failures = []
+
+          def get(url):
+              req = urllib.request.Request(url, headers=ua)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, json.loads(r.read().decode("utf-8", "replace"))
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", "replace")
+                  try:
+                      return e.code, json.loads(body)
+                  except Exception:
+                      return e.code, {}
+
+          for base in urls:
+              print(f"== {base} ==")
+              code, health = get(base + "/api/v1/health")
+              print("  health:", code, health)
+              if code != 200:
+                  failures.append(f"{base} health {code}")
+              leaked = sorted(sensitive & set(health.keys()))
+              if leaked:
+                  failures.append(f"{base} health leaks {leaked}")
+              commit = str(health.get("commit", ""))
+              if commit and commit != expected:
+                  failures.append(f"{base} commit drift: online={commit} expected={expected}")
+
+              code, _ = get(base + "/api/v1/dashboard/overview")
+              print("  overview:", code)
+              if code == 200:
+                  failures.append(f"{base} overview is OPEN (200)")
+
+          if failures:
+              print("\nFAIL:")
+              for f in failures:
+                  print(" -", f)
+              sys.exit(1)
+          print("\nPASS: health minimal, overview fail-closed, no commit drift")
+          PY
+
+      # 定时探测失败时开/续一个 Issue，避免只靠邮件通知被忽略（线上漂移曾持续一周未处理）。
+      - name: 失败时开 Issue 提醒
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="生产后端每日探测失败"
+          existing=$(gh issue list --state open --search "in:title $title" --json number --jq '.[0].number // empty')
+          body="每日只读探测失败，详情：$RUN_URL"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

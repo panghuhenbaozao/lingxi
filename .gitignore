@@ -24,3 +24,21 @@ Tools/data/rime_wubi/
 Server/*.sqlite3*
 .lingxi_ui_backup/
 推送到GitHub.bat
+
+# Cloudflare Workers / Wrangler local state & forensics (may contain production artifacts)
+.wrangler/
+CloudflareWorker/.wrangler/
+CloudflareWorker/forensics/
+d1-backup-*/
+*.wrangler.toml
+.dev.vars
+
+# 部署清单含 Cloudflare 账号邮箱与 Account ID，仓库公开，不入库
+docs/DEPLOY_CHECKLIST_*.md
+
+# 引擎评测生成物（CI 里由 build_corpus.py / gen_inputs.py 现场生成）
+Tools/eval/out/
+
+# 本地代理工具的工作目录与分批提交脚本
+.superpowers/
+分批提交8.1.bat

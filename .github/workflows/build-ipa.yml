@@ -3,7 +3,14 @@ name: Build & Test Lingxi iOS IPA
 on:
   push:
     branches: [ main, master, 'feat/**' ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
+
+# 同一分支/PR 连续推送时取消旧的运行，避免排队等 20+ 分钟才看到最新结果。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
