@@ -368,7 +368,7 @@ async function refreshAll() {
     renderProfiles();
     renderPacks(OV.communityPacks || []);
     renderB2B(OV.b2bClients || []);
-    renderAudits(OV.consentLogs || [], OV.b2bAuditLogs || []);
+    renderAudits(OV.consentSummary || {}, OV.b2bAuditLogs || []);
     loadRelay();
     if (MY_TOKEN) loadMe();
   } catch (e) {
@@ -511,13 +511,15 @@ function renderB2B(clients) {
   tb.innerHTML = clients.map(c => '<tr><td><strong>' + esc(c.org) + '</strong></td><td class="mono">' + esc(c.keyPrefix) + '</td><td class="mono" style="font-size:11px">' + esc(c.scopes) + '</td><td class="mono">' + c.callCount + ' 次 / ' + c.billableUnits + ' 单元</td><td><button class="btn" style="padding:4px 10px" data-b2b-id="' + esc(c.id) + '" onclick="simB2B(this.dataset.b2bId)">模拟计费查询</button></td></tr>').join('');
 }
 
-function renderAudits(consents, audits) {
+function renderAudits(consentSummary, audits) {
   const rows = [];
-  consents.forEach(c => rows.push({ ts: c.at, who: '用户授权 (' + esc(String(c.userID).slice(0,6)) + ')', sc: esc(c.scope), st: c.granted ? '✓ 已授权 (' + esc(c.policyVersion) + ')' : '✕ 已撤回' }));
+  const cs = consentSummary || {};
+  (cs.byScope || []).forEach(c => rows.push({ ts: 0, who: '用户授权', sc: esc(c.scope), st: (c.granted || 0) + ' 授权 / ' + (c.revoked || 0) + ' 撤回' }));
+  if (cs.total) rows.push({ ts: 0, who: '合计', sc: '授权记录', st: cs.total + ' 条（' + (cs.granted || 0) + ' 授权 / ' + (cs.revoked || 0) + ' 撤回）' });
   audits.forEach(a => rows.push({ ts: a.createdAt, who: 'B端 (' + esc(a.org) + ')', sc: esc(a.endpoint) + ' [' + esc(a.scopeUsed) + ']', st: 'HTTP ' + a.statusCode + ' · 计费+1' }));
   rows.sort((a,b) => b.ts - a.ts);
   const tb = document.getElementById('audit-tb');
-  tb.innerHTML = rows.length ? rows.slice(0, 25).map(r => '<tr><td class="mono" style="font-size:11px">' + fmtTime(r.ts) + '</td><td>' + r.who + '</td><td class="mono" style="font-size:11px">' + r.sc + '</td><td>' + r.st + '</td></tr>').join('') : '<tr><td colspan="4" style="color:var(--mut)">暂无审计流水</td></tr>';
+  tb.innerHTML = rows.length ? rows.slice(0, 25).map(r => '<tr><td class="mono" style="font-size:11px">' + (r.ts ? fmtTime(r.ts) : '—') + '</td><td>' + r.who + '</td><td class="mono" style="font-size:11px">' + r.sc + '</td><td>' + r.st + '</td></tr>').join('') : '<tr><td colspan="4" style="color:var(--mut)">暂无审计流水</td></tr>';
 }
 
 const LXRL_PREFIX = 'LXRL1:';

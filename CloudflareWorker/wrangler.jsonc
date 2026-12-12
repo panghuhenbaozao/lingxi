@@ -16,5 +16,16 @@
       "database_name": "lingxi-cloud-db",
       "database_id": "9c67a7f3-bdbe-44da-86d6-66f46bd6022e"
     }
-  ]
+  ],
+  "env": {
+    "staging": {
+      "name": "lingxi-cloud-staging",
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "lingxi-cloud-db-staging"
+        }
+      ]
+    }
+  }
 }

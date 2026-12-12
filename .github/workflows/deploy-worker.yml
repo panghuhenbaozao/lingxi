@@ -1,0 +1,297 @@
+# 后端（Cloudflare Worker + D1）部署流水线。
+# 只在 CloudflareWorker/** 等后端相关路径变动时触发，也支持手动 workflow_dispatch。
+# 流程：契约/端到端测试 → 部署 staging 冒烟 →
+# 生产（需人工批准 environment: production）→ Time Travel 书签 → D1 迁移 →
+# versions upload（原子携带密钥）→ versions deploy 100% → probe_backend.py 验收（含 commit 校验）→ 失败自动回滚。
+#
+# 所需 GitHub Secrets（最小权限）：
+#   CLOUDFLARE_API_TOKEN   账户 API Token。最小权限 scopes 建议：
+#                          - Workers Scripts: Edit
+#                          - D1 Databases: Edit
+#                          - Account Resources: Read（用于解析 D1/Worker 资源）
+#   CLOUDFLARE_ACCOUNT_ID  账户 ID（Cloudflare 控制台右侧栏可见；不要写进仓库）
+#   CLOUDFLARE_D1_NAME     （可选，默认 lingxi-cloud-db）生产 D1 名
+#   JWT_SECRET_PROD        生产 JWT_SECRET（256-bit 随机值，≥16 位）
+#   ADMIN_TOKEN_PROD       生产 ADMIN_TOKEN（独立随机值，勿与 JWT_SECRET 复用）
+#   ACCESS_TEAM_DOMAIN / ACCESS_AUD（可选）Cloudflare Access 配置，两者同时配置时管理路由强制校验
+# 所需 GitHub Environment Variables（staging）：
+#   STAGING_URL            预发 Worker 地址（如 https://lingxi-cloud-staging.<subdomain>.workers.dev）
+# 说明：切勿把真实令牌写进本文件或提交历史；一律用 GitHub Secrets 注入。
+
+name: Deploy Worker
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "CloudflareWorker/**"
+      - "Tests/test_backend_contract.py"
+      - "Tools/e2e_backend_local.py"
+      - "Tools/probe_backend.py"
+      - ".github/workflows/deploy-worker.yml"
+
+concurrency:
+  group: deploy-worker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: 契约测试 + 本地端到端
+    runs-on: ubuntu-latest
+    env:
+      JWT_SECRET: test-local-jwt-secret-0123456789abcdef
+      ADMIN_TOKEN: test-local-admin-token-0123456789
+      GIT_SHA: testsha123456
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 wrangler（v4）
+        working-directory: CloudflareWorker
+        run: npm i --no-save wrangler@4
+
+      - name: 应用本地 D1 迁移（Miniflare 本地库）
+        working-directory: CloudflareWorker
+        run: npx wrangler d1 migrations apply lingxi-cloud-db --local --force
+
+      - name: 起本地 Worker（wrangler dev --local，含 ADMIN_TOKEN）
+        working-directory: CloudflareWorker
+        run: |
+          npx wrangler dev --local --ip 127.0.0.1 --port 8787 \
+            --var "JWT_SECRET:$JWT_SECRET" \
+            --var "ADMIN_TOKEN:$ADMIN_TOKEN" \
+            --var "GIT_SHA:$GIT_SHA" > /tmp/wrangler-dev.log 2>&1 &
+          echo $! > /tmp/wrangler-dev.pid
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8787/api/v1/health >/dev/null && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8787/api/v1/health
+
+      - name: Python 契约测试（对本地 Worker 跑）
+        working-directory: CloudflareWorker
+        env:
+          LINGXI_TEST_BASE_URL: http://127.0.0.1:8787
+          LINGXI_TEST_ADMIN_TOKEN: ${{ env.ADMIN_TOKEN }}
+        run: python ../Tests/test_backend_contract.py -v
+
+      - name: 端到端脚本（模拟 5.1.4 App + 旧密钥伪造 token + 看板最小化）
+        working-directory: CloudflareWorker
+        run: |
+          python ../Tools/e2e_backend_local.py \
+            --base-url http://127.0.0.1:8787 \
+            --admin-token "$ADMIN_TOKEN"
+
+      - name: 探测脚本（本地 Worker 验收）
+        working-directory: CloudflareWorker
+        run: |
+          python ../Tools/probe_backend.py \
+            --url http://127.0.0.1:8787 \
+            --expect-commit "${GIT_SHA:0:12}"
+
+      - name: Python 契约测试（Python 参考实现全量）
+        run: python -m unittest discover -s Tests -p "test_backend_contract.py" -v
+
+      - name: 验证未配置 ADMIN_TOKEN 时 fail-closed（503）
+        working-directory: CloudflareWorker
+        run: |
+          npx wrangler dev --local --ip 127.0.0.1 --port 8788 \
+            --var "JWT_SECRET:$JWT_SECRET" \
+            --var "GIT_SHA:$GIT_SHA" > /tmp/wrangler-dev-noadmin.log 2>&1 &
+          echo $! > /tmp/wrangler-dev-noadmin.pid
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8788/api/v1/health >/dev/null && break
+            sleep 1
+          done
+          STATUS=$(curl -s -o /tmp/overview-503.json -w '%{http_code}' http://127.0.0.1:8788/api/v1/dashboard/overview)
+          cat /tmp/overview-503.json && echo
+          [ "$STATUS" = "503" ] || { echo "::error::未配置 ADMIN_TOKEN 时应返回 503，实际 $STATUS"; exit 1; }
+          python ../Tools/probe_backend.py --url http://127.0.0.1:8788 --expect-commit "${GIT_SHA:0:12}"
+
+      - name: 清理本地 Worker 进程
+        if: always()
+        run: |
+          for pidfile in /tmp/wrangler-dev.pid /tmp/wrangler-dev-noadmin.pid; do
+            if [ -f "$pidfile" ]; then
+              kill "$(cat "$pidfile")" 2>/dev/null || true
+            fi
+          done
+
+      - name: 输出日志（失败时排错）
+        if: failure()
+        run: |
+          [ -f /tmp/wrangler-dev.log ] && { echo "=== wrangler-dev.log ==="; cat /tmp/wrangler-dev.log; }
+          [ -f /tmp/wrangler-dev-noadmin.log ] && { echo "=== wrangler-dev-noadmin.log ==="; cat /tmp/wrangler-dev-noadmin.log; }
+
+  deploy-staging:
+    name: 部署 staging 并冒烟
+    needs: test
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 wrangler（v4）
+        working-directory: CloudflareWorker
+        run: npm i --no-save wrangler@4
+
+      - name: 校验 staging 前置配置
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          if [ -z "$STAGING_URL" ]; then
+            echo "::error::未配置 staging 环境变量 vars.STAGING_URL（且请确认已在 Cloudflare 创建 lingxi-cloud-db-staging 并在 wrangler.jsonc 填写 database_id）"
+            exit 1
+          fi
+
+      - name: 部署 staging（独立 Worker + 独立 D1）
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler d1 migrations apply lingxi-cloud-db-staging --remote --env staging --force
+          npx wrangler deploy --env staging --var "GIT_SHA:$GITHUB_SHA"
+
+      - name: staging 冒烟
+        working-directory: CloudflareWorker
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          echo "STAGING_URL=$STAGING_URL"
+          python ../Tools/probe_backend.py \
+            --url "$STAGING_URL" \
+            --expect-commit "${GITHUB_SHA:0:12}" \
+            --retries 5 \
+            --retry-delay 5
+
+  deploy-production:
+    name: 部署生产（人工批准）
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    # 人工批准闸门：在 GitHub 仓库 Settings → Environments → production 配置 required reviewers
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 wrangler（v4）
+        working-directory: CloudflareWorker
+        run: npm i --no-save wrangler@4
+
+      # 不在 runner 上导出 D1：导出文件随 job 结束销毁，若上传为 artifact 又会把用户数据暴露在公开仓库。
+      # 改为记录 D1 Time Travel 书签（D1 自带 30 天时间点恢复），出事时：
+      #   npx wrangler d1 time-travel restore <D1_NAME> --bookmark <下面打印的书签>
+      - name: 记录生产 D1 恢复点（Time Travel 书签）
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_NAME: ${{ secrets.CLOUDFLARE_D1_NAME }}
+        run: npx wrangler d1 time-travel info "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}"
+
+      - name: 应用生产 D1 迁移
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_NAME: ${{ secrets.CLOUDFLARE_D1_NAME }}
+        run: npx wrangler d1 migrations apply "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}" --remote --force
+
+      # 通过 `versions upload --secrets-file` 将代码、变量与密钥原子写入新版本（不触碰当前线上流量），
+      # 避免 `wrangler secret put` 提前修改线上旧版本，也避免存在未发布版本时 `secret put` 报错。
+      - name: 上传版本并原子注入生产密钥（不发布）
+        id: upload
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET_PROD }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN_PROD }}
+          ACCESS_TEAM_DOMAIN: ${{ secrets.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
+        run: |
+          set -euo pipefail
+          if [ "${#JWT_SECRET}" -lt 16 ]; then
+            echo "::error::JWT_SECRET_PROD 未配置或长度小于 16 位（5.2.0 会在登录/鉴权返回 503）"
+            exit 1
+          fi
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "::error::ADMIN_TOKEN_PROD 未配置"
+            exit 1
+          fi
+          umask 077
+          SECRETS_FILE=$(mktemp /tmp/lingxi-secrets-XXXXXX.json)
+          trap 'rm -f "$SECRETS_FILE"' EXIT
+          python - <<'PY' > "$SECRETS_FILE"
+          import json, os
+          payload = {
+              "JWT_SECRET": os.environ["JWT_SECRET"],
+              "ADMIN_TOKEN": os.environ["ADMIN_TOKEN"],
+          }
+          team = os.environ.get("ACCESS_TEAM_DOMAIN", "").strip()
+          aud = os.environ.get("ACCESS_AUD", "").strip()
+          if team and aud:
+              payload["ACCESS_TEAM_DOMAIN"] = team
+              payload["ACCESS_AUD"] = aud
+          print(json.dumps(payload))
+          PY
+          npx wrangler versions upload --env="" \
+            --var "GIT_SHA:$GITHUB_SHA" \
+            --secrets-file "$SECRETS_FILE" | tee upload.log
+          VID=$(grep -oiE 'Worker Version ID:\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' upload.log \
+            | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n1)
+          if [ -z "$VID" ]; then echo "::error::未能从 wrangler 输出解析 Version ID"; exit 1; fi
+          echo "version_id=$VID" >> "$GITHUB_OUTPUT"
+
+      # 发布前的行为验证由 deploy-staging 的冒烟负责，这里直接切流量并验收。
+
+      - name: 发布到 100%
+        id: deploy
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler versions deploy --env="" \
+            "${{ steps.upload.outputs.version_id }}@100%" \
+            --yes \
+            --message "CI deploy ${GITHUB_SHA:0:12}"
+
+      - name: 生产验收探测（含 commit 校验与防缓存）
+        working-directory: CloudflareWorker
+        run: |
+          python ../Tools/probe_backend.py \
+            --expect-commit "${GITHUB_SHA:0:12}" \
+            --retries 5 \
+            --retry-delay 5
+
+      # 只有真正执行过发布（成功后验收失败，或发布本身失败）才回滚；
+      # 迁移/上传等发布前步骤失败时线上未变，回滚反而会把线上切到更旧的版本。
+      # wrangler rollback 不带版本号 = 回到上一次 100% 部署，比按 versions list 下标取值可靠。
+      - name: 失败自动回滚
+        if: failure() && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure')
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler rollback --env="" --yes \
+            --message "auto rollback after failed run ${{ github.run_id }}"

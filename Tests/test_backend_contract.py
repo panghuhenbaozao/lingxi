@@ -13,6 +13,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,17 +29,31 @@ class BackendContractTests(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory(prefix="lingxi-contract-")
         self.db_path = Path(self._tmpdir.name) / "contract.sqlite3"
-        self.server = lingxi_server.create_server("127.0.0.1", 0, self.db_path, quiet=True)
-        self.port = self.server.server_address[1]
-        self.base_url = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
+        self._run_id = uuid.uuid4().hex[:8]
+        # 若设置了 LINGXI_TEST_BASE_URL，则改为对一个已运行的 Worker（如 wrangler dev --local
+        # 或预发/生产实例）跑 HTTP 契约测试，而不启动 Python 参考服务。依赖 Python 参考实现内部
+        # 的用例会在此模式下自动跳过（见各用例的 self.server is None 判断）。
+        self._remote_base = os.environ.get("LINGXI_TEST_BASE_URL", "").strip()
+        if self._remote_base:
+            self.base_url = self._remote_base.rstrip("/")
+            self.server = None
+        else:
+            self.server = lingxi_server.create_server("127.0.0.1", 0, self.db_path, quiet=True)
+            self.port = self.server.server_address[1]
+            self.base_url = f"http://127.0.0.1:{self.port}"
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
         self._prev_admin = os.environ.get("LINGXI_ADMIN_TOKEN")
         os.environ.pop("LINGXI_ADMIN_TOKEN", None)
 
+    def _require_local_server(self):
+        if self.server is None:
+            self.skipTest("Python reference server not running in LINGXI_TEST_BASE_URL mode")
+
     def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
         self._tmpdir.cleanup()
         if self._prev_admin is None:
             os.environ.pop("LINGXI_ADMIN_TOKEN", None)
@@ -74,13 +89,47 @@ class BackendContractTests(unittest.TestCase):
         self.assertNotIn("serverStats", body)
 
     def test_admin_endpoints_fail_closed_503_then_401_then_200(self):
-        # Unset LINGXI_ADMIN_TOKEN -> 503 ADMIN_NOT_CONFIGURED
-        for method, route, payload in [
+        admin_cases = [
             ("GET", "/api/v1/dashboard/overview", None),
             ("POST", "/api/v1/b2b/clients", {"org": "ContractCorp"}),
             ("POST", "/api/v1/dashboard/seed-demo", {}),
             ("POST", "/api/v1/community/packs", {"name": "测试包", "tsv": "cs\t测试\n"}),
-        ]:
+        ]
+
+        if self.server is None:
+            # 外部服务（如 wrangler dev --local）的 ADMIN_TOKEN 由外部进程环境决定，
+            # Python 测试进程无法在运行时动态切换它。根据是否传入 LINGXI_TEST_ADMIN_TOKEN
+            # 验证对应模式下的 fail-closed 行为。
+            external_admin = os.environ.get("LINGXI_TEST_ADMIN_TOKEN", "").strip()
+            for method, route, payload in admin_cases:
+                code, body = self.request_json(method, route, payload)
+                err_code = body.get("error", {}).get("code")
+                if external_admin:
+                    self.assertEqual(code, 401, f"{method} {route} without token should return 401, got {code}: {body}")
+                    self.assertEqual(err_code, "ADMIN_AUTH_REQUIRED")
+                else:
+                    self.assertIn(code, (401, 503), f"{method} {route} must fail-closed (401/503), got {code}: {body}")
+                    expected_code = "ADMIN_NOT_CONFIGURED" if code == 503 else "ADMIN_AUTH_REQUIRED"
+                    self.assertEqual(err_code, expected_code)
+
+            code_wrong, wrong_body = self.request_json(
+                "GET", "/api/v1/dashboard/overview", headers={"X-Admin-Token": "wrong"}
+            )
+            if external_admin:
+                self.assertEqual(code_wrong, 401)
+                self.assertEqual(wrong_body.get("error", {}).get("code"), "ADMIN_AUTH_REQUIRED")
+                code_ok, overview = self.request_json(
+                    "GET", "/api/v1/dashboard/overview", headers={"X-Admin-Token": external_admin}
+                )
+                self.assertEqual(code_ok, 200)
+                self.assertIn("stats", overview)
+                self.assertEqual(overview.get("version"), lingxi_server.SERVER_VERSION)
+            else:
+                self.assertIn(code_wrong, (401, 503))
+            return
+
+        # Unset LINGXI_ADMIN_TOKEN -> 503 ADMIN_NOT_CONFIGURED
+        for method, route, payload in admin_cases:
             code, body = self.request_json(method, route, payload)
             self.assertEqual(code, 503, f"{method} {route} should fail-closed 503, got {code}: {body}")
             self.assertEqual(body.get("error", {}).get("code"), "ADMIN_NOT_CONFIGURED")
@@ -99,17 +148,18 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(overview.get("version"), lingxi_server.SERVER_VERSION)
 
     def test_clipboard_relay_contract_fields_and_sensitive_filter(self):
+        pair_code = f"pc{self._run_id}"
         code, created = self.request_json(
             "POST",
             "/api/v1/relay/clipboard",
-            {"pairCode": "654321", "contentText": "验证码 123456 请查收", "senderDevice": "UnitTest"},
+            {"pairCode": pair_code, "contentText": "验证码 123456 请查收", "senderDevice": "UnitTest"},
         )
         self.assertEqual(code, 201)
         for key in ("id", "pairCode", "contentText", "category", "extractedCode", "senderDevice", "createdAt"):
             self.assertIn(key, created)
         self.assertEqual(created["extractedCode"], "123456")
 
-        code_get, pulled = self.request_json("GET", "/api/v1/relay/clipboard?code=654321")
+        code_get, pulled = self.request_json("GET", f"/api/v1/relay/clipboard?code={pair_code}")
         self.assertEqual(code_get, 200)
         self.assertEqual(len(pulled["items"]), 1)
         self.assertEqual(pulled["items"][0]["contentText"], "验证码 123456 请查收")
@@ -117,7 +167,7 @@ class BackendContractTests(unittest.TestCase):
         code_blocked, _ = self.request_json(
             "POST",
             "/api/v1/relay/clipboard",
-            {"pairCode": "654321", "contentText": "LXBRIDGE1:should-never-relay"},
+            {"pairCode": pair_code, "contentText": "LXBRIDGE1:should-never-relay"},
         )
         self.assertEqual(code_blocked, 400)
 
@@ -125,7 +175,7 @@ class BackendContractTests(unittest.TestCase):
         code, reg = self.request_json(
             "POST",
             "/api/v1/auth/register",
-            {"email": "consent@lingxi.im", "username": "consent_user", "password": "password123"},
+            {"email": f"consent-{self._run_id}@lingxi.im", "username": f"consent_user_{self._run_id}", "password": "password123"},
         )
         self.assertEqual(code, 201)
         self.assertFalse(reg.get("analyticsOptIn"))
@@ -271,6 +321,7 @@ class BackendContractTests(unittest.TestCase):
             return err.code, dict(err.headers), json.loads(err.read().decode("utf-8"))
 
     def test_server_security_headers_body_limits_rate_limit_and_sanitized_500(self):
+        self._require_local_server()
         code, hdrs, _ = self._raw_request("GET", "/api/v1/health", headers={"X-Request-Id": "req-wave4-check"})
         self.assertEqual(code, 200)
         self.assertEqual(hdrs.get("X-Request-Id"), "req-wave4-check")
@@ -334,6 +385,7 @@ class BackendContractTests(unittest.TestCase):
         )
 
     def test_apple_auth_rejects_unverified_and_verifies_rs256_jwt(self):
+        self._require_local_server()
         p = 0xC000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000123460D
         q = 0xC00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000076543ED
         e = 65537
@@ -412,6 +464,7 @@ class BackendContractTests(unittest.TestCase):
                 os.environ["LINGXI_APPLE_JWKS_JSON"] = prev_jwks
 
     def test_passkey_prevents_credential_hijack_and_enforces_webauthn_checks(self):
+        self._require_local_server()
         priv_d = 0x519B423D715F8B581F4FA8EE59F4771A5B44C8130B4E3EACCA54A56DDA72B464
         pub_pt = lingxi_server._p256_scalar_mult(priv_d, lingxi_server._P256_G)
         assert pub_pt is not None
@@ -502,10 +555,11 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(ok_resp.get("userID"), reg.get("userID"))
 
     def test_password_change_revokes_refresh_tokens_and_batch_caps_enforced(self):
+        email = f"revoke-{self._run_id}@lingxi.im"
         c_reg, reg = self.request_json(
             "POST",
             "/api/v1/auth/register",
-            {"email": "revoke@lingxi.im", "username": "revoke_user", "password": "oldpassword123"},
+            {"email": email, "username": f"revoke_user_{self._run_id}", "password": "oldpassword123"},
         )
         self.assertEqual(c_reg, 201)
         old_refresh = reg["refreshToken"]
@@ -526,7 +580,7 @@ class BackendContractTests(unittest.TestCase):
         c_login, login_res = self.request_json(
             "POST",
             "/api/v1/auth/login",
-            {"account": "revoke@lingxi.im", "password": "newpassword123"},
+            {"account": email, "password": "newpassword123"},
         )
         self.assertEqual(c_login, 200)
         fresh_bearer = {"Authorization": f"Bearer {login_res['accessToken']}"}
@@ -555,6 +609,7 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(ana_res.get("error", {}).get("code"), "BATCH_TOO_LARGE")
 
     def test_random_persisted_jwt_secret_and_xss_csp_worker_hardening(self):
+        self._require_local_server()
         handler_db = self.server.RequestHandlerClass.db
         self.assertNotEqual(handler_db.jwt_secret, "lingxi-dev-hmac-secret-change-in-prod")
         self.assertGreaterEqual(len(handler_db.jwt_secret), 32)
@@ -592,7 +647,7 @@ class BackendContractTests(unittest.TestCase):
         c_reg, reg = self.request_json(
             "POST",
             "/api/v1/auth/register",
-            {"email": "seqpull@lingxi.im", "username": "seqpull_user", "password": "password123"},
+            {"email": f"seqpull-{self._run_id}@lingxi.im", "username": f"seqpull_user_{self._run_id}", "password": "password123"},
         )
         self.assertEqual(c_reg, 201)
         bearer = {"Authorization": f"Bearer {reg['accessToken']}"}
@@ -623,18 +678,21 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(all_keys, {"k0", "k1", "k2"})
 
     def test_duplicate_username_login_returns_409_ambiguous_account_and_email_still_works(self):
-        for email in ("dup1@lingxi.im", "dup2@lingxi.im"):
+        dup1 = f"dup1-{self._run_id}@lingxi.im"
+        dup2 = f"dup2-{self._run_id}@lingxi.im"
+        shared_nick = f"shared_nick_{self._run_id}"
+        for email in (dup1, dup2):
             c_reg, _ = self.request_json(
                 "POST",
                 "/api/v1/auth/register",
-                {"email": email, "username": "shared_nick", "password": "password123"},
+                {"email": email, "username": shared_nick, "password": "password123"},
             )
             self.assertEqual(c_reg, 201)
 
         c_amb, amb_body = self.request_json(
             "POST",
             "/api/v1/auth/login",
-            {"account": "shared_nick", "password": "password123"},
+            {"account": shared_nick, "password": "password123"},
         )
         self.assertEqual(c_amb, 409)
         self.assertEqual(amb_body.get("error", {}).get("code"), "AMBIGUOUS_ACCOUNT")
@@ -642,10 +700,10 @@ class BackendContractTests(unittest.TestCase):
         c_ok, ok_body = self.request_json(
             "POST",
             "/api/v1/auth/login",
-            {"account": "dup2@lingxi.im", "password": "password123"},
+            {"account": dup2, "password": "password123"},
         )
         self.assertEqual(c_ok, 200)
-        self.assertEqual(ok_body.get("email"), "dup2@lingxi.im")
+        self.assertEqual(ok_body.get("email"), dup2)
 
     def test_worker_d1_migration_has_server_seq_index_and_apple_sub_hash(self):
         for sql_path in (

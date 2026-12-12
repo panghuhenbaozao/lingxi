@@ -1,4 +1,5 @@
 import { DASHBOARD_HTML } from "./dashboard.js";
+import { verifyAccessAssertion } from "./access.js";
 
 const VERSION = "5.2.0";
 const ACCESS_TTL_SEC = 86400;
@@ -66,6 +67,19 @@ const eqSafe = (a, b) => {
   if (ab.length !== bb.length) return false;
   let d = 0;
   for (let i = 0; i < ab.length; i++) d |= ab[i] ^ bb[i];
+  return d === 0;
+};
+// Constant-time secret comparison for high-entropy secrets (ADMIN_TOKEN, HMAC tags).
+// Unlike eqSafe, it does NOT early-return on length: it iterates over the longer
+// input with zero-padding so timing does not depend on a length mismatch, and
+// reports equality only from the accumulated XOR delta.
+const ctEqualSecret = (a, b) => {
+  const ab = enc.encode(String(a ?? ""));
+  const bb = enc.encode(String(b ?? ""));
+  const n = Math.max(ab.length, bb.length);
+  if (n === 0) return false;
+  let d = ab.length ^ bb.length;
+  for (let i = 0; i < n; i++) d |= (ab[i] || 0) ^ (bb[i] || 0);
   return d === 0;
 };
 const sha256 = async (t) => toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(t))));
@@ -259,7 +273,7 @@ const HTML_SECURITY_HEADERS = {
 const jres = (d, s = 200, extraHeaders = null) =>
   new Response(JSON.stringify(d), {
     status: s,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...CORS, ...(extraHeaders || {}) }
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS, ...(extraHeaders || {}) }
   });
 const eres = (s, c, m, extraFields = null, extraHeaders = null) =>
   jres({ error: { code: c, message: m, ...(extraFields || {}) } }, s, extraHeaders);
@@ -269,6 +283,25 @@ function maskEmail(email) {
   const at = s.indexOf("@");
   if (at <= 1) return s ? "***" : "";
   return `${s.slice(0, Math.min(2, at))}***${s.slice(at)}`;
+}
+
+// 将 consent_records 明细聚合成计数，避免在 overview 里回传 userID/scope/时间戳等明细。
+function buildConsentSummary(rows) {
+  const byScope = new Map();
+  let granted = 0;
+  let revoked = 0;
+  for (const r of rows) {
+    const scope = String(r.scope || "unknown");
+    if (!byScope.has(scope)) byScope.set(scope, { scope, granted: 0, revoked: 0 });
+    const entry = byScope.get(scope);
+    if (Number(r.granted) === 1) { entry.granted += 1; granted += 1; } else { entry.revoked += 1; revoked += 1; }
+  }
+  return {
+    total: rows.length,
+    granted,
+    revoked,
+    byScope: [...byScope.values()].sort((a, b) => b.granted + b.revoked - (a.granted + a.revoked))
+  };
 }
 
 function isSensitiveClipboardText(text) {
@@ -288,10 +321,14 @@ function checkAdminAccess(request, env) {
   const auth = request.headers.get("Authorization") || "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   const provided = hdrToken || bearer;
-  return { configured: true, authorized: Boolean(provided && eqSafe(provided, expected)) };
+  return { configured: true, authorized: Boolean(provided && ctEqualSecret(provided, expected)) };
 }
 
-function requireAdmin(request, env, actionLabel) {
+async function requireAdmin(request, env, actionLabel) {
+  const access = await verifyAccessAssertion(request, env);
+  if (access.enforced && !access.ok) {
+    return eres(403, "ACCESS_DENIED", `${actionLabel}需要通过 Cloudflare Access 校验（Cf-Access-Jwt-Assertion）`);
+  }
   const admin = checkAdminAccess(request, env);
   if (!admin.configured) {
     return eres(503, "ADMIN_NOT_CONFIGURED", `${actionLabel}需要服务端先配置 ADMIN_TOKEN 环境变量（已启用 fail-closed 安全保护）`);
@@ -737,13 +774,12 @@ async function handleRequest(request, env, requestId) {
         });
       }
       if (m === "GET" && (path === "/api/v1/health" || path === "/v1/health")) {
-        return jres({ ok: true, status: "ok", service: "lingxi-cloud-backend-cf", version: VERSION });
+        return jres({ ok: true, status: "ok", service: "lingxi-cloud-backend-cf", version: VERSION, commit: String(env?.GIT_SHA || "unknown").slice(0, 12) });
       }
 
       if (m === "GET" && path === "/api/v1/dashboard/overview") {
-        const denied = requireAdmin(request, env, "访问管理看板");
+        const denied = await requireAdmin(request, env, "访问管理看板");
         if (denied) return denied;
-        const admin = { authorized: true };
         const [stats, profRes, nsRes, devRes, b2bRes, conRes, audRes, packs] = await Promise.all([
           getStats(env),
           env.DB.prepare("SELECT u.id AS user_id,u.username,u.email,p.* FROM users u LEFT JOIN user_typing_profiles p ON p.user_id=u.id ORDER BY u.last_login_at DESC LIMIT 50").all(),
@@ -768,9 +804,9 @@ async function handleRequest(request, env, requestId) {
             ab[k].avgLatencyMs = v.avgLatencyMs || 0;
           }
           profiles.push({
-            userID: admin.authorized ? r.user_id : String(r.user_id || "").slice(0, 8),
+            userID: String(r.user_id || "").slice(0, 8) + "…",
             username: r.username || "灵犀用户",
-            email: admin.authorized ? (r.email || "") : maskEmail(r.email),
+            email: maskEmail(r.email),
             primaryScheme: r.primary_scheme || "quanpin",
             primaryLayout: r.primary_layout || "qwerty26",
             avgCPM: r.avg_cpm || 0,
@@ -795,7 +831,8 @@ async function handleRequest(request, env, requestId) {
           profiles,
           communityPacks: packs,
           b2bClients: b2bRes.results || [],
-          consentLogs: (conRes.results || []).map((c) => ({ ...c, granted: Boolean(c.granted) })),
+          // 最小化：只返回授权计数聚合，不返回 consentLogs 明细（userID/scope/时间戳）。
+          consentSummary: buildConsentSummary(conRes.results || []),
           b2bAuditLogs: audRes.results || []
         });
       }
@@ -839,7 +876,7 @@ async function handleRequest(request, env, requestId) {
         return jres({ packs: await listPacks(env) });
       }
       if (m === "POST" && path === "/api/v1/community/packs") {
-        const denied = requireAdmin(request, env, "发布社区词包");
+        const denied = await requireAdmin(request, env, "发布社区词包");
         if (denied) return denied;
         const b = await rjson(request);
         if (!b.name?.trim() || !b.tsv?.trim()) return eres(400, "BAD_REQUEST", "词包名称与 TSV 不能为空");
@@ -850,7 +887,7 @@ async function handleRequest(request, env, requestId) {
         return jres({ ok: true, id }, 201);
       }
       if (m === "DELETE" && path.startsWith("/api/v1/community/packs/")) {
-        const denied = requireAdmin(request, env, "删除社区词包");
+        const denied = await requireAdmin(request, env, "删除社区词包");
         if (denied) return denied;
         const packId = decodeURIComponent(path.slice("/api/v1/community/packs/".length));
         await env.DB.prepare("DELETE FROM community_lexicons WHERE id=?").bind(packId).run();
@@ -1340,7 +1377,7 @@ async function handleRequest(request, env, requestId) {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const [recs, devs, consents, prof] = await Promise.all([
-          env.DB.prepare("SELECT namespace, record_key AS key, lamport_ts AS lamportTS, device_id AS deviceID, tombstone, updated_at AS updatedAt FROM sync_records WHERE user_id=?").bind(a.user.id).all(),
+          env.DB.prepare("SELECT namespace, record_key AS key, ciphertext_b64 AS ciphertextB64, lamport_ts AS lamportTS, device_id AS deviceID, tombstone, schema_version AS schemaVersion, updated_at AS updatedAt FROM sync_records WHERE user_id=?").bind(a.user.id).all(),
           env.DB.prepare("SELECT id, name, platform, app_ver AS appVer, last_seen AS lastSeen FROM devices WHERE user_id=?").bind(a.user.id).all(),
           env.DB.prepare("SELECT id, scope, granted, at, policy_version AS policyVersion FROM consent_records WHERE user_id=? ORDER BY at DESC").bind(a.user.id).all(),
           recomputeProfile(env, a.user.id)
@@ -1348,6 +1385,21 @@ async function handleRequest(request, env, requestId) {
         return jres({
           format: "LINGXI-GDPR-PORTABLE-EXPORT",
           exportedAt: nowSec(),
+          // 与 Python 自托管端 `export_portable_user_data` 对齐的核心字段，
+          // 保证「导出我的全部数据」在两个后端下结构一致（App 与契约测试只依赖这些键）。
+          account: { userID: a.user.id, email: a.user.email || "", username: a.user.username || "" },
+          syncVaultCiphertext: (recs.results || []).map((r) => ({
+            namespace: r.namespace,
+            key: r.key,
+            ciphertextB64: r.ciphertextB64 || "",
+            lamportTS: r.lamportTS,
+            deviceID: r.deviceID,
+            tombstone: r.tombstone,
+            schemaVersion: r.schemaVersion || 1,
+            updatedAt: r.updatedAt
+          })),
+          typingHabitAggregate: prof,
+          // Worker 端额外提供的设备列表与原始同步记录元数据（Python 端无对应结构，保留为超集）
           user: { userID: a.user.id, email: a.user.email || "", username: a.user.username || "" },
           devices: devs.results || [],
           syncRecordMetadata: recs.results || [],
@@ -1378,7 +1430,7 @@ async function handleRequest(request, env, requestId) {
       }
 
       if (m === "POST" && path === "/api/v1/b2b/clients") {
-        const denied = requireAdmin(request, env, "签发 B 端企业密钥");
+        const denied = await requireAdmin(request, env, "签发 B 端企业密钥");
         if (denied) return denied;
         const b = await rjson(request), org = String(b.org || "灵犀企业客户").trim(), scopes = String(b.scopes || "profile:read,aggregate:read");
         const sk = `lxb_live_${randHex(18)}`, pre = sk.slice(0, 14) + "...", id = crypto.randomUUID();
@@ -1387,7 +1439,7 @@ async function handleRequest(request, env, requestId) {
       }
 
       if (m === "POST" && path === "/api/v1/b2b/simulate-query") {
-        const denied = requireAdmin(request, env, "执行 B 端模拟查询");
+        const denied = await requireAdmin(request, env, "执行 B 端模拟查询");
         if (denied) return denied;
         const b = await rjson(request), cid = String(b.clientID || "");
         const cli = await env.DB.prepare("SELECT * FROM api_clients WHERE id=?").bind(cid).first();
@@ -1436,7 +1488,7 @@ async function handleRequest(request, env, requestId) {
       }
 
       if (m === "POST" && path === "/api/v1/dashboard/seed-demo") {
-        const denied = requireAdmin(request, env, "注入演示数据");
+        const denied = await requireAdmin(request, env, "注入演示数据");
         if (denied) return denied;
         const now = nowSec();
         let d = await env.DB.prepare("SELECT * FROM users WHERE email='demo@lingxi.ime'").first();
@@ -1473,4 +1525,3 @@ async function handleRequest(request, env, requestId) {
       return eres(500, "INTERNAL_ERROR", "服务端内部错误，请稍后重试", { requestId });
     }
   }
-};
