@@ -63,9 +63,9 @@ final class CandidateCommitTests: XCTestCase {
 
     func testExpandedGridFilteredIndexStillResolvesToOriginalCandidate() {
         // 展开面板可能处于筛选态：可见按钮的下标是「原列表下标」，必须解析回原列表里的那个候选。
-        let all = [candidate("单字甲", source: .dictionary),
+        let all = [candidate("甲", source: .dictionary),
                    candidate("词组乙丙", source: .dictionary),
-                   candidate("单字丁", source: .dictionary)]
+                   candidate("丁", source: .dictionary)]
         let phraseOnly = all.filter { $0.word.count >= 2 }
         XCTAssertEqual(phraseOnly.count, 1)
 

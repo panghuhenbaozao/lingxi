@@ -28,6 +28,16 @@ final class NetworkGateTests: XCTestCase {
         try await body()
     }
 
+    override func setUp() {
+        super.setUp()
+        NetworkSessionGate.invalidateCachedSessions()
+    }
+
+    override func tearDown() {
+        NetworkSessionGate.invalidateCachedSessions()
+        super.tearDown()
+    }
+
     /// 让 AI 配置处于「已配置」状态，避免断言被无关的未配置分支干扰。
     private func withConfiguredAI(_ body: () -> Void) {
         let previous = AIConfig.load(force: true)
@@ -36,7 +46,9 @@ final class NetworkGateTests: XCTestCase {
             AIConfig.invalidateCache()
         }
         var next = previous
+        next.provider = .openAICompatible
         next.openAIAPIKey = "lingxi-test-key"
+        next.geminiAPIKey = "lingxi-test-key"
         XCTAssertTrue(next.save())
         AIConfig.invalidateCache()
         body()

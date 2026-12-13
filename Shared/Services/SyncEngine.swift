@@ -407,6 +407,11 @@ public final class SyncEngine {
                 pagesFetched += 1
                 undecryptableTotal += page.undecryptable
                 pulled.append(contentsOf: page.changes)
+                if page.undecryptable > 0 {
+                    // 存在无法用当前密钥解密的记录：不得推进游标并立即终止分页，
+                    // 避免服务端独有密文在轮换中途或串号时被静默跳过、永久失联。
+                    break
+                }
                 let advanced = page.nextCursor > cursor
                 if advanced {
                     cursor = page.nextCursor
