@@ -19,7 +19,7 @@ final class LingxiScrollView: UIScrollView {
 
 /// 横向高速候选词滚动栏（支持长按词条进行置顶/忘词操作）。
 final class CandidateBarView: UIView {
-    var onSelectCandidate: ((candidate: PinyinCandidate, rank: Int) -> Void)?
+    var onSelectCandidate: ((PinyinCandidate, Int) -> Void)?
     var onLongPressCandidate: ((Int, UIView) -> Void)?
     var onToggleExpand: (() -> Void)?
     var onDismissSuggestions: (() -> Void)?
@@ -288,7 +288,7 @@ final class CandidateBarView: UIView {
         // 回传「用户点到的那一个候选」本身而非下标：控制器提交前会同步重算候选，
         // 列表内容与顺序都可能变化，用旧下标去索引新列表会提交用户并未看到的那个词。
         guard sender.tag < candidates.count else { return }
-        onSelectCandidate?(candidate: candidates[sender.tag], rank: sender.tag)
+        onSelectCandidate?(candidates[sender.tag], sender.tag)
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
@@ -325,7 +325,7 @@ final class ExpandedCandidatesView: UIView {
         }
     }
 
-    var onSelectCandidate: ((candidate: PinyinCandidate, rank: Int) -> Void)?
+    var onSelectCandidate: ((PinyinCandidate, Int) -> Void)?
     var onLongPressCandidate: ((Int, UIView) -> Void)?
     /// 点击展开面板内的音节胶囊切换查看任意第 k 个音节的全部单字（nil 表示回到整句/综合候选）
     var onSelectSyllable: ((Int?) -> Void)?
@@ -635,7 +635,7 @@ final class ExpandedCandidatesView: UIView {
         // 同样回传用户点到的候选本身：展开面板可能处于筛选态，且控制器提交前会重算候选列表，
         // 旧下标会指向新列表里的另一个词。
         guard sender.tag < allCandidates.count else { return }
-        onSelectCandidate?(candidate: allCandidates[sender.tag], rank: sender.tag)
+        onSelectCandidate?(allCandidates[sender.tag], sender.tag)
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {

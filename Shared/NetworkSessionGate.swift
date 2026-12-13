@@ -13,7 +13,7 @@ import Foundation
 ///
 /// 会话按分类缓存以复用 HTTP/2 与 TLS（降低连续请求首字延迟）。缓存只影响**复用**：
 /// 每次出网都会重新裁决授权，授权状态变化后绝不会把旧会话交给调用方。
-public enum NetworkSessionGate {
+enum NetworkSessionGate {
 
     private static let cacheLock = NSLock()
     private static var cachedSessions: [NetworkAuditCategory: URLSession] = [:]
@@ -37,7 +37,7 @@ public enum NetworkSessionGate {
     }
 
     /// 出网前的强制裁决。返回 false 表示必须被拦截：调用方不得建连、不得发出任何字节。
-    public static func authorize(_ category: NetworkAuditCategory, isSecureField: Bool = false) -> Bool {
+    static func authorize(_ category: NetworkAuditCategory, isSecureField: Bool = false) -> Bool {
         let settings = LingxiSettings.load()
         let context = PrivacyContext(
             isFullAccess: true,
@@ -53,7 +53,7 @@ public enum NetworkSessionGate {
     }
 
     /// 该分类受哪条隐私规则保护（供诊断页自证）。
-    public static func privacyActionName(for category: NetworkAuditCategory) -> String {
+    static func privacyActionName(for category: NetworkAuditCategory) -> String {
         privacyAction(for: category).displayName
     }
 
@@ -77,7 +77,7 @@ public enum NetworkSessionGate {
     }
 
     /// 创建（或复用）受门禁保护的会话。未授权时返回 nil（fail-closed），调用方必须放弃本次出网。
-    public static func makeSession(
+    static func makeSession(
         category: NetworkAuditCategory,
         configuration: URLSessionConfiguration? = nil,
         delegate: URLSessionDelegate? = nil,
@@ -114,7 +114,7 @@ public enum NetworkSessionGate {
     }
 
     /// 丢弃缓存会话（设置变更后调用，强制下次出网重新建连）。
-    public static func invalidateCachedSessions() {
+    static func invalidateCachedSessions() {
         cacheLock.lock()
         for session in cachedSessions.values {
             session.finishTasksAndInvalidate()
@@ -125,7 +125,7 @@ public enum NetworkSessionGate {
     }
 
     /// 建连 + 一次性数据请求。未授权时抛错，绝不发出请求。
-    public static func data(
+    static func data(
         for request: URLRequest,
         category: NetworkAuditCategory,
         isSecureField: Bool = false
@@ -140,7 +140,7 @@ public enum NetworkSessionGate {
     }
 
     /// 建连 + 流式（SSE 等）请求。未授权时抛错，绝不发出请求。
-    public static func bytes(
+    static func bytes(
         for request: URLRequest,
         category: NetworkAuditCategory,
         isSecureField: Bool = false
@@ -156,10 +156,10 @@ public enum NetworkSessionGate {
 }
 
 /// 出网闸门拒绝时的错误。文案面向用户，绝不包含 URL、密钥或正文。
-public enum NetworkGateError: Error, Equatable {
+enum NetworkGateError: Error, Equatable {
     case denied(NetworkAuditCategory)
 
-    public var message: String {
+    var message: String {
         switch self {
         case .denied(let category):
             return "已按隐私设置拦截本次\(category.displayName)：\(PrivacyGate.message(for: .incognito))"
