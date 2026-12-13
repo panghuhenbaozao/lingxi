@@ -81,7 +81,7 @@ enum NetworkSessionGate {
         category: NetworkAuditCategory,
         configuration: URLSessionConfiguration? = nil,
         delegate: URLSessionDelegate? = nil,
-        delegateQueue: DispatchQueue? = nil
+        delegateQueue: OperationQueue? = nil
     ) -> URLSession? {
         guard authorize(category) else { return nil }
         let signature = authorizationSignature(category)
