@@ -29,11 +29,11 @@ final class EngineEvalTests: XCTestCase {
     }
 
     private func findInputsTSV() -> URL? {
-        let candidates = [
+        let candidates: [URL?] = [
             repoRoot().appendingPathComponent("Tools/eval/out/inputs.tsv"),
             Bundle(for: PinyinEngine.self).url(forResource: "inputs", withExtension: "tsv"),
         ]
-        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+        for case let url? in candidates where FileManager.default.fileExists(atPath: url.path) {
             return url
         }
         return nil
@@ -375,7 +375,7 @@ final class EngineEvalTests: XCTestCase {
             }
         }
         try? lines.joined(separator: "\n").appending("\n").write(
-            to: dir.appendingPathComponent("metrics_swift.md"), encoding: .utf8)
+            to: dir.appendingPathComponent("metrics_swift.md"), atomically: true, encoding: .utf8)
     }
 
     private func metricRow(scheme: String, v: [String: Any]) -> String {
