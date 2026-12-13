@@ -19,6 +19,15 @@ final class NetworkGateTests: XCTestCase {
         body()
     }
 
+    private func withIncognitoAsync(_ enabled: Bool, _ body: () async throws -> Void) async throws {
+        let previous = LingxiSettings.load()
+        var next = previous
+        next.incognitoModeEnabled = enabled
+        XCTAssertTrue(next.save())
+        defer { _ = previous.save() }
+        try await body()
+    }
+
     /// 让 AI 配置处于「已配置」状态，避免断言被无关的未配置分支干扰。
     private func withConfiguredAI(_ body: () -> Void) {
         let previous = AIConfig.load(force: true)
@@ -47,7 +56,7 @@ final class NetworkGateTests: XCTestCase {
     }
 
     func testIncognitoBlocksEgressCallsWithClearError() async throws {
-        withIncognito(true) {
+        try await withIncognitoAsync(true) {
             do {
                 _ = try await NetworkSessionGate.data(
                     for: try request(to: "https://lingxi-ime.pages.dev/api/v1/health"),
@@ -62,7 +71,7 @@ final class NetworkGateTests: XCTestCase {
     }
 
     func testIncognitoBlocksStreamEgressCalls() async throws {
-        withIncognito(true) {
+        try await withIncognitoAsync(true) {
             do {
                 _ = try await NetworkSessionGate.bytes(
                     for: try request(to: "https://lingxi-ime.pages.dev/api/v1/relay/stream?code=123456"),
@@ -144,7 +153,7 @@ final class NetworkGateTests: XCTestCase {
 
     // MARK: - 密码 / 密钥轮换状态
 
-    func testRotationStateRoundTripsAndTracksInProgress() {
+    func testRotationStateRoundTripsAndTracksInProgress() throws {
         let secret = Data((0..<32).map { _ in UInt8(200) })
         let state = CloudKeyRotationState(
             phase: .awaitingReEncrypt,
@@ -162,7 +171,7 @@ final class NetworkGateTests: XCTestCase {
         XCTAssertTrue(CloudKeyRotationState.save(state))
         defer { CloudKeyRotationState.clear() }
 
-        let loaded = XCTUnwrap(CloudKeyRotationState.load())
+        let loaded = try XCTUnwrap(CloudKeyRotationState.load())
         XCTAssertEqual(loaded, state)
         XCTAssertTrue(loaded.isInProgress)
     }

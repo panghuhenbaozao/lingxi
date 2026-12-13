@@ -388,6 +388,7 @@ enum AIServiceErrorText {
             switch clientError {
             case .missingAPIKey: return "还没有填写 Key"
             case .invalidEndpoint: return "地址格式不对"
+            case .insecureEndpoint: return "公网接口必须使用 https://"
             case .emptyResponse: return "模型没有返回内容"
             case .httpError(let code, _):
                 switch code {

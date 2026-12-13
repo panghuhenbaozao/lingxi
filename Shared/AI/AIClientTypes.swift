@@ -171,6 +171,13 @@ enum AIErrorPresenter {
                     dataSafetyNote: "请求未发出，原配置仍保留在本地。",
                     suggestedAction: "打开服务编辑页核对接口地址后重试。"
                 )
+            case .insecureEndpoint:
+                return AIErrorGuidance(
+                    title: L10n.tr("ai.error.insecureEndpoint.title", fallback: "公网接口需使用 HTTPS"),
+                    reason: "\(serviceName) 的公网接口使用了明文 http://，会被 iOS 系统拦截。",
+                    dataSafetyNote: "请求未发出，原配置与本地文本均保留不变。",
+                    suggestedAction: "请将接口地址改为 https://，仅本机或局域网服务可使用 http://。"
+                )
             case .emptyResponse:
                 return AIErrorGuidance(
                     title: L10n.tr("ai.error.empty.title", fallback: "未返回有效内容"),

@@ -142,6 +142,24 @@ final class EngineEvalTests: XCTestCase {
 
     // MARK: - 测试
 
+    private struct Rec {
+        let category: String
+        let scheme: String
+        let bucket: String
+        let fuzzyType: String
+        let config: String
+        let top1: Int
+        let top5: Int
+        let selections: Int
+        let completion: Int
+        let latency: Double
+    }
+
+    private static func roundDigits(_ value: Double, _ digits: Int) -> Double {
+        let factor = pow(10.0, Double(digits))
+        return (value * factor).rounded() / factor
+    }
+
     func testEngineEvalBaselineSweep() throws {
         guard ProcessInfo.processInfo.environment["LINGXI_EVAL_FULL"] == "1" else {
             throw XCTSkip("设置 LINGXI_EVAL_FULL=1 以运行全量引擎评测（默认跳过，保持测试套件速度）")
@@ -152,18 +170,6 @@ final class EngineEvalTests: XCTestCase {
         let raw = try String(contentsOf: inputsURL, encoding: .utf8)
         let engine = PinyinEngine(databaseURL: dbURL)
 
-        struct Rec {
-            let category: String
-            let scheme: String
-            let bucket: String
-            let fuzzyType: String
-            let config: String
-            let top1: Int
-            let top5: Int
-            let selections: Int
-            let completion: Int
-            let latency: Double
-        }
         var records: [Rec] = []
         var parsed = 0
 
@@ -186,7 +192,8 @@ final class EngineEvalTests: XCTestCase {
             // 自检：音节长度列之和必须等于输入串长度（输入串为纯 ASCII，每字符 1 键）。
             let lensSum = sylLens.reduce(0, +)
             if lensSum != input.count {
-                throw XCTFail("音节长度列之和(\(lensSum)) != 输入串长度(\(input.count))：\(sentence) 方案=\(scheme)")
+                XCTFail("音节长度列之和(\(lensSum)) != 输入串长度(\(input.count))：\(sentence) 方案=\(scheme)")
+                return
             }
 
             if scheme == "quanpin_fuzzy" {
@@ -253,10 +260,10 @@ final class EngineEvalTests: XCTestCase {
             let p95 = latencies[p95Index]
             return [
                 "n": n,
-                "top1": round(Double(top1Sum) / Double(n), 4),
-                "top5": round(Double(top5Sum) / Double(n), 4),
-                "completion": round(Double(compSum) / Double(n), 4),
-                "avg_selections": round(selectionsSum / Double(n), 3),
+                "top1": EngineEvalTests.roundDigits(Double(top1Sum) / Double(n), 4),
+                "top5": EngineEvalTests.roundDigits(Double(top5Sum) / Double(n), 4),
+                "completion": EngineEvalTests.roundDigits(Double(compSum) / Double(n), 4),
+                "avg_selections": EngineEvalTests.roundDigits(selectionsSum / Double(n), 3),
                 "latency_p50_us": Int(p50 * 1_000_000),
                 "latency_p95_us": Int(p95 * 1_000_000),
             ]
