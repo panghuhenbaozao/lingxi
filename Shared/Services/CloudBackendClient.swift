@@ -1350,8 +1350,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             throw CloudBackendError.badRequest("新密码长度不能少于 8 位")
         }
         // 已有未完成的轮换：不重复发起（重复轮换盐只会让数据更乱），改为续跑。
-        if let pending = CloudKeyRotationState.load(), pending.isInProgress {
-            return try await resumeRotation(pending)
+        if CloudKeyRotationState.load()?.isInProgress == true {
+            if let resumedSalt = try await resumeRotationIfNeeded() { return resumedSalt }
         }
 
         let previousSalt = CloudBackendConfig.load().e2eeSalt
