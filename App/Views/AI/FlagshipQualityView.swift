@@ -86,10 +86,13 @@ struct FlagshipQualityView: View {
     func blindLabel(for index: Int) -> String { index < blindLabels.count ? blindLabels[index] : "选项" }
 
     private var taskSnapshot: ComparisonInput {
-        (selectedIntent,
-         inputText.trimmingCharacters(in: .whitespacesAndNewlines),
-         goalText.trimmingCharacters(in: .whitespacesAndNewlines),
-         selectedTone, selectedTargets.map(\.key))
+        ComparisonInput(
+            intent: selectedIntent,
+            text: inputText.trimmingCharacters(in: .whitespacesAndNewlines),
+            goal: goalText.trimmingCharacters(in: .whitespacesAndNewlines),
+            tone: selectedTone,
+            targets: selectedTargets.map(\.key)
+        )
     }
 
     private var canRun: Bool {
@@ -228,7 +231,7 @@ struct FlagshipQualityView: View {
                     .textInputAutocapitalization(.none)
                     .accessibilityLabel("任务目标，可留空")
 
-                actionBar
+                actionBar()
             }
         }
     }
@@ -308,7 +311,7 @@ struct FlagshipQualityView: View {
                 if !candidates.isEmpty {
                     Button {
                         if selectedTargetKeys.count >= 3 { selectedTargetKeys.removeAll() }
-                        else { selectedTargetKeys = Array(candidates.prefix(3)).map(\.key) }
+                        else { selectedTargetKeys = Set(candidates.prefix(3).map(\.key)) }
                     } label: {
                         Text(selectedTargetKeys.isEmpty ? "选前 3 个" : "清空选择")
                             .font(.caption.weight(.semibold))
@@ -501,10 +504,10 @@ struct FlagshipQualityView: View {
         return result.error != nil || perTargetStatus[result.targetKey] == .done
     }
 
-    private var canSave: Bool { !results.isEmpty && ratings.values.contains(\.isComplete) }
+    private var canSave: Bool { !results.isEmpty && ratings.values.contains(where: \.isComplete) }
 
     private var savedNotice: String? {
-        results.isEmpty ? nil : (ratings.values.contains(\.isComplete) ? "仅在你显式保存后落盘" : "完成全部维度后可保存")
+        results.isEmpty ? nil : (ratings.values.contains(where: \.isComplete) ? "仅在你显式保存后落盘" : "完成全部维度后可保存")
     }
 
     // MARK: - 导出
@@ -670,7 +673,7 @@ struct FlagshipQualityView: View {
 
             guard generationID == self.activeGeneration, !Task.isCancelled else { return }
             let doneStatus = Dictionary(uniqueKeysWithValues: ordered.map { ($0.targetKey, TargetRunStatus.done) })
-            self.perTargetStatus = doneStatus.merging(self.perTargetStatus, { _, old in old })
+            self.perTargetStatus = doneStatus.merging(self.perTargetStatus, uniquingKeysWith: { _, old in old })
             for result in ordered where result.error != nil {
                 self.perTargetStatus[result.targetKey] = .failed
             }

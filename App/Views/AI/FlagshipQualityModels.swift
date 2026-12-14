@@ -94,6 +94,11 @@ extension FlagshipQualityView {
     }
 
     /// 本轮输入快照：任何变化都会作废上一次对比，绝不让旧结果冒充新结果。
-    typealias ComparisonInput = (intent: AssistantIntent, text: String, goal: String,
-                                         tone: AssistantTone, targets: [String])
+    struct ComparisonInput: Equatable {
+        let intent: AssistantIntent
+        let text: String
+        let goal: String
+        let tone: AssistantTone
+        let targets: [String]
+    }
 }

@@ -765,7 +765,7 @@ struct FlagshipAssistantView: View {
             }
             let report = trace.report
             self.routeReport = report
-            self.latestOutcome = (() -> RunOutcome) {
+            self.latestOutcome = { () -> RunOutcome in
                 do {
                     return RunOutcome(generationID: generationID, snapshot: snapshot, intent: snapshot.intent,
                                       result: try AssistantTaskResult.parse(finalText), unstructured: nil, route: report)
