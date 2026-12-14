@@ -27,7 +27,7 @@ enum NetworkAuditCategory: String, CaseIterable, Identifiable {
     }
 }
 
-/// 当前进程会话期间的出网请求汇总快照（供「本机诊断」向用户自证无痕模式下 0 外网请求）。
+/// 已接入审计入口的会话请求计数；显式 AI 在无痕下仍可联网。这不是 Token 账本或全进程网络监控。
 struct NetworkAuditSnapshot: Equatable {
     let totalExternalCount: Int
     let countsByCategory: [NetworkAuditCategory: Int]

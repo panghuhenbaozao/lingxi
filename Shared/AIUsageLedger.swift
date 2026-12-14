@@ -559,6 +559,10 @@ enum AIUsageLedgerStore {
     @discardableResult
     static func merge(_ incoming: AIUsageSnapshot, fileName: String = AIUsageLedgerStore.fileName,
                       legacyFileName: String = AIUsageLedgerStore.legacyFileName, now: Date = Date()) -> Bool {
+        guard PrivacyGate.enforce(
+            .recordAIUsage,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+        ) else { return false }
         if let cutoff = incoming.clearedBefore, cutoff > now.addingTimeInterval(5) { return false }
         lock.lock()
         defer { lock.unlock() }
@@ -598,7 +602,13 @@ enum AIUsageLedgerStore {
         let legacy = AppGroup.readJSON([AIUsageLedgerEntry].self, from: legacyFileName) ?? []
         let migrated = AIUsageSnapshot.migrating(legacy: legacy, source: .current, calendar: calendar)
             .normalized(calendar: calendar, now: now)
-        if !legacy.isEmpty { _ = AppGroup.writeJSON(migrated, to: fileName) }
+        // 无痕读取仍可展示已有账本，但不能借升级迁移新增持久化文件。
+        if !legacy.isEmpty, PrivacyGate.enforce(
+            .recordAIUsage,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+        ) {
+            _ = AppGroup.writeJSON(migrated, to: fileName)
+        }
         return migrated
     }
 }

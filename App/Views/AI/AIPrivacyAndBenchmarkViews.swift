@@ -272,6 +272,20 @@ struct AIRouteBenchmarkSheet: View {
         NavigationStack {
             List {
                 Section {
+                    NavigationLink {
+                        FlagshipQualityView()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("模型质量对照（盲评）", systemImage: "square.2.split.3x2")
+                            Text("同一份任务逐个对比 2–3 个渠道，先看结论与草稿、逐项人工评分，再显示身份。这里评的是结果质量，不是上面的速度。")
+                                .font(.caption)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
+                Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("一键并行实测当前配置的「主 / 快 / 深 / 视觉」路由与全部已存渠道档案，对比首字延迟（TTFT）和吞吐速率（字/秒）。")
                             .font(.footnote)

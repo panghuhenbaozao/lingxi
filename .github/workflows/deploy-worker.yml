@@ -13,7 +13,8 @@
 #   CLOUDFLARE_D1_NAME     （可选，默认 lingxi-cloud-db）生产 D1 名
 #   JWT_SECRET_PROD        生产 JWT_SECRET（256-bit 随机值，≥16 位）
 #   ADMIN_TOKEN_PROD       生产 ADMIN_TOKEN（独立随机值，勿与 JWT_SECRET 复用）
-#   ACCESS_TEAM_DOMAIN / ACCESS_AUD（可选）Cloudflare Access 配置，两者同时配置时管理路由强制校验
+#   ACCESS_TEAM_DOMAIN / ACCESS_AUD（可选）Cloudflare Access 配置，两者必须同时配置；
+#                          只配一个属于 partial 配置，流水线会直接拒绝（fail-closed，禁止静默丢弃）
 # 所需 GitHub Environment Variables（staging）：
 #   STAGING_URL            预发 Worker 地址（如 https://lingxi-cloud-staging.<subdomain>.workers.dev）
 # 说明：切勿把真实令牌写进本文件或提交历史；一律用 GitHub Secrets 注入。
@@ -27,6 +28,7 @@ on:
     paths:
       - "CloudflareWorker/**"
       - "Tests/test_backend_contract.py"
+      - "Tests/test_*.mjs"
       - "Tools/e2e_backend_local.py"
       - "Tools/probe_backend.py"
       - ".github/workflows/deploy-worker.yml"
@@ -51,6 +53,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Worker 源码单元测试（Node 20，无第三方依赖）
+        run: node --test Tests/test_*.mjs
 
       - name: 安装 wrangler（v4）
         working-directory: CloudflareWorker
@@ -229,12 +234,21 @@ jobs:
           ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
         run: |
           set -euo pipefail
+          JWT_SECRET="${JWT_SECRET:-}"
           if [ "${#JWT_SECRET}" -lt 16 ]; then
             echo "::error::JWT_SECRET_PROD 未配置或长度小于 16 位（5.2.0 会在登录/鉴权返回 503）"
             exit 1
           fi
-          if [ -z "$ADMIN_TOKEN" ]; then
+          if [ -z "${ADMIN_TOKEN:-}" ]; then
             echo "::error::ADMIN_TOKEN_PROD 未配置"
+            exit 1
+          fi
+          # partial ACCESS 配置会让 Access 校验 fail-closed（503 ACCESS_CONFIG_INVALID），
+          # 不能只写一半然后静默丢弃，必须在部署前明确拒绝。
+          TEAM_DOMAIN="${ACCESS_TEAM_DOMAIN:-}"
+          ACCESS_AUD_ENV="${ACCESS_AUD:-}"
+          if { [ -n "$TEAM_DOMAIN" ] && [ -z "$ACCESS_AUD_ENV" ]; } || { [ -z "$TEAM_DOMAIN" ] && [ -n "$ACCESS_AUD_ENV" ]; }; then
+            echo "::error::ACCESS_TEAM_DOMAIN 与 ACCESS_AUD 必须同时配置（只配一个属于 partial 配置，已 fail-closed 拒绝部署）"
             exit 1
           fi
           umask 077
@@ -248,6 +262,8 @@ jobs:
           }
           team = os.environ.get("ACCESS_TEAM_DOMAIN", "").strip()
           aud = os.environ.get("ACCESS_AUD", "").strip()
+          if bool(team) != bool(aud):
+              raise SystemExit("::error::ACCESS_TEAM_DOMAIN 与 ACCESS_AUD 必须同时配置（partial 配置已 fail-closed 拒绝）")
           if team and aud:
               payload["ACCESS_TEAM_DOMAIN"] = team
               payload["ACCESS_AUD"] = aud

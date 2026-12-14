@@ -108,6 +108,17 @@ extension KeyboardViewController {
             }
             self.openURLFromExtension(url, completion: done)
         }
+        panel.onOpenFlagshipTasks = { [weak self] text in
+            guard let self else { return }
+            let request = FlagshipLaunch.makeRequest(intent: .analyze, text: text)
+            if let request, FlagshipLaunch.stage(request), let url = URL(string: "lingxi://assistant?handoff=1") {
+                self.openURLFromExtension(url) { opened in
+                    if !opened { _ = FlagshipLaunch.consume() }
+                }
+                return
+            }
+            self.aiPanel.outputTextView.text = "这段文字无法转交：请检查是否过长、含敏感凭证，或当前处于无痕模式。可切到主 App 的任务助手重新粘贴。"
+        }
         panel.onImportBridgeToken = { [weak self] in
             self?.tryImportBridgeTokenFromPasteboardIfPresent(requireConfigurationType: false) ?? false
         }

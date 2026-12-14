@@ -1,0 +1,234 @@
+{
+  "schema": "lingxi-input-quality-report/1",
+  "generated_at": "2026-12-14T10:20:14+00:00",
+  "dataset": "D:\\Lingxi\\Tools\\data\\lingxi_input_eval.json",
+  "dataset_cases": 329,
+  "engine": {
+    "module": "D:\\Lingxi\\Tools\\engine_prototype.py",
+    "db_path": "D:\\Lingxi\\Keyboard\\Resources\\pinyin.sqlite",
+    "db_exists": true,
+    "db_readonly": true,
+    "api": "Engine.candidates(raw, scheme, context, limit) -> (segmentation, candidates, correction)"
+  },
+  "candidate_limit": 30,
+  "supported_schemes": [
+    "quanpin",
+    "xiaohe",
+    "t9",
+    "wubi"
+  ],
+  "supported_categories": [
+    "long",
+    "mixed",
+    "typo",
+    "jianpin",
+    "context",
+    "names",
+    "domain",
+    "t9",
+    "wubi"
+  ],
+  "metrics": {
+    "cases": 329,
+    "with_expected": 307,
+    "top1": 307,
+    "with_expected_top5": 22,
+    "top5": 22,
+    "empty": 0,
+    "errors": 0,
+    "top1_rate": 1.0,
+    "top5_rate": 1.0,
+    "empty_rate": 0.0
+  },
+  "aggregates": {
+    "totals": {
+      "cases": 329,
+      "with_expected": 307,
+      "top1": 307,
+      "with_expected_top5": 22,
+      "top5": 22,
+      "empty": 0,
+      "errors": 0,
+      "top1_rate": 1.0,
+      "top5_rate": 1.0,
+      "empty_rate": 0.0
+    },
+    "by_category": {
+      "long": {
+        "cases": 29,
+        "with_expected": 22,
+        "top1": 22,
+        "with_expected_top5": 7,
+        "top5": 7,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      },
+      "mixed": {
+        "cases": 28,
+        "with_expected": 28,
+        "top1": 28,
+        "with_expected_top5": 0,
+        "top5": 0,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 0.0,
+        "empty_rate": 0.0
+      },
+      "typo": {
+        "cases": 28,
+        "with_expected": 27,
+        "top1": 27,
+        "with_expected_top5": 1,
+        "top5": 1,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      },
+      "jianpin": {
+        "cases": 28,
+        "with_expected": 21,
+        "top1": 21,
+        "with_expected_top5": 7,
+        "top5": 7,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      },
+      "context": {
+        "cases": 29,
+        "with_expected": 29,
+        "top1": 29,
+        "with_expected_top5": 0,
+        "top5": 0,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 0.0,
+        "empty_rate": 0.0
+      },
+      "names": {
+        "cases": 30,
+        "with_expected": 30,
+        "top1": 30,
+        "with_expected_top5": 0,
+        "top5": 0,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 0.0,
+        "empty_rate": 0.0
+      },
+      "domain": {
+        "cases": 28,
+        "with_expected": 28,
+        "top1": 28,
+        "with_expected_top5": 0,
+        "top5": 0,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 0.0,
+        "empty_rate": 0.0
+      },
+      "t9": {
+        "cases": 63,
+        "with_expected": 58,
+        "top1": 58,
+        "with_expected_top5": 5,
+        "top5": 5,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      },
+      "wubi": {
+        "cases": 66,
+        "with_expected": 64,
+        "top1": 64,
+        "with_expected_top5": 2,
+        "top5": 2,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      }
+    },
+    "by_scheme": {
+      "quanpin": {
+        "cases": 180,
+        "with_expected": 165,
+        "top1": 165,
+        "with_expected_top5": 15,
+        "top5": 15,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      },
+      "xiaohe": {
+        "cases": 20,
+        "with_expected": 20,
+        "top1": 20,
+        "with_expected_top5": 0,
+        "top5": 0,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 0.0,
+        "empty_rate": 0.0
+      },
+      "t9": {
+        "cases": 63,
+        "with_expected": 58,
+        "top1": 58,
+        "with_expected_top5": 5,
+        "top5": 5,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      },
+      "wubi": {
+        "cases": 66,
+        "with_expected": 64,
+        "top1": 64,
+        "with_expected_top5": 2,
+        "top5": 2,
+        "empty": 0,
+        "errors": 0,
+        "top1_rate": 1.0,
+        "top5_rate": 1.0,
+        "empty_rate": 0.0
+      }
+    },
+    "latency_ms": {
+      "count": 329,
+      "min_ms": 0.0062,
+      "mean_ms": 8.5228,
+      "p50_ms": 2.941,
+      "p95_ms": 37.681,
+      "max_ms": 59.1466,
+      "scope": "local Python engine_prototype.Engine.candidates 单次调用耗时",
+      "not_ios_metrics": true
+    }
+  },
+  "failures": [],
+  "failure_count": 0,
+  "notes": [
+    "指标仅描述本地 Python 引擎原型在合成用例上的实际输出，不构成输入法或模型质量结论。",
+    "耗时为本地原型单次调用开销，不代表 Swift/iOS 端性能。",
+    "失败用例仅用于后续调优参考，未修改引擎或期望值以强行通过。"
+  ]
+}

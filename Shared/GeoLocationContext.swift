@@ -130,6 +130,14 @@ struct GeoLocationContext: Codable, Equatable {
         return ok
     }
 
+    static func invalidateCache() {
+        cacheLock.lock()
+        cached = nil
+        cachedMTime = nil
+        lastStatCheckTime = 0
+        cacheLock.unlock()
+    }
+
     static func clear() {
         try? FileManager.default.removeItem(at: AppGroup.fileURL(fileName))
         cacheLock.lock()

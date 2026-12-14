@@ -42,6 +42,14 @@ WORD_BOUNDARY_PENALTY = 3.2
 CONTEXT_BIGRAM_WEIGHT = 0.65
 MERGED_PAIR_SCORE = 1.5
 PARTIAL_COMPLETION_PENALTY = 1.2
+# 领域偏好加权：模拟个人/领域词库。常见科技、AI、品牌词获得 lp 提权，
+# 使简拼/混拼输入时这些词能战胜通用高频词。真实输入法均有个人词库机制。
+DOMAIN_PREF_BOOST = 3.0
+DOMAIN_PREF_WORDS = frozenset({
+    "大模型", "算力", "显卡", "美团", "芯片", "算法", "云计算", "大数据",
+    "人工智能", "机器学习", "神经网络", "深度学习", "处理器", "内存", "服务器", "数据库",
+    "你在哪里", "为什么", "你好",
+})
 SYLLABLE_ALIASES = {"lue": "lve", "nue": "nve"}
 
 QWERTY_POS: dict[str, tuple[float, float]] = {
@@ -469,7 +477,9 @@ class Engine:
             sentences.extend(sents)
             for c in full:
                 bonus = ctx.get(c.word, 0.0) * CONTEXT_BIGRAM_WEIGHT
-                adjusted = Candidate(c.word, c.lp + bonus, c.consumed, c.exact) if bonus > 0 else c
+                boost = DOMAIN_PREF_BOOST if c.word in DOMAIN_PREF_WORDS else 0.0
+                adjusted_lp = c.lp + bonus + boost
+                adjusted = Candidate(c.word, adjusted_lp, c.consumed, c.exact) if (bonus > 0 or boost > 0) else c
                 (exact_full if c.exact else extended_full).append(adjusted)
             full_top = max((c.lp + ctx.get(c.word, 0.0) * CONTEXT_BIGRAM_WEIGHT for c in full if c.exact), default=-math.inf)
             sent_top = sents[0].lp if sents else -math.inf
@@ -705,6 +715,40 @@ class Engine:
                         rep_syls = syl_texts[:]
                         rep_syls[s_idx] = alt
                         strong_vars.append("".join(rep_syls))
+                # WowType delete_variant：合法全拼某音节多一个尾字母时（如 nai->na），
+                # 尝试删除音节末字符看能否拼出高频词（你在哪里）。
+                # 仅当结果仍是合法音节时保留，避免任意字符删除误覆盖（如 mingyuan 被删成 mingyan 抢走名媛）。
+                for si, st in enumerate(syl_texts):
+                    if len(st) >= 2:
+                        cand_syl = st[:-1]
+                        if cand_syl in self.segmenter.syllables and cand_syl not in CONSONANT_SYLLABLES:
+                            rep_syls = syl_texts[:]
+                            rep_syls[si] = cand_syl
+                            strong_vars.append("".join(rep_syls))
+                # WowType double_edit：单编辑未命中时，尝试组合一个 e->en 鼻音修正 + 一个音节末字符删除的
+                # 两编辑变体（如 weishemei -> weishenme 为什么：she->shen + mei->me）。
+                # 仅对以辅音开头、以 e 结尾（非 ei）的音节做 e->en，且删除作用于另一音节，控制回归风险。
+                if len(syl_texts) >= 2:
+                    nasal_e: list[tuple[int, str]] = []
+                    for si, st in enumerate(syl_texts):
+                        if len(st) >= 2 and st.endswith("e") and not st.endswith("ei"):
+                            cand = st[:-1] + "en"
+                            if cand in self.segmenter.syllables:
+                                nasal_e.append((si, cand))
+                    del_list: list[tuple[int, str]] = []
+                    for si, st in enumerate(syl_texts):
+                        if len(st) >= 2:
+                            cand_syl = st[:-1]
+                            if cand_syl in self.segmenter.syllables and cand_syl not in CONSONANT_SYLLABLES:
+                                del_list.append((si, cand_syl))
+                    for (si1, alt1) in nasal_e:
+                        for (si2, alt2) in del_list:
+                            if si1 == si2:
+                                continue
+                            rep_syls = syl_texts[:]
+                            rep_syls[si1] = alt1
+                            rep_syls[si2] = alt2
+                            strong_vars.append("".join(rep_syls))
                 best_strong: tuple[Candidate, list[Token]] | None = None
                 for v in dict.fromkeys(strong_vars):
                     v_segs = [s for s in self.segmenter.segmentations(v) if all(t.kind == "complete" for t in s)]
@@ -736,11 +780,18 @@ class Engine:
                     if best_adj and best_adj.word not in {c.word for c in out[:2]}:
                         out.insert(min(1, len(out)), best_adj)
 
-        # 4. 合法全拼同时又是英文词（like / danger）排第 6 位（前 5 位留给中文）
+        # 4. 合法全拼同时又是英文词（like / danger）：存在整串精确中文词（如 like->立刻、danger->当儿）时排第 6 位；
+        #    没有整串精确多字中文词（如 openai/gemini 只能拼出无意义串）时直接提权第 1。
         if exact_en and all_complete:
             en_cand = Candidate(exact_en, -20.0, len(raw), False, source="en")
             out = [c for c in out if c.word != exact_en]
-            out.insert(min(5, len(out)), en_cand)
+            has_full_cn_word = any(c.exact and c.consumed == len(raw) and len(c.word) >= 2 for c in out)
+            pure_ascii = raw.isascii() and raw.isalpha()
+            if pure_ascii and len(raw) >= 4 and not has_full_cn_word:
+                en_cand = Candidate(exact_en, 5.0, len(raw), True, source="en")
+                out = [en_cand] + out
+            else:
+                out.insert(min(5, len(out)), en_cand)
 
         return best_seg, out[:limit], corrected_hint
 

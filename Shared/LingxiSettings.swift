@@ -570,6 +570,15 @@ struct LingxiSettings: Codable, Equatable {
         return LingxiSettings()
     }
 
+    /// 测试切换隔离目录或外部恢复配置后，使下一次读取重新检查磁盘。
+    static func invalidateCache() {
+        cacheLock.lock()
+        cachedValue = nil
+        cachedStamp = nil
+        lastStampCheckTime = 0
+        cacheLock.unlock()
+    }
+
     /// 读取最新设置；高频热路径 6.0s 内直接返回内存缓存（跨进程变更已由 Darwin 通知即时推送刷新；加锁防多线程竞争）。
     static func load(force: Bool = false) -> LingxiSettings {
         let now = CFAbsoluteTimeGetCurrent()

@@ -10,6 +10,8 @@ struct AISettingsView: View {
 
     private enum Sheet: Identifiable {
         case editor(AIProviderProfile?), switcher, workbench(Int, String?), action(AIPresetAction), benchmark
+        case flagship(AssistantIntent), understanding, quality
+        case incomingFlagship
         var id: String {
             switch self {
             case .editor(let service): return "editor-" + (service?.id ?? "new")
@@ -17,6 +19,10 @@ struct AISettingsView: View {
             case .workbench(let tab, _): return "workbench-\(tab)"
             case .action(let action): return action.rawValue
             case .benchmark: return "benchmark"
+            case .flagship(let intent): return "flagship-" + intent.rawValue
+            case .understanding: return "personal-understanding"
+            case .quality: return "flagship-quality"
+            case .incomingFlagship: return "incoming-flagship"
             }
         }
     }
@@ -36,6 +42,7 @@ struct AISettingsView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
+                        flagshipSection
                         currentAICard
                         servicesSection.id("ai-services")
                         ConfigurationDeliveryCard()
@@ -61,6 +68,7 @@ struct AISettingsView: View {
                 }
                 .onAppear {
                     appState.reloadAIConfigFromDisk()
+                    if appState.flagshipLaunch != nil, sheet == nil { sheet = .incomingFlagship }
                     appState.reloadAIUsage()
                     balances.refreshAll(appState.aiConfig)
                     if appState.revealAIServices {
@@ -91,6 +99,15 @@ struct AISettingsView: View {
                 case .workbench(let tab, let draft): AIWorkbenchSheet(initialTab: tab, initialDraft: draft)
                 case .action(let action): AIWorkbenchSheet(initialAction: action)
                 case .benchmark: AIRouteBenchmarkSheet()
+                case .flagship(let intent): FlagshipAssistantView(initialIntent: intent)
+                case .understanding: PersonalUnderstandingView()
+                case .quality: FlagshipQualityView()
+                case .incomingFlagship:
+                    if let request = appState.flagshipLaunch {
+                        FlagshipAssistantView(initialIntent: AssistantIntent(rawValue: request.intentRaw) ?? .reply,
+                                              initialText: request.text)
+                            .onDisappear { appState.flagshipLaunch = nil }
+                    }
                 }
             }
             .confirmationDialog("删除「\(deletingService?.name ?? "")」？", isPresented: Binding(
@@ -132,6 +149,47 @@ struct AISettingsView: View {
                 }
             }
             .lxToast($message)
+        }
+    }
+
+    private var flagshipSection: some View {
+        VStack(alignment: .leading, spacing: Design.Spacing.md) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("说出目标，让灵犀接着做。")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(Color(Design.Palette.ink))
+                Text("从理解到成品：保留原文、分清依据与推测，再决定下一步。")
+                    .font(.subheadline)
+                    .foregroundStyle(Color(Design.Palette.stone))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button { sheet = .flagship(.analyze) } label: {
+                Label("打开任务工作区", systemImage: "sparkles")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                Button { sheet = .quality } label: {
+                    Label("对比模型结果质量", systemImage: "square.2.split.3x2")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
+                LXGroupCard {
+                ForEach(AssistantIntent.allCases) { intent in
+                    Button { sheet = .flagship(intent) } label: {
+                        LXCleanRow(icon: intent.symbol, title: intent.title, value: nil)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Button { sheet = .understanding } label: {
+                LXCleanRow(icon: "person.crop.circle.badge.checkmark", title: "让灵犀更懂我",
+                           value: "偏好 · 事实 · 项目")
+            }
+            .buttonStyle(.plain)
+            Text("只在你点击生成时请求 AI。个人背景由你选择；分析不会自动替你发送消息或执行外部操作。")
+                .font(.footnote)
+                .foregroundStyle(Color(Design.Palette.stone))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

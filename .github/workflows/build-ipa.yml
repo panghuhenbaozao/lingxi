@@ -17,6 +17,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node 20（Worker 源码单元测试）
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Worker 源码单元测试（Node 20，无第三方依赖）
+        run: node --test Tests/test_*.mjs
+
       - name: Structural Guardrails
         run: python3 Tools/ci_guardrails.py
 

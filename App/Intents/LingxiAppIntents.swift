@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import UIKit
 
 // MARK: - 原生 iOS 16+ AppIntents / Siri / 快捷指令 / 操作按钮 / 专注模式自动化集成
 // 仅编入主 App Target（App/Intents/），零第三方依赖，全面复用 Shared 层的三协议、隐私脱敏护盾、容灾切换与离线质检仪。
@@ -266,6 +267,60 @@ struct LingxiSwitchAIServiceIntent: AppIntent {
     }
 }
 
+/// 只负责把用户明确提供的文本带到任务助手，不在 Siri 中直接调用 AI、不自动保存历史。
+struct LingxiOpenFlagshipAssistantIntent: AppIntent {
+    static var title: LocalizedStringResource = "用灵犀任务助手分析文本"
+    static var description = IntentDescription("把文本带入灵犀任务助手，由你选择任务并确认后才会请求 AI。不会在后台发送或保存。")
+    static var openAppWhenRun: Bool = true
+
+    @Parameter(title: "待分析文本")
+    var text: String
+
+    @Parameter(title: "任务", default: .analyze)
+    var task: LingxiFlagshipTaskAppEnum
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let source = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let request = FlagshipLaunch.makeRequest(intent: task.intent, text: source),
+              FlagshipLaunch.stage(request),
+              let url = URL(string: "lingxi://assistant?handoff=1") else {
+            return .result(dialog: "这段文字无法转交；内容为空、过长或处于无痕模式。")
+        }
+        let opened = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            UIApplication.shared.open(url, options: [:]) { success in
+                continuation.resume(returning: success)
+            }
+        }
+        guard opened else {
+            _ = FlagshipLaunch.consume()
+            return .result(dialog: "文本未能转交，已清除暂存内容。请在 App 的任务助手中重新粘贴。")
+        }
+        return .result(dialog: "文本已交给任务助手，请确认任务后点生成。")
+    }
+}
+
+enum LingxiFlagshipTaskAppEnum: String, AppEnum {
+    case reply, rewrite, translate, organize, code, analyze
+
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "灵犀任务"
+
+    static var caseDisplayRepresentations: [LingxiFlagshipTaskAppEnum: DisplayRepresentation] = [
+        .reply: "帮我回复", .rewrite: "润色改写", .translate: "准确翻译",
+        .organize: "整理资料", .code: "代码助手", .analyze: "分析问题",
+    ]
+
+    var intent: AssistantIntent {
+        switch self {
+        case .reply: return .reply
+        case .rewrite: return .rewrite
+        case .translate: return .translate
+        case .organize: return .organize
+        case .code: return .code
+        case .analyze: return .analyze
+        }
+    }
+}
+
 /// 系统级 Siri 与快捷指令提供器（自动出现在 iOS 快捷指令 App 与聚焦搜索中）
 struct LingxiAppShortcuts: AppShortcutsProvider {
     static var shortcutTileColor: ShortcutTileColor = .navy
@@ -280,6 +335,15 @@ struct LingxiAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "灵犀 AI 处理",
             systemImageName: "sparkles"
+        )
+        AppShortcut(
+            intent: LingxiOpenFlagshipAssistantIntent(),
+            phrases: [
+                "用\(.applicationName)分析文本",
+                "把这段文字交给\(.applicationName)任务助手",
+            ],
+            shortTitle: "灵犀任务分析",
+            systemImageName: "sparkles.rectangle.stack"
         )
         AppShortcut(
             intent: LingxiOfflineLintFixIntent(),

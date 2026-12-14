@@ -84,8 +84,12 @@ enum AppGroup {
         return "未检测到本机 App Group 共享容器（常见于免费个人 Apple ID 侧载，系统会隔离 App 与键盘沙盒）"
     }
 
+    /// 测试目标用于隔离文件读写；生产调用不设置此值。作用域结束后必须恢复。
+    static var testingDataDirectory: URL?
+
     /// 数据目录：优先使用共享容器；不可用时退回进程私有目录，并由 UI 明确提示用户。
     static var dataDirectory: URL {
+        if let directory = testingDataDirectory { return directory }
         if let shared = containerURL {
             return shared
         }

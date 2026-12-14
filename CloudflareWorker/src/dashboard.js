@@ -1,4 +1,12 @@
-export const DASHBOARD_HTML = `<!DOCTYPE html>
+// 渲染控制台 HTML。nonce 由 worker.js 每次请求生成并注入 <script nonce>，
+// script-src 不再依赖 unsafe-inline；内联事件处理器全部改为 addEventListener / data-action 委托，
+// 因为 nonce 不会授权 onclick/oninput/onkeydown 等内联事件处理器。
+//
+// 注意：管理员令牌控制器定义在下面渲染出的内联脚本内部，而不是 Worker 模块顶层——
+// Worker 模块的导出不会进入浏览器作用域，放顶层会让内联脚本抛 ReferenceError。
+// Node 行为测试通过编译渲染出的内联脚本（vm.Script）来覆盖它。
+export function renderDashboardHTML(nonce) {
+return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
@@ -76,10 +84,10 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
   </div>
   <div class="acts">
     <span class="pill"><span class="dot"></span><span id="srv-st">D1 在线 v4.2.0</span></span>
-    <button class="btn mono" id="url-btn" onclick="copyOrigin()">📱 复制接入地址</button>
-    <button class="btn" onclick="seedDemo()">✨ 注入完整演示数据</button>
-    <button class="btn" onclick="refreshAll()">↻ 刷新</button>
-    <button class="btn" onclick="toggleTheme()">◑ 亮/暗</button>
+    <button class="btn mono" id="url-btn" data-action="copyOrigin">📱 复制接入地址</button>
+    <button class="btn" data-action="seedDemo">✨ 注入完整演示数据</button>
+    <button class="btn" data-action="refreshAll">↻ 刷新</button>
+    <button class="btn" data-action="toggleTheme">◑ 亮/暗</button>
   </div>
 </header>
 
@@ -151,7 +159,7 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
     <div class="card">
       <div class="ch">
         <div class="ct">✨ AI 自动分析与专属提示词方案（基于云端脱敏习惯画像实时推导）</div>
-        <button class="btn btn-p" onclick="copySuggestedPersona()">📋 一键复制专属人设提示词</button>
+        <button class="btn btn-p" data-action="copySuggestedPersona">📋 一键复制专属人设提示词</button>
       </div>
       <div class="cd" id="ai-prompt-summary">依据云端聚合的打字速度、易混音矩阵与词库领域权重，自动为你生成个人 AI 人设 System Prompt 与 4 套高频场景提示词（iPhone 端接入 AI Key 后同样支持大模型深度定制与一键写入键盘 AI 栏）。</div>
       <div class="grid" id="ai-prompt-grid"></div>
@@ -161,9 +169,9 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
       <div class="ch">
         <div class="ct">👤 用户打字习惯画像与智能引擎调优报表</div>
         <div class="row" style="margin:0">
-          <input id="prof-q" class="in" style="min-width:200px" placeholder="搜索昵称、邮箱、方案或标签…" oninput="renderProfiles()" />
-          <button class="btn" onclick="exportJSON()">📥 导出 JSON</button>
-          <button class="btn" onclick="exportCSV()">📄 导出 CSV</button>
+          <input id="prof-q" class="in" style="min-width:200px" placeholder="搜索昵称、邮箱、方案或标签…" />
+          <button class="btn" data-action="exportJSON">📥 导出 JSON</button>
+          <button class="btn" data-action="exportCSV">📄 导出 CSV</button>
         </div>
       </div>
       <div style="overflow-x:auto">
@@ -182,14 +190,14 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
       <div class="cd">在电脑与 iPhone「灵犀账号 → 跨屏剪贴板」输入相同 6 位匹配码，电脑发送的文字、链接或短信验证码将在手机键盘顶部全宽胶囊实时弹出（默认 10 分钟自动过期销毁）。</div>
       <div class="row">
         <input id="relay-code" class="in mono" style="max-width:150px;font-weight:700;letter-spacing:2px" value="" maxlength="8" inputmode="numeric" autocomplete="off" placeholder="手机上显示的 6 位码" />
-        <button class="btn" onclick="connectSSE()">⚡ 连接实时通道</button>
-        <button class="btn" onclick="loadRelay()">↻ 拉取最新</button>
-        <button class="btn" onclick="sendDemoOTP()">💬 模拟发短信验证码到手机</button>
+        <button class="btn" data-action="connectSSE">⚡ 连接实时通道</button>
+        <button class="btn" data-action="loadRelay">↻ 拉取最新</button>
+        <button class="btn" data-action="sendDemoOTP">💬 模拟发短信验证码到手机</button>
         <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none" title="与 iOS ClipboardRelayCrypto 字节级互通：浏览器本地 HKDF-SHA256 + AES-256-GCM 加密，Cloudflare 边缘节点不可见明文"><input id="relay-e2ee" type="checkbox" checked /> 🔒 E2EE 加密发送 (LXRL1)</label>
       </div>
       <div class="row">
         <input id="relay-txt" class="in" placeholder="输入要秒传到 iPhone 键盘顶栏的长文本、网址或验证码…" />
-        <button class="btn btn-p" onclick="pushRelay()">🚀 立即秒传到手机</button>
+        <button class="btn btn-p" data-action="pushRelay">🚀 立即秒传到手机</button>
       </div>
       <div style="margin-top:12px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--bg2)">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
@@ -198,10 +206,10 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
             <input id="rkb-enter" type="checkbox" checked /> Enter 直接发送（Shift+Enter 换行）
           </label>
         </div>
-        <textarea id="rkb-input" class="in" rows="3" placeholder="在这里像打字一样直接输入长段回复、小红书/朋友圈文案或代码片段，按 Enter 立即经 LXRL1 端到端加密推到手机键盘顶栏一键落入光标…" onkeydown="handleReverseKeyboardKey(event)"></textarea>
+        <textarea id="rkb-input" class="in" rows="3" placeholder="在这里像打字一样直接输入长段回复、小红书/朋友圈文案或代码片段，按 Enter 立即经 LXRL1 端到端加密推到手机键盘顶栏一键落入光标…"></textarea>
         <div class="row" style="margin-top:8px;margin-bottom:0;justify-content:space-between">
           <span id="rkb-meta" style="font-size:12px;color:var(--mut)">端到端加密通道待命 · 服务端不可见明文</span>
-          <button class="btn btn-p" onclick="pushReverseKeyboard()">⌨️ 发送到 iPhone 光标</button>
+          <button class="btn btn-p" data-action="pushReverseKeyboard">⌨️ 发送到 iPhone 光标</button>
         </div>
       </div>
       <div class="feed" id="relay-feed"></div>
@@ -221,7 +229,7 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
       <div class="row">
         <textarea id="pk-tsv" class="in mono" rows="4" placeholder="每行一条：编码+Tab+词条&#10;lx	灵犀输入法&#10;cf	Cloudflare D1 云端"></textarea>
       </div>
-      <button class="btn btn-p" onclick="publishPack()">+ 发布词包到 Cloudflare D1 社区仓</button>
+      <button class="btn btn-p" data-action="publishPack">+ 发布词包到 Cloudflare D1 社区仓</button>
     </div>
 
     <div class="card">
@@ -243,16 +251,16 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
           </div>
           <div class="row">
             <input id="au-pw" class="in" type="password" placeholder="密码（至少 6 位）" />
-            <button class="btn btn-p" onclick="webLogin()">登录</button>
-            <button class="btn btn-blue" onclick="webRegister()">免费注册</button>
+            <button class="btn btn-p" data-action="webLogin">登录</button>
+            <button class="btn btn-blue" data-action="webRegister">免费注册</button>
           </div>
         </div>
         <div id="me-panel" style="display:none;flex-direction:column;gap:10px">
           <div class="row">
             <input id="me-nick" class="in" placeholder="修改个人昵称" />
-            <button class="btn btn-p" onclick="saveMyNickname()">保存昵称</button>
-            <button class="btn" onclick="rotateMyKey()">🔄 轮换 API Key</button>
-            <button class="btn btn-err" onclick="webLogout()">退出登录</button>
+            <button class="btn btn-p" data-action="saveMyNickname">保存昵称</button>
+            <button class="btn" data-action="rotateMyKey">🔄 轮换 API Key</button>
+            <button class="btn btn-err" data-action="webLogout">退出登录</button>
           </div>
           <div class="grid" id="me-meta"></div>
         </div>
@@ -275,7 +283,7 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
         <div class="ch"><div class="ct">🏢 B 端企业 API 客户管理与计费 (<code>api_clients</code>)</div><span class="pill">独立 Service Key + Scope 白名单</span></div>
         <div class="row">
           <input id="b2b-org" class="in" placeholder="输入企业客户名称（如：灵犀企业版 SaaS）" />
-          <button class="btn btn-p" onclick="createB2B()">+ 签发企业密钥</button>
+          <button class="btn btn-p" data-action="createB2B">+ 签发企业密钥</button>
         </div>
         <div style="overflow-x:auto">
           <table><thead><tr><th>机构名称</th><th>密钥前缀</th><th>Scope</th><th>调用 / 计费单元</th><th>操作</th></tr></thead><tbody id="b2b-tb"></tbody></table>
@@ -293,10 +301,54 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
 </main>
 
 <div id="toast" class="toast"></div>
-<script>
+<script nonce="${nonce}">
+// 管理员令牌控制器：令牌只保存在当前标签页内存，绝不写入 localStorage/sessionStorage。
+// 启动时移除历史遗留的 lx_admin_token（不读取、不复用）；401 时只重试一次，
+// 重试仍失败即清空，避免携带错误令牌反复触发重试递归。
+function createAdminTokenController(promptFn) {
+  let adminToken = '';
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem('lx_admin_token');
+  } catch (_) { /* 隐私模式或存储不可用时忽略，不得阻断控制台启动 */ }
+  const buildHeaders = (extra = {}) => {
+    const h = { ...extra };
+    if (adminToken) h['X-Admin-Token'] = adminToken;
+    return h;
+  };
+  const handleAuthFailure = (status, code, retried) => {
+    if (!(status === 401 && code === 'ADMIN_AUTH_REQUIRED')) return { retry: false };
+    if (retried) {
+      adminToken = '';
+      return { retry: false };
+    }
+    const entered = promptFn('此控制台已开启管理员保护，请输入 ADMIN_TOKEN：');
+    if (entered && entered.trim()) {
+      adminToken = entered.trim();
+      return { retry: true };
+    }
+    adminToken = '';
+    return { retry: false };
+  };
+  return {
+    getToken: () => adminToken,
+    setToken: (t) => { adminToken = t; },
+    clearToken: () => { adminToken = ''; },
+    buildHeaders,
+    handleAuthFailure
+  };
+}
+
+// 存储访问一律包裹：隐私模式或存储被禁用时，读写失败只降级为「仅内存」，不得阻断控制台启动。
+const safeStorage = {
+  get(k) { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* 忽略，令牌仅保留在内存 */ } },
+  remove(k) { try { localStorage.removeItem(k); } catch (_) { /* 忽略 */ } }
+};
+
 let OV = null;
 let SSE = null;
-let MY_TOKEN = localStorage.getItem('lx_cf_token') || '';
+let MY_TOKEN = safeStorage.get('lx_cf_token');
+const adminCtrl = createAdminTokenController(window.prompt);
 const NS_NAMES = {
   lexicon: '🧠 个人自学习词库',
   ai_prompts: '✨ AI 专属提示词与人设',
@@ -324,20 +376,17 @@ document.getElementById('tab-bar').addEventListener('click', e => {
   if (btn.dataset.tab === 'account' && MY_TOKEN) loadMe();
 });
 
-async function api(method, path, body = null, token = null) {
-  const hdrs = { 'Content-Type': 'application/json' };
+async function api(method, path, body = null, token = null, _retried = false) {
+  const hdrs = adminCtrl.buildHeaders({ 'Content-Type': 'application/json' });
   if (token) hdrs['Authorization'] = 'Bearer ' + token;
-  const adminTok = localStorage.getItem('lx_admin_token') || '';
-  if (adminTok) hdrs['X-Admin-Token'] = adminTok;
   const res = await fetch(path, { method, headers: hdrs, body: body ? JSON.stringify(body) : undefined });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    // 管理员令牌只保存在当前标签页内存：401 时最多重试一次，重试仍失败即清空，
+    // 避免携带错误令牌反复触发重试递归。
     if (res.status === 401 && data?.error?.code === 'ADMIN_AUTH_REQUIRED') {
-      const entered = window.prompt('此控制台已开启管理员保护，请输入 ADMIN_TOKEN：');
-      if (entered && entered.trim()) {
-        localStorage.setItem('lx_admin_token', entered.trim());
-        return api(method, path, body, token);
-      }
+      const decision = adminCtrl.handleAuthFailure(res.status, data.error.code, _retried);
+      if (decision.retry) return api(method, path, body, token, true);
     }
     throw new Error(data?.error?.message || ('HTTP ' + res.status));
   }
@@ -459,7 +508,7 @@ function renderAIInsights(ds, cm, profiles) {
   const confTip = topConf.length ? (' · 建议开启模糊音：' + topConf.join('、')) : '';
   document.getElementById('ai-prompt-summary').textContent = '主领域：' + topDomain + ' · 均值速度：' + avgCpm + ' CPM' + confTip + ' ｜ 推荐人设：「' + persona + '」';
   document.getElementById('ai-prompt-grid').innerHTML = prompts.map((item, idx) =>
-    '<div class="cell" style="cursor:pointer" data-p="' + esc(item.p) + '" onclick="copyPromptCell(this)"><div class="c-t">' + esc(item.t) + ' · ' + esc(item.c) + '</div><div style="font-size:12px;color:var(--ink);margin-top:4px;line-height:1.45">' + esc(item.p) + '</div><div class="c-s">点击复制该提示词</div></div>'
+    '<div class="cell" style="cursor:pointer" data-p="' + esc(item.p) + '" data-action="copyPromptCell"><div class="c-t">' + esc(item.t) + ' · ' + esc(item.c) + '</div><div style="font-size:12px;color:var(--ink);margin-top:4px;line-height:1.45">' + esc(item.p) + '</div><div class="c-s">点击复制该提示词</div></div>'
   ).join('');
 }
 function copySuggestedPersona() {
@@ -493,12 +542,12 @@ function renderPacks(packs) {
     const bView = document.createElement('button'); bView.className = 'btn'; bView.textContent = '👀 预览 TSV 词条';
     const bDl = document.createElement('button'); bDl.className = 'btn'; bDl.textContent = '⬇️ 下载 .tsv';
     const pre = document.createElement('pre'); pre.className = 'tsv'; pre.textContent = p.tsv || '';
-    bView.onclick = () => { pre.style.display = pre.style.display === 'block' ? 'none' : 'block'; };
-    bDl.onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([p.tsv||''], {type:'text/tab-separated-values;charset=utf-8'})); a.download = p.id + '.tsv'; a.click(); };
+    bView.addEventListener('click', () => { pre.style.display = pre.style.display === 'block' ? 'none' : 'block'; });
+    bDl.addEventListener('click', () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([p.tsv||''], {type:'text/tab-separated-values;charset=utf-8'})); a.download = p.id + '.tsv'; a.click(); });
     act.append(bView, bDl);
     if (p.isCustom) {
       const bDel = document.createElement('button'); bDel.className = 'btn btn-err'; bDel.textContent = '删除';
-      bDel.onclick = async () => { await api('DELETE', '/api/v1/community/packs/' + encodeURIComponent(p.id)); toast('已删除词包'); refreshAll(); };
+      bDel.addEventListener('click', async () => { await api('DELETE', '/api/v1/community/packs/' + encodeURIComponent(p.id)); toast('已删除词包'); refreshAll(); });
       act.append(bDel);
     }
     card.append(act, pre); g.append(card);
@@ -508,7 +557,7 @@ function renderPacks(packs) {
 function renderB2B(clients) {
   const tb = document.getElementById('b2b-tb');
   if (!clients.length) { tb.innerHTML = '<tr><td colspan="5" style="color:var(--mut)">暂无 B 端企业客户，输入机构名即可签发密钥。</td></tr>'; return; }
-  tb.innerHTML = clients.map(c => '<tr><td><strong>' + esc(c.org) + '</strong></td><td class="mono">' + esc(c.keyPrefix) + '</td><td class="mono" style="font-size:11px">' + esc(c.scopes) + '</td><td class="mono">' + c.callCount + ' 次 / ' + c.billableUnits + ' 单元</td><td><button class="btn" style="padding:4px 10px" data-b2b-id="' + esc(c.id) + '" onclick="simB2B(this.dataset.b2bId)">模拟计费查询</button></td></tr>').join('');
+  tb.innerHTML = clients.map(c => '<tr><td><strong>' + esc(c.org) + '</strong></td><td class="mono">' + esc(c.keyPrefix) + '</td><td class="mono" style="font-size:11px">' + esc(c.scopes) + '</td><td class="mono">' + c.callCount + ' 次 / ' + c.billableUnits + ' 单元</td><td><button class="btn" style="padding:4px 10px" data-action="simB2B" data-b2b-id="' + esc(c.id) + '">模拟计费查询</button></td></tr>').join('');
 }
 
 function renderAudits(consentSummary, audits) {
@@ -584,7 +633,7 @@ async function loadRelay() {
     }
     left.append(document.createTextNode(' ' + displayText));
     const btn = document.createElement('button'); btn.className = 'btn'; btn.textContent = '复制';
-    btn.onclick = () => { navigator.clipboard?.writeText(displayText); toast(opened.decrypted ? '已复制解密后的明文到剪贴板' : '已复制到剪贴板'); };
+    btn.addEventListener('click', () => { navigator.clipboard?.writeText(displayText); toast(opened.decrypted ? '已复制解密后的明文到剪贴板' : '已复制到剪贴板'); });
     d.append(left, btn); f.append(d);
   }
 }
@@ -662,7 +711,7 @@ async function publishPack() {
 async function webRegister() {
   try {
     const res = await api('POST', '/api/v1/auth/register', { username: document.getElementById('au-name').value, email: document.getElementById('au-email').value, password: document.getElementById('au-pw').value, deviceID: 'web-console' });
-    MY_TOKEN = res.accessToken; localStorage.setItem('lx_cf_token', MY_TOKEN);
+    MY_TOKEN = res.accessToken; safeStorage.set('lx_cf_token', MY_TOKEN);
     toast('注册成功！同一邮箱和密码可直接在 iPhone 登录'); loadMe(); refreshAll();
   } catch (e) { toast('注册失败：' + e.message); }
 }
@@ -670,13 +719,13 @@ async function webRegister() {
 async function webLogin() {
   try {
     const res = await api('POST', '/api/v1/auth/login', { account: document.getElementById('au-email').value, password: document.getElementById('au-pw').value, deviceID: 'web-console' });
-    MY_TOKEN = res.accessToken; localStorage.setItem('lx_cf_token', MY_TOKEN);
+    MY_TOKEN = res.accessToken; safeStorage.set('lx_cf_token', MY_TOKEN);
     toast('登录成功！已同步加载你的个人 D1 档案'); loadMe();
   } catch (e) { toast('登录失败：' + e.message); }
 }
 
 function webLogout() {
-  MY_TOKEN = ''; localStorage.removeItem('lx_cf_token');
+  MY_TOKEN = ''; safeStorage.remove('lx_cf_token');
   document.getElementById('auth-forms').style.display = 'block';
   document.getElementById('me-panel').style.display = 'none';
   document.getElementById('me-badge').textContent = '未登录';
@@ -754,8 +803,28 @@ function exportCSV() {
   a.click();
 }
 
+// 事件委托：所有交互统一走 data-action，避免内联事件处理器（nonce 不授权 onclick 等）。
+const ACTIONS = {
+  copyOrigin, seedDemo, refreshAll, toggleTheme, copySuggestedPersona,
+  exportJSON, exportCSV, connectSSE, loadRelay, sendDemoOTP, pushRelay,
+  pushReverseKeyboard, publishPack, webLogin, webRegister, saveMyNickname,
+  rotateMyKey, webLogout, createB2B
+};
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.getAttribute('data-action');
+  if (action === 'copyPromptCell') { copyPromptCell(el); return; }
+  if (action === 'simB2B') { simB2B(el.dataset.b2bId); return; }
+  const fn = ACTIONS[action];
+  if (typeof fn === 'function') fn();
+}, { passive: true });
+document.getElementById('prof-q').addEventListener('input', renderProfiles);
+document.getElementById('rkb-input').addEventListener('keydown', handleReverseKeyboardKey);
+
 refreshAll();
 connectSSE();
 </script>
 </body>
 </html>`;
+}

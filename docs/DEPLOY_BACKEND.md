@@ -1,6 +1,6 @@
 # 后端部署与线上核验（Cloudflare Worker + D1）
 
-> 生产唯一后端是 Cloudflare Worker + D1（见 `docs/LINGXI_3.0_DEVELOPMENT_REPORT.md` §4.9）。CI 只构建 iOS，不部署后端；**源代码修好不等于线上修好**。
+> 生产唯一后端是 Cloudflare Worker + D1（见 `docs/LINGXI_3.0_DEVELOPMENT_REPORT.md` §4.9）。`build-ipa.yml` 构建 iOS，`deploy-worker.yml` 独立负责后端测试与发布；**源代码修好不等于线上修好**。下方 2026-12-05 的状态是历史记录，本次未核验或部署线上。
 
 ## 1. 2026-12-05 线上核验（部署前）
 
@@ -85,3 +85,6 @@ curl -s -X POST https://lingxi-cloud.1455952.workers.dev/api/v1/relay/clipboard 
 - `JWT_SECRET` 至少 16 位（建议 32+ 字节随机十六进制/Base64）；切勿与 `ADMIN_TOKEN` 复用。
 - 若曾把令牌或密钥贴到聊天/日志，立即轮换。
 - `LINGXI_JWT_SECRET`（自托管）与 `ADMIN_TOKEN` 不应复用。
+- Worker 控制台管理员令牌只保留在当前页面内存，刷新后需要重新输入；旧版 `lx_admin_token` 应在启动时删除，不读取或复用。
+- Cloudflare Access 使用 `ACCESS_TEAM_DOMAIN` 与 `ACCESS_AUD` 配对配置。两者都未配置时不启用此附加层；部分配置或畸形团队域名必须拒绝，不能静默降级为只校验管理员令牌。启用后必须同时通过 Access JWT 和 `ADMIN_TOKEN`。
+- 本地回归命令：`node --test Tests/*.mjs`（仓库根目录）。它不需要真实服务密钥，不代替 staging/production 的实际鉴权验收。

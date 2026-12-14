@@ -6,10 +6,6 @@ struct LingxiApp: App {
     @StateObject private var appState = AppState()
     @Environment(\.scenePhase) private var scenePhase
 
-    init() {
-        LingxiAppShortcuts.updateAppShortcutParameters()
-    }
-
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -52,6 +48,15 @@ struct LingxiApp: App {
                                 appState.requestedTab = 0
                                 appState.globalErrorMessage = "登录没有完成：\(error.localizedDescription)"
                             }
+                        }
+                    case "assistant":
+                        // 只有无 text 查询项的交接 URL 才消费暂存文件；非法直接 URL 不能误删另一批有效交接。
+                        let request = FlagshipLaunch.request(from: url) ?? (FlagshipLaunch.hasDirectText(url) ? nil : FlagshipLaunch.consume())
+                        if let request {
+                            appState.flagshipLaunch = request
+                            appState.requestedTab = 2
+                        } else {
+                            appState.globalErrorMessage = "这段文字无法交给任务助手，请在灵犀中重新粘贴；无痕模式不会保留转交文本。"
                         }
                     case "ai-settings":
                         appState.revealAIServices = true

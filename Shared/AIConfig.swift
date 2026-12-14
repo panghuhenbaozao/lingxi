@@ -611,6 +611,10 @@ enum AIWorkbenchThreadsStore {
     }
 
     static func save(_ threads: [AIWorkbenchThread]) {
+        guard PrivacyGate.enforce(
+            .recordAIHistory,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+        ) else { return }
         let sorted = sortThreads(threads)
         let capped = Array(sorted.prefix(24)).map { th -> AIWorkbenchThread in
             var copy = th
@@ -618,6 +622,28 @@ enum AIWorkbenchThreadsStore {
             return copy
         }
         _ = AppGroup.writeJSON(capped, to: fileName, protected: true)
+    }
+
+    /// 显式删除只处理磁盘既有数据，绝不将无痕期间的内存正文写回。
+    @discardableResult
+    static func deleteThread(id: String) -> Bool {
+        var stored = AppGroup.readJSON([AIWorkbenchThread].self, from: fileName) ?? []
+        stored.removeAll { $0.id == id }
+        let saved = AppGroup.writeJSON(stored, to: fileName, protected: true)
+        if saved && stored.isEmpty { return AIWorkbenchSessionStore.clear() }
+        return saved
+    }
+
+    /// 显式清空保留话题元数据；不接受调用方内存 turns。
+    @discardableResult
+    static func clearThread(id: String) -> Bool {
+        var stored = AppGroup.readJSON([AIWorkbenchThread].self, from: fileName) ?? []
+        guard let index = stored.firstIndex(where: { $0.id == id }) else {
+            return stored.isEmpty ? AIWorkbenchSessionStore.clear() : true
+        }
+        stored[index].turns = []
+        stored[index].updatedAt = Date()
+        return AppGroup.writeJSON(stored, to: fileName, protected: true)
     }
 
     private static func sortThreads(_ list: [AIWorkbenchThread]) -> [AIWorkbenchThread] {
@@ -715,12 +741,17 @@ enum AIWorkbenchSessionStore {
     }
 
     static func save(_ turns: [AIChatTurn]) {
+        guard PrivacyGate.enforce(
+            .recordAIHistory,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+        ) else { return }
         let trimmed = Array(turns.suffix(40))
         _ = AppGroup.writeJSON(trimmed, to: fileName, protected: true)
     }
 
-    static func clear() {
-        _ = AppGroup.writeJSON([AIChatTurn](), to: fileName, protected: true)
+    @discardableResult
+    static func clear() -> Bool {
+        AppGroup.writeJSON([AIChatTurn](), to: fileName, protected: true)
     }
 }
 
@@ -757,19 +788,22 @@ enum AIRecentHistoryStore {
         AppGroup.readJSON([AIRecentResultItem].self, from: fileName) ?? []
     }
 
-    static func record(title: String, output: String, prompt: String = "") {
+    /// 显式写入最近历史。返回值表示磁盘是否真的写入成功：
+    /// 隐私门拒绝（如无痕模式）或原文过短返回 false，调用方据此避免谎报成功。
+    @discardableResult
+    static func record(title: String, output: String, prompt: String = "") -> Bool {
         guard PrivacyGate.enforce(
             .recordAIHistory,
             in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
-        ) else { return }
+        ) else { return false }
         let clean = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= 2 else { return }
+        guard clean.count >= 2 else { return false }
         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         var list = load()
         list.removeAll { $0.output == clean }
         list.insert(AIRecentResultItem(title: title, prompt: cleanPrompt, output: clean), at: 0)
         if list.count > 30 { list = Array(list.prefix(30)) }
-        _ = AppGroup.writeJSON(list, to: fileName, protected: true)
+        return AppGroup.writeJSON(list, to: fileName, protected: true)
     }
 
     static func delete(id: String) {

@@ -246,6 +246,22 @@ public final class ClipboardRelayService {
         self.sseSession = URLSession(configuration: sseCfg)
     }
 
+    /// 单元测试注入拦截会话，普通请求与 SSE 均不得绕过该会话。
+    internal init(session: URLSession, sseSession: URLSession) {
+        self.session = session
+        self.sseSession = sseSession
+    }
+
+    private static func enforceRelayPrivacy() throws {
+        guard PrivacyGate.enforce(.syncToCloud, in: PrivacyContext(
+            isFullAccess: true,
+            isIncognito: LingxiSettings.load().incognitoModeEnabled,
+            isCloudSyncEnabled: true
+        )) else {
+            throw CloudBackendError.badRequest(PrivacyGate.message(for: .incognito))
+        }
+    }
+
     /// 生成随机 6 位数字跨屏匹配码
     public static func generateSixDigitCode() -> String {
         String(format: "%06d", Int.random(in: 100_000...999_999))
@@ -272,6 +288,7 @@ public final class ClipboardRelayService {
     /// 秒传文本或验证码到 6 位匹配码通道（端侧先过 L1 敏感形态拦截）
     @discardableResult
     public func push(text: String, pairCode: String, senderDevice: String = "iPhone") async throws -> RelayedClipboardItem {
+        try Self.enforceRelayPrivacy()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw CloudBackendError.badRequest("要秒传的剪贴板内容不能为空")
@@ -301,6 +318,7 @@ public final class ClipboardRelayService {
             "senderDevice": senderDevice
         ])
 
+        try Self.enforceRelayPrivacy()
         NetworkAuditTracker.record(.relay)
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
@@ -328,6 +346,7 @@ public final class ClipboardRelayService {
 
     /// 从 6 位匹配码通道拉取跨端剪贴板/验证码，并自动写入本地 ClipboardStore 供键盘顶栏全栏接管展示
     public func pullLatest(pairCode: String) async throws -> [RelayedClipboardItem] {
+        try Self.enforceRelayPrivacy()
         let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidPairCode(code) else { throw CloudBackendError.badRequest("请输入 6 位数字匹配码") }
         let baseURL = CloudBackendConfig.load().normalizedBaseURL
@@ -335,6 +354,8 @@ public final class ClipboardRelayService {
               let url = URL(string: baseURL + "/api/v1/relay/clipboard?code=\(encoded)") else {
             throw CloudBackendError.invalidURL
         }
+        try Self.enforceRelayPrivacy()
+        NetworkAuditTracker.record(.relay)
         let (data, resp) = try await session.data(from: url)
         guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("拉取跨屏剪贴板失败")
@@ -376,6 +397,8 @@ public final class ClipboardRelayService {
         let streamSession = self.sseSession
         return Task {
             while !Task.isCancelled && Self.isValidPairCode(code) {
+                // 每次重连重新裁决；无痕拒绝应终止任务，而非进入网络失败重试。
+                do { try Self.enforceRelayPrivacy() } catch { return }
                 let baseURL = CloudBackendConfig.load().normalizedBaseURL
                 guard let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
                       let url = URL(string: baseURL + "/api/v1/relay/stream?code=\(encoded)") else {
@@ -396,6 +419,7 @@ public final class ClipboardRelayService {
                     struct SSEWrapper: Decodable { let items: [RelayedClipboardItem] }
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
+                        do { try Self.enforceRelayPrivacy() } catch { return }
                         guard line.hasPrefix("data:") else { continue }
                         let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                         guard let data = jsonStr.data(using: .utf8),

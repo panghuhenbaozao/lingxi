@@ -110,6 +110,7 @@ enum KeyboardConfigTransfer {
             "lingxi_custom_words.json", "lingxi_phrases.json", "personal_fill_cards.json",
             "lingxi_custom_keymap.json", AIConfig.promptsSyncFileName, "lingxi_style_dna.json",
             "ai_cognitive_memory.sqlite", "ai_cognitive_memory.sqlite-wal",
+            "lingxi_personal_understanding.json", "lingxi_pending_assistant_launch.json",
             "user_dict.sqlite", "user_dict.sqlite-wal",
             ThemeCustomization.customBackgroundImageName
         ]

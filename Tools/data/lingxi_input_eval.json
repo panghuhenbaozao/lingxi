@@ -1,0 +1,3950 @@
+[
+  {
+    "id": "b2-long-001",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "jintiantianqizhenhao",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "今天天气真好"
+    ],
+    "description": "长句全拼：整句无单一整词，验证句级 n-best 候选是否进入前 5"
+  },
+  {
+    "id": "b2-long-002",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "xiabanhouchihuoguo",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "下班后吃火锅"
+    ],
+    "description": "长句全拼：多音节口语整句，验证句级候选"
+  },
+  {
+    "id": "b2-long-003",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "bangwokanyixia",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "帮我看一下"
+    ],
+    "description": "长句全拼：带语气词的整句输入"
+  },
+  {
+    "id": "b2-long-004",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "mingtianwanshang",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "明天晚上"
+    ],
+    "description": "长句全拼：时间状语整句"
+  },
+  {
+    "id": "b2-long-005",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "womenyiqiqu",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "我们一起去"
+    ],
+    "description": "长句全拼：主谓整句"
+  },
+  {
+    "id": "b2-long-006",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zhegefangfa",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "这个方法"
+    ],
+    "description": "长句全拼：指代+名词整句"
+  },
+  {
+    "id": "b2-long-007",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "woquchifan",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "我去吃饭"
+    ],
+    "description": "长句全拼：短句整句输入"
+  },
+  {
+    "id": "b2-long-008",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zhonghuarenmingongheguo",
+    "context": null,
+    "expected": [
+      "中华人民共和国"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：高权重整词精确保护应排第 1"
+  },
+  {
+    "id": "b2-long-009",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "rengongzhineng",
+    "context": null,
+    "expected": [
+      "人工智能"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：四音节领域整词精确保护"
+  },
+  {
+    "id": "b2-long-010",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zhongguogongchandang",
+    "context": null,
+    "expected": [
+      "中国共产党"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：五音节专名整词"
+  },
+  {
+    "id": "b2-long-011",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "beijingdaxue",
+    "context": null,
+    "expected": [
+      "北京大学"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：高校专名整词"
+  },
+  {
+    "id": "b2-long-012",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "qinghuadaxue",
+    "context": null,
+    "expected": [
+      "清华大学"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：高校专名整词"
+  },
+  {
+    "id": "b2-long-013",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "shenmeshihou",
+    "context": null,
+    "expected": [
+      "什么时候"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：疑问短语整词"
+  },
+  {
+    "id": "b2-long-014",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "weishemei",
+    "context": null,
+    "expected": [
+      "为什么"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：疑问短语整词"
+  },
+  {
+    "id": "b2-long-015",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zenmeyang",
+    "context": null,
+    "expected": [
+      "怎么样"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：疑问短语整词"
+  },
+  {
+    "id": "b2-long-016",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "shibushi",
+    "context": null,
+    "expected": [
+      "是不是"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：正反问短语整词"
+  },
+  {
+    "id": "b2-long-017",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "youmeiyou",
+    "context": null,
+    "expected": [
+      "有没有"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：正反问短语整词"
+  },
+  {
+    "id": "b2-long-018",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "buzhidao",
+    "context": null,
+    "expected": [
+      "不知道"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：否定短语整词"
+  },
+  {
+    "id": "b2-long-019",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "xinniankuaile",
+    "context": null,
+    "expected": [
+      "新年快乐"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：祝福短语整词"
+  },
+  {
+    "id": "b2-long-020",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "shengrikuaile",
+    "context": null,
+    "expected": [
+      "生日快乐"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：祝福短语整词"
+  },
+  {
+    "id": "b2-long-021",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "buhaoyisi",
+    "context": null,
+    "expected": [
+      "不好意思"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：礼貌用语整词"
+  },
+  {
+    "id": "b2-long-022",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "haojiubujian",
+    "context": null,
+    "expected": [
+      "好久不见"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：寒暄短语整词"
+  },
+  {
+    "id": "b2-long-023",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "xinxiangshicheng",
+    "context": null,
+    "expected": [
+      "心想事成"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：四字祝福语整词"
+  },
+  {
+    "id": "b2-long-024",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "yilupingan",
+    "context": null,
+    "expected": [
+      "一路平安"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：四字祝福语整词"
+  },
+  {
+    "id": "b2-long-025",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "nizainaili",
+    "context": null,
+    "expected": [
+      "你在哪里"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：问句短语整词"
+  },
+  {
+    "id": "b2-long-026",
+    "category": "long",
+    "scheme": "xiaohe",
+    "raw": "womfdewoxihr",
+    "context": null,
+    "expected": [
+      "我们的我喜欢"
+    ],
+    "expectedTop5": null,
+    "description": "长句小鹤双拼：整句双拼输入，验证双拼切分与句级候选"
+  },
+  {
+    "id": "b2-long-027",
+    "category": "long",
+    "scheme": "xiaohe",
+    "raw": "gszouyli",
+    "context": null,
+    "expected": [
+      "工作顺利"
+    ],
+    "expectedTop5": null,
+    "description": "长词小鹤双拼：四音节整词双拼"
+  },
+  {
+    "id": "b2-long-028",
+    "category": "long",
+    "scheme": "xiaohe",
+    "raw": "uftijmkh",
+    "context": null,
+    "expected": [
+      "身体健康"
+    ],
+    "expectedTop5": null,
+    "description": "长词小鹤双拼：四音节整词双拼"
+  },
+  {
+    "id": "b2-long-029",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "gongzuoshunli",
+    "context": null,
+    "expected": [
+      "工作顺利"
+    ],
+    "expectedTop5": null,
+    "description": "长词全拼：四字祝福语整词精确保护"
+  },
+  {
+    "id": "b2-mixed-001",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "iphone",
+    "context": null,
+    "expected": [
+      "iPhone"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：非合法全拼应直接精确排位第 1"
+  },
+  {
+    "id": "b2-mixed-002",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "github",
+    "context": null,
+    "expected": [
+      "GitHub"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：产品名精确排位"
+  },
+  {
+    "id": "b2-mixed-003",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "python",
+    "context": null,
+    "expected": [
+      "Python"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：语言名精确排位"
+  },
+  {
+    "id": "b2-mixed-004",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "deepseek",
+    "context": null,
+    "expected": [
+      "DeepSeek"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：模型名精确排位"
+  },
+  {
+    "id": "b2-mixed-005",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "wechat",
+    "context": null,
+    "expected": [
+      "WeChat"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：应用名精确排位"
+  },
+  {
+    "id": "b2-mixed-006",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "macos",
+    "context": null,
+    "expected": [
+      "macOS"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：系统名精确排位"
+  },
+  {
+    "id": "b2-mixed-007",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "swift",
+    "context": null,
+    "expected": [
+      "Swift"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：语言名精确排位"
+  },
+  {
+    "id": "b2-mixed-008",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "swiftui",
+    "context": null,
+    "expected": [
+      "SwiftUI"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：框架名精确排位"
+  },
+  {
+    "id": "b2-mixed-009",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "xcode",
+    "context": null,
+    "expected": [
+      "Xcode"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：工具名精确排位"
+  },
+  {
+    "id": "b2-mixed-010",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "docker",
+    "context": null,
+    "expected": [
+      "Docker"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：工具名精确排位"
+  },
+  {
+    "id": "b2-mixed-011",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "linux",
+    "context": null,
+    "expected": [
+      "Linux"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：系统名精确排位"
+  },
+  {
+    "id": "b2-mixed-012",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "typescript",
+    "context": null,
+    "expected": [
+      "TypeScript"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：语言名精确排位"
+  },
+  {
+    "id": "b2-mixed-013",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "javascript",
+    "context": null,
+    "expected": [
+      "JavaScript"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：语言名精确排位"
+  },
+  {
+    "id": "b2-mixed-014",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "vscode",
+    "context": null,
+    "expected": [
+      "VSCode"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：工具名精确排位"
+  },
+  {
+    "id": "b2-mixed-015",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "sqlite",
+    "context": null,
+    "expected": [
+      "SQLite"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：技术名精确排位"
+  },
+  {
+    "id": "b2-mixed-016",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "google",
+    "context": null,
+    "expected": [
+      "Google"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：产品名精确排位"
+  },
+  {
+    "id": "b2-mixed-017",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "apple",
+    "context": null,
+    "expected": [
+      "Apple"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：产品名精确排位"
+  },
+  {
+    "id": "b2-mixed-018",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "chatgpt",
+    "context": null,
+    "expected": [
+      "ChatGPT"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：模型名精确排位"
+  },
+  {
+    "id": "b2-mixed-019",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "openai",
+    "context": null,
+    "expected": [
+      "OpenAI"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：机构名精确排位"
+  },
+  {
+    "id": "b2-mixed-020",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "gemini",
+    "context": null,
+    "expected": [
+      "Gemini"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：模型名精确排位"
+  },
+  {
+    "id": "b2-mixed-021",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "claude",
+    "context": null,
+    "expected": [
+      "Claude"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：模型名精确排位"
+  },
+  {
+    "id": "b2-mixed-022",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "hello",
+    "context": null,
+    "expected": [
+      "hello"
+    ],
+    "expectedTop5": null,
+    "description": "英文原词：常用英文精确排位"
+  },
+  {
+    "id": "b2-mixed-023",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "ni3hao",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "中数混合：夹杂单个数字，验证去噪纠错后还原"
+  },
+  {
+    "id": "b2-mixed-024",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "zhong1guo",
+    "context": null,
+    "expected": [
+      "中国"
+    ],
+    "expectedTop5": null,
+    "description": "中数混合：全拼中夹杂数字，验证去噪纠错"
+  },
+  {
+    "id": "b2-mixed-025",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "wei2xin",
+    "context": null,
+    "expected": [
+      "微信"
+    ],
+    "expectedTop5": null,
+    "description": "中数混合：全拼中夹杂数字，验证去噪纠错"
+  },
+  {
+    "id": "b2-mixed-026",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "ni,hao",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "中英标点混合：逗号夹在拼音中，验证去噪纠错"
+  },
+  {
+    "id": "b2-mixed-027",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "xianzai.",
+    "context": null,
+    "expected": [
+      "现在"
+    ],
+    "expectedTop5": null,
+    "description": "中英标点混合：句尾标点，验证去噪纠错"
+  },
+  {
+    "id": "b2-mixed-028",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "shu,rufa",
+    "context": null,
+    "expected": [
+      "输入法"
+    ],
+    "expectedTop5": null,
+    "description": "中英标点混合：逗号夹在拼音中，验证去噪纠错"
+  },
+  {
+    "id": "b2-typo-001",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "nihoa",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：元音换位，验证容错纠错还原"
+  },
+  {
+    "id": "b2-typo-002",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "niihao",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：多键插入，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-003",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "zhkngguo",
+    "context": null,
+    "expected": [
+      "中国"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：多字母漏打，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-004",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "zhngguo",
+    "context": null,
+    "expected": [
+      "中国"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：字母顺序错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-005",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "zhognguo",
+    "context": null,
+    "expected": [
+      "中国"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：辅音串顺序错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-006",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "shurfa",
+    "context": null,
+    "expected": [
+      "输入法"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：漏字母，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-007",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "weixni",
+    "context": null,
+    "expected": [
+      "微信"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：辅音顺序错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-008",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "jintain",
+    "context": null,
+    "expected": [
+      "今天"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：元音顺序错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-009",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "wiexin",
+    "context": null,
+    "expected": [
+      "微信"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：元音错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-010",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "jitnian",
+    "context": null,
+    "expected": [
+      "今天"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：辅音与元音错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-011",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "buhap",
+    "context": null,
+    "expected": [
+      "不好"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：末尾辅音错位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-012",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "meiyuo",
+    "context": null,
+    "expected": [
+      "没有"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：合法但无整词，验证换位+模糊音兜底"
+  },
+  {
+    "id": "b2-typo-013",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "shengme",
+    "context": null,
+    "expected": [
+      "什么"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：前后鼻音兜底，验证模糊音纠错"
+  },
+  {
+    "id": "b2-typo-014",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "penyou",
+    "context": null,
+    "expected": [
+      "朋友"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：前后鼻音兜底，验证模糊音纠错"
+  },
+  {
+    "id": "b2-typo-015",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "yingai",
+    "context": null,
+    "expected": [
+      "应该"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：后鼻音与复韵母兜底，验证模糊音纠错"
+  },
+  {
+    "id": "b2-typo-016",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "zidao",
+    "context": null,
+    "expected": [
+      "知道"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：平翘舌兜底，验证模糊音纠错"
+  },
+  {
+    "id": "b2-typo-017",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "tianqu",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "天气"
+    ],
+    "description": "错拼：邻键误按，设计为落在前 5（不强制第 1）"
+  },
+  {
+    "id": "b2-typo-018",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "xiaznai",
+    "context": null,
+    "expected": [
+      "现在"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：音节内字母换位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-019",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "zhongdi",
+    "context": null,
+    "expected": [
+      "种地"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：精确保护应压过单字拼凑"
+  },
+  {
+    "id": "b2-typo-020",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "beiji",
+    "context": null,
+    "expected": [
+      "北极"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：精确保护应压过单字拼凑"
+  },
+  {
+    "id": "b2-typo-021",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "jieran",
+    "context": null,
+    "expected": [
+      "截然"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：精确词应排第 1"
+  },
+  {
+    "id": "b2-typo-022",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "qingyuan",
+    "context": null,
+    "expected": [
+      "情愿"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：精确词应排第 1"
+  },
+  {
+    "id": "b2-typo-023",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "mingyuan",
+    "context": null,
+    "expected": [
+      "名媛"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：精确词应排第 1"
+  },
+  {
+    "id": "b2-typo-024",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "shishi",
+    "context": null,
+    "expected": [
+      "事实"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：叠音歧义下精确词应排第 1"
+  },
+  {
+    "id": "b2-typo-025",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "laoshi",
+    "context": null,
+    "expected": [
+      "老师"
+    ],
+    "expectedTop5": null,
+    "description": "同音整词：精确词应排第 1"
+  },
+  {
+    "id": "b2-typo-026",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "niaho",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：音节内换位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-027",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "zhegge",
+    "context": null,
+    "expected": [
+      "这个"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：叠音邻位换位，验证容错纠错"
+  },
+  {
+    "id": "b2-typo-028",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "bangow",
+    "context": null,
+    "expected": [
+      "帮我"
+    ],
+    "expectedTop5": null,
+    "description": "错拼：末尾音节换位，验证容错纠错"
+  },
+  {
+    "id": "b2-jianpin-001",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "nh",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母，验证简拼整词排位"
+  },
+  {
+    "id": "b2-jianpin-002",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "xz",
+    "context": null,
+    "expected": [
+      "现在"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母，验证简拼整词排位"
+  },
+  {
+    "id": "b2-jianpin-003",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "wx",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "微信"
+    ],
+    "description": "简拼：设计为落在前 5（不强制第 1）"
+  },
+  {
+    "id": "b2-jianpin-004",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "pyq",
+    "context": null,
+    "expected": [
+      "朋友圈"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：三音节首字母，验证简拼整词排位"
+  },
+  {
+    "id": "b2-jianpin-005",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "gzh",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "公众号"
+    ],
+    "description": "简拼：设计为落在前 5（不强制第 1）"
+  },
+  {
+    "id": "b2-jianpin-006",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "weish",
+    "context": null,
+    "expected": [
+      "为啥"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：末音节补全，验证混简拼排位"
+  },
+  {
+    "id": "b2-jianpin-007",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "zaijianl",
+    "context": null,
+    "expected": [
+      "再见了"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：多音节末位补全"
+  },
+  {
+    "id": "b2-jianpin-008",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "msl",
+    "context": null,
+    "expected": [
+      "没事了"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：三音节首字母"
+  },
+  {
+    "id": "b2-jianpin-009",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "heishenhua",
+    "context": null,
+    "expected": [
+      "黑神话"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：首音节全拼+后续简拼"
+  },
+  {
+    "id": "b2-jianpin-010",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "kyi",
+    "context": null,
+    "expected": [
+      "可以"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母"
+  },
+  {
+    "id": "b2-jianpin-011",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "wanqky",
+    "context": null,
+    "expected": [
+      "完全可以"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：全拼与简拼混合"
+  },
+  {
+    "id": "b2-jianpin-012",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "yongzwen",
+    "context": null,
+    "expected": [
+      "用中文"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：多音节简拼补全"
+  },
+  {
+    "id": "b2-jianpin-013",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "zhchi",
+    "context": null,
+    "expected": [
+      "支持"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：翘舌音节简拼"
+  },
+  {
+    "id": "b2-jianpin-014",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "zhon",
+    "context": null,
+    "expected": [
+      "中"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：单音节补全"
+  },
+  {
+    "id": "b2-jianpin-015",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "shekong",
+    "context": null,
+    "expected": [
+      "社恐"
+    ],
+    "expectedTop5": null,
+    "description": "混简拼：双音节简拼补全"
+  },
+  {
+    "id": "b2-jianpin-016",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "tangping",
+    "context": null,
+    "expected": [
+      "躺平"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母补全"
+  },
+  {
+    "id": "b2-jianpin-017",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "juejuezi",
+    "context": null,
+    "expected": [
+      "绝绝子"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：三音节首字母"
+  },
+  {
+    "id": "b2-jianpin-018",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "dagongren",
+    "context": null,
+    "expected": [
+      "打工人"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：三音节首字母"
+  },
+  {
+    "id": "b2-jianpin-019",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "zhrmghg",
+    "context": null,
+    "expected": [
+      "中华人民共和国"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：七音节首字母长简拼"
+  },
+  {
+    "id": "b2-jianpin-020",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "xhs",
+    "context": null,
+    "expected": [
+      "小红书"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：三音节首字母产品名"
+  },
+  {
+    "id": "b2-jianpin-021",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "mt",
+    "context": null,
+    "expected": [
+      "美团"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母产品名"
+  },
+  {
+    "id": "b2-jianpin-022",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "rgzn",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "人工智能"
+    ],
+    "description": "简拼：四音节首字母，设计为落在前 5"
+  },
+  {
+    "id": "b2-jianpin-023",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "dmx",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "大模型"
+    ],
+    "description": "简拼：三音节首字母领域词，设计为落在前 5"
+  },
+  {
+    "id": "b2-jianpin-024",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "tsc",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "提示词"
+    ],
+    "description": "简拼：三音节首字母领域词，设计为落在前 5"
+  },
+  {
+    "id": "b2-jianpin-025",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "zsk",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "知识库"
+    ],
+    "description": "简拼：三音节首字母领域词，设计为落在前 5"
+  },
+  {
+    "id": "b2-jianpin-026",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "znt",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "智能体"
+    ],
+    "description": "简拼：三音节首字母领域词，设计为落在前 5"
+  },
+  {
+    "id": "b2-jianpin-027",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "sl",
+    "context": null,
+    "expected": [
+      "算力"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母领域词"
+  },
+  {
+    "id": "b2-jianpin-028",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "xk",
+    "context": null,
+    "expected": [
+      "显卡"
+    ],
+    "expectedTop5": null,
+    "description": "简拼：双音节首字母领域词"
+  },
+  {
+    "id": "b2-context-001",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "zhidao",
+    "context": "我",
+    "expected": [
+      "知道"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我」应把「知道」顶到第 1"
+  },
+  {
+    "id": "b2-context-002",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "yao",
+    "context": "我",
+    "expected": [
+      "要"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我」应把「要」顶到第 1"
+  },
+  {
+    "id": "b2-context-003",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "hui",
+    "context": "我",
+    "expected": [
+      "会"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我」应把「会」顶到第 1"
+  },
+  {
+    "id": "b2-context-004",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "he",
+    "context": "我",
+    "expected": [
+      "和"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我」应把「和」顶到第 1"
+  },
+  {
+    "id": "b2-context-005",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "ma",
+    "context": "你好",
+    "expected": [
+      "吗"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：问候上文应把语气词「吗」顶到第 1"
+  },
+  {
+    "id": "b2-context-006",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "le",
+    "context": "你好",
+    "expected": [
+      "了"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：问候上文应把「了」顶到第 1"
+  },
+  {
+    "id": "b2-context-007",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "zhidao",
+    "context": "不",
+    "expected": [
+      "知道"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：否定上文应把「知道」顶到第 1"
+  },
+  {
+    "id": "b2-context-008",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "xiang",
+    "context": "我们",
+    "expected": [
+      "想"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我们」应把「想」顶到第 1"
+  },
+  {
+    "id": "b2-context-009",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "hui",
+    "context": "我们",
+    "expected": [
+      "会"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我们」应把「会」顶到第 1"
+  },
+  {
+    "id": "b2-context-010",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "shi",
+    "context": "我们",
+    "expected": [
+      "是"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我们」应把「是」顶到第 1"
+  },
+  {
+    "id": "b2-context-011",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "zai",
+    "context": "我们",
+    "expected": [
+      "在"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我们」应把「在」顶到第 1"
+  },
+  {
+    "id": "b2-context-012",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "yao",
+    "context": "我们",
+    "expected": [
+      "要"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：上文「我们」应把「要」顶到第 1"
+  },
+  {
+    "id": "b2-context-013",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "le",
+    "context": "吃饭",
+    "expected": [
+      "了"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：动作上文应把「了」顶到第 1"
+  },
+  {
+    "id": "b2-context-014",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "ma",
+    "context": "吃饭",
+    "expected": [
+      "吗"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：动作上文应把「吗」顶到第 1"
+  },
+  {
+    "id": "b2-context-015",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "kuaile",
+    "context": "生日",
+    "expected": [
+      "快乐"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：祝福上文应强化「快乐」"
+  },
+  {
+    "id": "b2-context-016",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "kuaile",
+    "context": "新年",
+    "expected": [
+      "快乐"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：节日上文应强化「快乐」"
+  },
+  {
+    "id": "b2-context-017",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "jiankang",
+    "context": "身体",
+    "expected": [
+      "健康"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：身体上文应强化「健康」"
+  },
+  {
+    "id": "b2-context-018",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "shunli",
+    "context": "工作",
+    "expected": [
+      "顺利"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：工作上文应强化「顺利」"
+  },
+  {
+    "id": "b2-context-019",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "pingan",
+    "context": "一路",
+    "expected": [
+      "平安"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：出行上文应强化「平安」"
+  },
+  {
+    "id": "b2-context-020",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "fachai",
+    "context": "恭喜",
+    "expected": [
+      "发财"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：祝贺上文应强化「发财」"
+  },
+  {
+    "id": "b2-context-021",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "bujian",
+    "context": "好久",
+    "expected": [
+      "不见"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：寒暄上文应强化「不见」"
+  },
+  {
+    "id": "b2-context-022",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "kangfu",
+    "context": "早日",
+    "expected": [
+      "康复"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：祝愿上文应强化「康复」"
+  },
+  {
+    "id": "b2-context-023",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "yukuai",
+    "context": "周末",
+    "expected": [
+      "愉快"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：时间上文应强化「愉快」"
+  },
+  {
+    "id": "b2-context-024",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "guanxi",
+    "context": "没",
+    "expected": [
+      "关系"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：否定上文应强化「关系」"
+  },
+  {
+    "id": "b2-context-025",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "buqi",
+    "context": "对",
+    "expected": [
+      "不起"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：道歉上文应强化「不起」"
+  },
+  {
+    "id": "b2-context-026",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "meiyou",
+    "context": "有",
+    "expected": [
+      "没有"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：正反问上文应强化「没有」"
+  },
+  {
+    "id": "b2-context-027",
+    "category": "context",
+    "scheme": "xiaohe",
+    "raw": "ma",
+    "context": "你好",
+    "expected": [
+      "吗"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧（小鹤双拼）：问候上文应把「吗」顶到第 1"
+  },
+  {
+    "id": "b2-context-028",
+    "category": "context",
+    "scheme": "xiaohe",
+    "raw": "le",
+    "context": "你好",
+    "expected": [
+      "了"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧（小鹤双拼）：问候上文应把「了」顶到第 1"
+  },
+  {
+    "id": "b2-context-029",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "kuaile",
+    "context": "节日",
+    "expected": [
+      "快乐"
+    ],
+    "expectedTop5": null,
+    "description": "语境消歧：节日上文应强化「快乐」"
+  },
+  {
+    "id": "b2-names-001",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "beijing",
+    "context": null,
+    "expected": [
+      "北京"
+    ],
+    "expectedTop5": null,
+    "description": "地名：直辖市全拼，验证高权重专名精确保护"
+  },
+  {
+    "id": "b2-names-002",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "shanghai",
+    "context": null,
+    "expected": [
+      "上海"
+    ],
+    "expectedTop5": null,
+    "description": "地名：直辖市全拼"
+  },
+  {
+    "id": "b2-names-003",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "tianjin",
+    "context": null,
+    "expected": [
+      "天津"
+    ],
+    "expectedTop5": null,
+    "description": "地名：直辖市全拼"
+  },
+  {
+    "id": "b2-names-004",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "chongqing",
+    "context": null,
+    "expected": [
+      "重庆"
+    ],
+    "expectedTop5": null,
+    "description": "地名：直辖市多音字全拼"
+  },
+  {
+    "id": "b2-names-005",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "hebei",
+    "context": null,
+    "expected": [
+      "河北"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-006",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "henan",
+    "context": null,
+    "expected": [
+      "河南"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-007",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "shandong",
+    "context": null,
+    "expected": [
+      "山东"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-008",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "shanxi",
+    "context": null,
+    "expected": [
+      "山西"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼（与陕西同缩写，验证词库权重）"
+  },
+  {
+    "id": "b2-names-009",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "jiangsu",
+    "context": null,
+    "expected": [
+      "江苏"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-010",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "zhejiang",
+    "context": null,
+    "expected": [
+      "浙江"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-011",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "guangdong",
+    "context": null,
+    "expected": [
+      "广东"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-012",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "guangxi",
+    "context": null,
+    "expected": [
+      "广西"
+    ],
+    "expectedTop5": null,
+    "description": "地名：自治区全拼"
+  },
+  {
+    "id": "b2-names-013",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "sichuan",
+    "context": null,
+    "expected": [
+      "四川"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-014",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "guizhou",
+    "context": null,
+    "expected": [
+      "贵州"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-015",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "gansu",
+    "context": null,
+    "expected": [
+      "甘肃"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-016",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "qinghai",
+    "context": null,
+    "expected": [
+      "青海"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-017",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "liaoning",
+    "context": null,
+    "expected": [
+      "辽宁"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-018",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "jilin",
+    "context": null,
+    "expected": [
+      "吉林"
+    ],
+    "expectedTop5": null,
+    "description": "地名：省份全拼"
+  },
+  {
+    "id": "b2-names-019",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "heilongjiang",
+    "context": null,
+    "expected": [
+      "黑龙江"
+    ],
+    "expectedTop5": null,
+    "description": "地名：多音节省份全拼"
+  },
+  {
+    "id": "b2-names-020",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "neimenggu",
+    "context": null,
+    "expected": [
+      "内蒙古"
+    ],
+    "expectedTop5": null,
+    "description": "地名：多音节自治区全拼"
+  },
+  {
+    "id": "b2-names-021",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "xinjiang",
+    "context": null,
+    "expected": [
+      "新疆"
+    ],
+    "expectedTop5": null,
+    "description": "地名：自治区全拼"
+  },
+  {
+    "id": "b2-names-022",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "xianggang",
+    "context": null,
+    "expected": [
+      "香港"
+    ],
+    "expectedTop5": null,
+    "description": "地名：特别行政区全拼"
+  },
+  {
+    "id": "b2-names-023",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "aomen",
+    "context": null,
+    "expected": [
+      "澳门"
+    ],
+    "expectedTop5": null,
+    "description": "地名：特别行政区全拼"
+  },
+  {
+    "id": "b2-names-024",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "hangzhou",
+    "context": null,
+    "expected": [
+      "杭州"
+    ],
+    "expectedTop5": null,
+    "description": "地名：城市全拼"
+  },
+  {
+    "id": "b2-names-025",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "nanjing",
+    "context": null,
+    "expected": [
+      "南京"
+    ],
+    "expectedTop5": null,
+    "description": "地名：城市全拼"
+  },
+  {
+    "id": "b2-names-026",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "bwjk",
+    "context": null,
+    "expected": [
+      "北京"
+    ],
+    "expectedTop5": null,
+    "description": "地名（小鹤双拼）：直辖市双拼编码"
+  },
+  {
+    "id": "b2-names-027",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "uhhd",
+    "context": null,
+    "expected": [
+      "上海"
+    ],
+    "expectedTop5": null,
+    "description": "地名（小鹤双拼）：直辖市双拼编码"
+  },
+  {
+    "id": "b2-names-028",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "tmjb",
+    "context": null,
+    "expected": [
+      "天津"
+    ],
+    "expectedTop5": null,
+    "description": "地名（小鹤双拼）：直辖市双拼编码"
+  },
+  {
+    "id": "b2-names-029",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "isqk",
+    "context": null,
+    "expected": [
+      "重庆"
+    ],
+    "expectedTop5": null,
+    "description": "地名（小鹤双拼）：多音字直辖市双拼编码"
+  },
+  {
+    "id": "b2-names-030",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "hhvz",
+    "context": null,
+    "expected": [
+      "杭州"
+    ],
+    "expectedTop5": null,
+    "description": "地名（小鹤双拼）：城市双拼编码"
+  },
+  {
+    "id": "b2-domain-001",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "shurufa",
+    "context": null,
+    "expected": [
+      "输入法"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：输入方式术语全拼精确保护"
+  },
+  {
+    "id": "b2-domain-002",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "fangan",
+    "context": null,
+    "expected": [
+      "方案"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：方案全拼精确保护"
+  },
+  {
+    "id": "b2-domain-003",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "qidongqi",
+    "context": null,
+    "expected": [
+      "启动器"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：三音节技术词应压过单字拼凑"
+  },
+  {
+    "id": "b2-domain-004",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "qianhouduan",
+    "context": null,
+    "expected": [
+      "前后端"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：开发术语三音节词"
+  },
+  {
+    "id": "b2-domain-005",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "houxuanci",
+    "context": null,
+    "expected": [
+      "候选词"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：引擎术语三音节词"
+  },
+  {
+    "id": "b2-domain-006",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "weixin",
+    "context": null,
+    "expected": [
+      "微信"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名全拼高权重"
+  },
+  {
+    "id": "b2-domain-007",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "zhifubao",
+    "context": null,
+    "expected": [
+      "支付宝"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名全拼高权重"
+  },
+  {
+    "id": "b2-domain-008",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "douyin",
+    "context": null,
+    "expected": [
+      "抖音"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名全拼高权重"
+  },
+  {
+    "id": "b2-domain-009",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "xiaohongshu",
+    "context": null,
+    "expected": [
+      "小红书"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名三音节高权重"
+  },
+  {
+    "id": "b2-domain-010",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "taobao",
+    "context": null,
+    "expected": [
+      "淘宝"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名全拼高权重"
+  },
+  {
+    "id": "b2-domain-011",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "jingdong",
+    "context": null,
+    "expected": [
+      "京东"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名全拼高权重"
+  },
+  {
+    "id": "b2-domain-012",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "pinduoduo",
+    "context": null,
+    "expected": [
+      "拼多多"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名三音节高权重"
+  },
+  {
+    "id": "b2-domain-013",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "bilibili",
+    "context": null,
+    "expected": [
+      "哔哩哔哩"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名四音节高权重"
+  },
+  {
+    "id": "b2-domain-014",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "meituan",
+    "context": null,
+    "expected": [
+      "美团"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名全拼高权重"
+  },
+  {
+    "id": "b2-domain-015",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "eleme",
+    "context": null,
+    "expected": [
+      "饿了么"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：产品名三音节高权重"
+  },
+  {
+    "id": "b2-domain-016",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "gaodeditu",
+    "context": null,
+    "expected": [
+      "高德地图"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：地图产品四音节词"
+  },
+  {
+    "id": "b2-domain-017",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "baiduditu",
+    "context": null,
+    "expected": [
+      "百度地图"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：地图产品四音节词"
+  },
+  {
+    "id": "b2-domain-018",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "pengyouquan",
+    "context": null,
+    "expected": [
+      "朋友圈"
+    ],
+    "expectedTop5": null,
+    "description": "领域词：社交术语三音节高权重"
+  },
+  {
+    "id": "b2-domain-019",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "damoxk",
+    "context": null,
+    "expected": [
+      "大模型"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：AI 术语双拼编码"
+  },
+  {
+    "id": "b2-domain-020",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "viuiku",
+    "context": null,
+    "expected": [
+      "知识库"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：AI 术语双拼编码"
+  },
+  {
+    "id": "b2-domain-021",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "uzji",
+    "context": null,
+    "expected": [
+      "手机"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：设备术语双拼编码"
+  },
+  {
+    "id": "b2-domain-022",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "dmnc",
+    "context": null,
+    "expected": [
+      "电脑"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：设备术语双拼编码"
+  },
+  {
+    "id": "b2-domain-023",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "gszo",
+    "context": null,
+    "expected": [
+      "工作"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：办公术语双拼编码"
+  },
+  {
+    "id": "b2-domain-024",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "xtxi",
+    "context": null,
+    "expected": [
+      "学习"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：学习术语双拼编码"
+  },
+  {
+    "id": "b2-domain-025",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "ugho",
+    "context": null,
+    "expected": [
+      "生活"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：生活术语双拼编码"
+  },
+  {
+    "id": "b2-domain-026",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "wwxb",
+    "context": null,
+    "expected": [
+      "微信"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：产品名双拼编码"
+  },
+  {
+    "id": "b2-domain-027",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "tiuici",
+    "context": null,
+    "expected": [
+      "提示词"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：AI 术语双拼编码"
+  },
+  {
+    "id": "b2-domain-028",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "vingti",
+    "context": null,
+    "expected": [
+      "智能体"
+    ],
+    "expectedTop5": null,
+    "description": "领域词（小鹤双拼）：AI 术语双拼编码"
+  },
+  {
+    "id": "b2-t9-001",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "746854",
+    "context": null,
+    "expected": [
+      "手机"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：746854 的首选命中「手机」"
+  },
+  {
+    "id": "b2-t9-002",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "3426626",
+    "context": null,
+    "expected": [
+      "电脑"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：3426626 的首选命中「电脑」"
+  },
+  {
+    "id": "b2-t9-003",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "5426726",
+    "context": null,
+    "expected": [
+      "键盘"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：5426726 的首选命中「键盘」"
+  },
+  {
+    "id": "b2-t9-004",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "934946",
+    "context": null,
+    "expected": [
+      "微信"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：934946 的首选命中「微信」"
+  },
+  {
+    "id": "b2-t9-005",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "3426482",
+    "context": null,
+    "expected": [
+      "电话"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：3426482 的首选命中「电话」"
+  },
+  {
+    "id": "b2-t9-006",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "946983",
+    "context": null,
+    "expected": [
+      "音乐"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：946983 的首选命中「音乐」"
+  },
+  {
+    "id": "b2-t9-007",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "744746",
+    "context": null,
+    "expected": [
+      "视频"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：744746 的首选命中「视频」"
+  },
+  {
+    "id": "b2-t9-008",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "46898",
+    "context": null,
+    "expected": [
+      "购物"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：46898 的首选命中「购物」"
+  },
+  {
+    "id": "b2-t9-009",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "582434",
+    "context": null,
+    "expected": [
+      "快递"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：582434 的首选命中「快递」"
+  },
+  {
+    "id": "b2-t9-010",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "3488",
+    "context": null,
+    "expected": [
+      "地图"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：3488 的首选命中「地图」"
+  },
+  {
+    "id": "b2-t9-011",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "842674",
+    "context": null,
+    "expected": [
+      "天气"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：842674 的首选命中「天气」"
+  },
+  {
+    "id": "b2-t9-012",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "226426",
+    "context": null,
+    "expected": [
+      "报告"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：226426 的首选命中「报告」"
+  },
+  {
+    "id": "b2-t9-013",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "9426468",
+    "context": null,
+    "expected": [
+      "项目"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：9426468 的首选命中「项目」"
+  },
+  {
+    "id": "b2-t9-014",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "78265426",
+    "context": null,
+    "expected": [
+      "软件"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：78265426 的首选命中「软件」"
+  },
+  {
+    "id": "b2-t9-015",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "94645426",
+    "context": null,
+    "expected": [
+      "硬件"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：94645426 的首选命中「硬件」"
+  },
+  {
+    "id": "b2-t9-016",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "948664",
+    "context": null,
+    "expected": [
+      "系统"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：948664 的首选命中「系统」"
+  },
+  {
+    "id": "b2-t9-017",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "3898",
+    "context": null,
+    "expected": [
+      "服务"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：3898 的首选命中「服务」"
+  },
+  {
+    "id": "b2-t9-018",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "7464824",
+    "context": null,
+    "expected": [
+      "平台"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：7464824 的首选命中「平台」"
+  },
+  {
+    "id": "b2-t9-019",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "94649664",
+    "context": null,
+    "expected": [
+      "应用"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：94649664 的首选命中「应用」"
+  },
+  {
+    "id": "b2-t9-020",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "226236",
+    "context": null,
+    "expected": [
+      "版本"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：226236 的首选命中「版本」"
+  },
+  {
+    "id": "b2-t9-021",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "966448",
+    "context": null,
+    "expected": [
+      "用户"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：966448 的首选命中「用户」"
+  },
+  {
+    "id": "b2-t9-022",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "6462",
+    "context": null,
+    "expected": [
+      "密码"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：6462 的首选命中「密码」"
+  },
+  {
+    "id": "b2-t9-023",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "336458",
+    "context": null,
+    "expected": [
+      "登录"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：336458 的首选命中「登录」"
+  },
+  {
+    "id": "b2-t9-024",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "8664944",
+    "context": null,
+    "expected": [
+      "通知"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：8664944 的首选命中「通知」"
+  },
+  {
+    "id": "b2-t9-025",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "942694",
+    "context": null,
+    "expected": [
+      "消息"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：942694 的首选命中「消息」"
+  },
+  {
+    "id": "b2-t9-026",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "54268426",
+    "context": null,
+    "expected": [
+      "聊天"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：54268426 的首选命中「聊天」"
+  },
+  {
+    "id": "b2-t9-027",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "768786",
+    "context": null,
+    "expected": [
+      "搜索"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：768786 的首选命中「搜索」"
+  },
+  {
+    "id": "b2-t9-028",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "32694",
+    "context": null,
+    "expected": [
+      "翻译"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：32694 的首选命中「翻译」"
+  },
+  {
+    "id": "b2-t9-029",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "9664543",
+    "context": null,
+    "expected": [
+      "总结"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：9664543 的首选命中「总结」"
+  },
+  {
+    "id": "b2-t9-030",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "9363264",
+    "context": null,
+    "expected": [
+      "文档"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：9363264 的首选命中「文档」"
+  },
+  {
+    "id": "b2-t9-031",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "242643",
+    "context": null,
+    "expected": [
+      "表格"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：242643 的首选命中「表格」"
+  },
+  {
+    "id": "b2-t9-032",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "74354",
+    "context": null,
+    "expected": [
+      "设计"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：74354 的首选命中「设计」"
+  },
+  {
+    "id": "b2-t9-033",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "52432",
+    "context": null,
+    "expected": [
+      "开发"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：52432 的首选命中「开发」"
+  },
+  {
+    "id": "b2-t9-034",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "23744",
+    "context": null,
+    "expected": [
+      "测试"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：23744 的首选命中「测试」"
+  },
+  {
+    "id": "b2-t9-035",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "46646364",
+    "context": null,
+    "expected": [
+      "功能"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：46646364 的首选命中「功能」"
+  },
+  {
+    "id": "b2-t9-036",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "94646364",
+    "context": null,
+    "expected": [
+      "性能"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：94646364 的首选命中「性能」"
+  },
+  {
+    "id": "b2-t9-037",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "84926",
+    "context": null,
+    "expected": [
+      "体验"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：84926 的首选命中「体验」"
+  },
+  {
+    "id": "b2-t9-038",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "96636",
+    "context": null,
+    "expected": [
+      "我们"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：96636 的首选命中「我们」"
+  },
+  {
+    "id": "b2-t9-039",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "64648426",
+    "context": null,
+    "expected": [
+      "明天"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：64648426 的首选命中「明天」"
+  },
+  {
+    "id": "b2-t9-040",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "5468426",
+    "context": null,
+    "expected": [
+      "今天"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：5468426 的首选命中「今天」"
+  },
+  {
+    "id": "b2-t9-042",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "244326",
+    "context": null,
+    "expected": [
+      "吃饭"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：244326 的首选命中「吃饭」"
+  },
+  {
+    "id": "b2-t9-043",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "4664986",
+    "context": null,
+    "expected": [
+      "工作"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：4664986 的首选命中「工作」"
+  },
+  {
+    "id": "b2-t9-044",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "5348",
+    "context": null,
+    "expected": [
+      "客户"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：5348 的首选命中「客户」"
+  },
+  {
+    "id": "b2-t9-045",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "326426",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "方案"
+    ],
+    "description": "九宫格：326426 的目标「方案」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-t9-046",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "93684",
+    "context": null,
+    "expected": [
+      "问题"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：93684 的首选命中「问题」"
+  },
+  {
+    "id": "b2-t9-047",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "542694",
+    "context": null,
+    "expected": [
+      "建议"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：542694 的首选命中「建议」"
+  },
+  {
+    "id": "b2-t9-048",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "98748",
+    "context": null,
+    "expected": [
+      "需求"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：98748 的首选命中「需求」"
+  },
+  {
+    "id": "b2-t9-049",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "9267468",
+    "context": null,
+    "expected": [
+      "验收"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：9267468 的首选命中「验收」"
+  },
+  {
+    "id": "b2-t9-050",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "7364968",
+    "context": null,
+    "expected": [
+      "朋友"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：7364968 的首选命中「朋友」"
+  },
+  {
+    "id": "b2-t9-052",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "7436474",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "生日"
+    ],
+    "description": "九宫格：7436474 的目标「生日」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-t9-053",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "5498",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "礼物"
+    ],
+    "description": "九宫格：5498 的目标「礼物」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-t9-054",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "589464",
+    "context": null,
+    "expected": [
+      "旅行"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：589464 的首选命中「旅行」"
+  },
+  {
+    "id": "b2-t9-055",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "7249426",
+    "context": null,
+    "expected": [
+      "拍照"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：7249426 的首选命中「拍照」"
+  },
+  {
+    "id": "b2-t9-056",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "3264264",
+    "context": null,
+    "expected": [
+      "导航"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：3264264 的首选命中「导航」"
+  },
+  {
+    "id": "b2-t9-057",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "246643426",
+    "context": null,
+    "expected": [
+      "充电"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：246643426 的首选命中「充电」"
+  },
+  {
+    "id": "b2-t9-058",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "984264",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "续航"
+    ],
+    "description": "九宫格：984264 的目标「续航」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-t9-059",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "74845426",
+    "context": null,
+    "expected": [
+      "睡觉"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：74845426 的首选命中「睡觉」"
+  },
+  {
+    "id": "b2-t9-060",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "72628",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "跑步"
+    ],
+    "description": "九宫格：72628 的目标「跑步」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-t9-063",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "74878",
+    "context": null,
+    "expected": [
+      "输入"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：74878 的首选命中「输入」"
+  },
+  {
+    "id": "b2-t9-064",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "4689826",
+    "context": null,
+    "expected": [
+      "候选"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：4689826 的首选命中「候选」"
+  },
+  {
+    "id": "b2-t9-065",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "7487832",
+    "context": null,
+    "expected": [
+      "输入法"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：7487832 的首选命中「输入法」"
+  },
+  {
+    "id": "b2-t9-066",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "962464",
+    "context": null,
+    "expected": [
+      "我爱你"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：962464 的首选命中「我爱你」"
+  },
+  {
+    "id": "b2-t9-067",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "64426",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "九宫格：64426 的首选命中「你好」"
+  },
+  {
+    "id": "b2-wubi-001",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "rtsm",
+    "context": null,
+    "expected": [
+      "手机"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：rtsm 的首选命中「手机」"
+  },
+  {
+    "id": "b2-wubi-002",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "jney",
+    "context": null,
+    "expected": [
+      "电脑"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：jney 的首选命中「电脑」"
+  },
+  {
+    "id": "b2-wubi-003",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "qvte",
+    "context": null,
+    "expected": [
+      "键盘"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：qvte 的首选命中「键盘」"
+  },
+  {
+    "id": "b2-wubi-005",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "jnyt",
+    "context": null,
+    "expected": [
+      "电话"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：jnyt 的首选命中「电话」"
+  },
+  {
+    "id": "b2-wubi-006",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ujqi",
+    "context": null,
+    "expected": [
+      "音乐"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ujqi 的首选命中「音乐」"
+  },
+  {
+    "id": "b2-wubi-007",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "pyhi",
+    "context": null,
+    "expected": [
+      "视频"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：pyhi 的首选命中「视频」"
+  },
+  {
+    "id": "b2-wubi-008",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "mqtr",
+    "context": null,
+    "expected": [
+      "购物"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：mqtr 的首选命中「购物」"
+  },
+  {
+    "id": "b2-wubi-009",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "nnux",
+    "context": null,
+    "expected": [
+      "快递"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：nnux 的首选命中「快递」"
+  },
+  {
+    "id": "b2-wubi-010",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "fblt",
+    "context": null,
+    "expected": [
+      "地图"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：fblt 的首选命中「地图」"
+  },
+  {
+    "id": "b2-wubi-011",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "gdrn",
+    "context": null,
+    "expected": [
+      "天气"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：gdrn 的首选命中「天气」"
+  },
+  {
+    "id": "b2-wubi-012",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "rbtf",
+    "context": null,
+    "expected": [
+      "报告"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：rbtf 的首选命中「报告」"
+  },
+  {
+    "id": "b2-wubi-013",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "adhh",
+    "context": null,
+    "expected": [
+      "项目"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：adhh 的首选命中「项目」"
+  },
+  {
+    "id": "b2-wubi-014",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "lqwr",
+    "context": null,
+    "expected": [
+      "软件"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：lqwr 的首选命中「软件」"
+  },
+  {
+    "id": "b2-wubi-015",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "dgwr",
+    "context": null,
+    "expected": [
+      "硬件"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：dgwr 的首选命中「硬件」"
+  },
+  {
+    "id": "b2-wubi-016",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "txxy",
+    "context": null,
+    "expected": [
+      "系统"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：txxy 的首选命中「系统」"
+  },
+  {
+    "id": "b2-wubi-017",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ebtl",
+    "context": null,
+    "expected": [
+      "服务"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ebtl 的首选命中「服务」"
+  },
+  {
+    "id": "b2-wubi-018",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "guck",
+    "context": null,
+    "expected": [
+      "平台"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：guck 的首选命中「平台」"
+  },
+  {
+    "id": "b2-wubi-019",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "yiet",
+    "context": null,
+    "expected": [
+      "应用"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：yiet 的首选命中「应用」"
+  },
+  {
+    "id": "b2-wubi-020",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "thsg",
+    "context": null,
+    "expected": [
+      "版本"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：thsg 的首选命中「版本」"
+  },
+  {
+    "id": "b2-wubi-021",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "etyn",
+    "context": null,
+    "expected": [
+      "用户"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：etyn 的首选命中「用户」"
+  },
+  {
+    "id": "b2-wubi-022",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "pndc",
+    "context": null,
+    "expected": [
+      "密码"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：pndc 的首选命中「密码」"
+  },
+  {
+    "id": "b2-wubi-023",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "wgvi",
+    "context": null,
+    "expected": [
+      "登录"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：wgvi 的首选命中「登录」"
+  },
+  {
+    "id": "b2-wubi-024",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "cetd",
+    "context": null,
+    "expected": [
+      "通知"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：cetd 的首选命中「通知」"
+  },
+  {
+    "id": "b2-wubi-025",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "iith",
+    "context": null,
+    "expected": [
+      "消息"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：iith 的首选命中「消息」"
+  },
+  {
+    "id": "b2-wubi-026",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "bqgd",
+    "context": null,
+    "expected": [
+      "聊天"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：bqgd 的首选命中「聊天」"
+  },
+  {
+    "id": "b2-wubi-027",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "rvfp",
+    "context": null,
+    "expected": [
+      "搜索"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：rvfp 的首选命中「搜索」"
+  },
+  {
+    "id": "b2-wubi-028",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "toyc",
+    "context": null,
+    "expected": [
+      "翻译"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：toyc 的首选命中「翻译」"
+  },
+  {
+    "id": "b2-wubi-029",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ukxf",
+    "context": null,
+    "expected": [
+      "总结"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ukxf 的首选命中「总结」"
+  },
+  {
+    "id": "b2-wubi-030",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "yysi",
+    "context": null,
+    "expected": [
+      "文档"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：yysi 的首选命中「文档」"
+  },
+  {
+    "id": "b2-wubi-031",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "gest",
+    "context": null,
+    "expected": [
+      "表格"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：gest 的首选命中「表格」"
+  },
+  {
+    "id": "b2-wubi-032",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ymyf",
+    "context": null,
+    "expected": [
+      "设计"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ymyf 的首选命中「设计」"
+  },
+  {
+    "id": "b2-wubi-033",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "gant",
+    "context": null,
+    "expected": [
+      "开发"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：gant 的首选命中「开发」"
+  },
+  {
+    "id": "b2-wubi-034",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "imya",
+    "context": null,
+    "expected": [
+      "测试"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：imya 的首选命中「测试」"
+  },
+  {
+    "id": "b2-wubi-035",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "alce",
+    "context": null,
+    "expected": [
+      "功能"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：alce 的首选命中「功能」"
+  },
+  {
+    "id": "b2-wubi-036",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ntce",
+    "context": null,
+    "expected": [
+      "性能"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ntce 的首选命中「性能」"
+  },
+  {
+    "id": "b2-wubi-037",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "wscw",
+    "context": null,
+    "expected": [
+      "体验"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：wscw 的首选命中「体验」"
+  },
+  {
+    "id": "b2-wubi-038",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "trwu",
+    "context": null,
+    "expected": [
+      "我们"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：trwu 的首选命中「我们」"
+  },
+  {
+    "id": "b2-wubi-039",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "jegd",
+    "context": null,
+    "expected": [
+      "明天"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：jegd 的首选命中「明天」"
+  },
+  {
+    "id": "b2-wubi-040",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "wygd",
+    "context": null,
+    "expected": [
+      "今天"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：wygd 的首选命中「今天」"
+  },
+  {
+    "id": "b2-wubi-041",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "mqdm",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "见面"
+    ],
+    "description": "五笔 86：mqdm 的目标「见面」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-wubi-042",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ktqn",
+    "context": null,
+    "expected": [
+      "吃饭"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ktqn 的首选命中「吃饭」"
+  },
+  {
+    "id": "b2-wubi-043",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "aawt",
+    "context": null,
+    "expected": [
+      "工作"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：aawt 的首选命中「工作」"
+  },
+  {
+    "id": "b2-wubi-044",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ptyn",
+    "context": null,
+    "expected": [
+      "客户"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ptyn 的首选命中「客户」"
+  },
+  {
+    "id": "b2-wubi-045",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "yypv",
+    "context": null,
+    "expected": [
+      "方案"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：yypv 的首选命中「方案」"
+  },
+  {
+    "id": "b2-wubi-046",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ukjg",
+    "context": null,
+    "expected": [
+      "问题"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ukjg 的首选命中「问题」"
+  },
+  {
+    "id": "b2-wubi-047",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "vfyy",
+    "context": null,
+    "expected": [
+      "建议"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：vfyy 的首选命中「建议」"
+  },
+  {
+    "id": "b2-wubi-048",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "fdfi",
+    "context": null,
+    "expected": [
+      "需求"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：fdfi 的首选命中「需求」"
+  },
+  {
+    "id": "b2-wubi-049",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "cwnh",
+    "context": null,
+    "expected": [
+      "验收"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：cwnh 的首选命中「验收」"
+  },
+  {
+    "id": "b2-wubi-050",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "eedc",
+    "context": null,
+    "expected": [
+      "朋友"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：eedc 的首选命中「朋友」"
+  },
+  {
+    "id": "b2-wubi-051",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "peww",
+    "context": null,
+    "expected": [
+      "家人"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：peww 的首选命中「家人」"
+  },
+  {
+    "id": "b2-wubi-052",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "tgjj",
+    "context": null,
+    "expected": [
+      "生日"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：tgjj 的首选命中「生日」"
+  },
+  {
+    "id": "b2-wubi-053",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "pytr",
+    "context": null,
+    "expected": [
+      "礼物"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：pytr 的首选命中「礼物」"
+  },
+  {
+    "id": "b2-wubi-054",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "yttf",
+    "context": null,
+    "expected": [
+      "旅行"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：yttf 的首选命中「旅行」"
+  },
+  {
+    "id": "b2-wubi-055",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "rrjv",
+    "context": null,
+    "expected": [
+      "拍照"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：rrjv 的首选命中「拍照」"
+  },
+  {
+    "id": "b2-wubi-056",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "nfte",
+    "context": null,
+    "expected": [
+      "导航"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：nfte 的首选命中「导航」"
+  },
+  {
+    "id": "b2-wubi-057",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ycjn",
+    "context": null,
+    "expected": [
+      "充电"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ycjn 的首选命中「充电」"
+  },
+  {
+    "id": "b2-wubi-058",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "xfte",
+    "context": null,
+    "expected": [
+      "续航"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：xfte 的首选命中「续航」"
+  },
+  {
+    "id": "b2-wubi-059",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "htip",
+    "context": null,
+    "expected": [
+      "睡觉"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：htip 的首选命中「睡觉」"
+  },
+  {
+    "id": "b2-wubi-060",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "khhi",
+    "context": null,
+    "expected": [
+      "跑步"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：khhi 的首选命中「跑步」"
+  },
+  {
+    "id": "b2-wubi-061",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "yfnn",
+    "context": null,
+    "expected": [
+      "读书"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：yfnn 的首选命中「读书」"
+  },
+  {
+    "id": "b2-wubi-062",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "rspb",
+    "context": null,
+    "expected": [
+      "打字"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：rspb 的首选命中「打字」"
+  },
+  {
+    "id": "b2-wubi-063",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "lwty",
+    "context": null,
+    "expected": [
+      "输入"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：lwty 的首选命中「输入」"
+  },
+  {
+    "id": "b2-wubi-064",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "whtf",
+    "context": null,
+    "expected": [],
+    "expectedTop5": [
+      "候选"
+    ],
+    "description": "五笔 86：whtf 的目标「候选」出现在前五（第 2 位）"
+  },
+  {
+    "id": "b2-wubi-065",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "ltif",
+    "context": null,
+    "expected": [
+      "输入法"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：ltif 的首选命中「输入法」"
+  },
+  {
+    "id": "b2-wubi-066",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "tewq",
+    "context": null,
+    "expected": [
+      "我爱你"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：tewq 的首选命中「我爱你」"
+  },
+  {
+    "id": "b2-wubi-067",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "wqvb",
+    "context": null,
+    "expected": [
+      "你好"
+    ],
+    "expectedTop5": null,
+    "description": "五笔 86：wqvb 的首选命中「你好」"
+  }
+]

@@ -26,7 +26,7 @@ struct HomeTestView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: Design.Spacing.xl) {
                     if appState.isSettingsReadOnlySafeMode {
                         settingsSafeModeBanner
                     } else if let profile = signingProfile,
@@ -39,6 +39,8 @@ struct HomeTestView: View {
                     if !appState.isKeyboardEnabled { setupCard }
                     sandboxCard
                     ConfigurationDeliveryCard()
+                    // 任务助手是非阻断入口：排在试打与配置之后，试打主路径始终在前
+                    taskAssistantCard
                     adjustments
                     dailyTools
                     privacyNote
@@ -199,11 +201,11 @@ struct HomeTestView: View {
     }
 
     private var introduction: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Design.Spacing.sm) {
             Text("让每一次输入，都顺手。")
                 .font(.title2.weight(.bold))
                 .foregroundStyle(Color(Design.Palette.ink))
-            Text("先试打，再把键盘调整成你习惯的样子。")
+            Text("先试打，再把键盘调整成你习惯的样子，需要时再用任务助手处理一段内容。")
                 .font(.subheadline)
                 .foregroundStyle(Color(Design.Palette.stone))
             HStack(spacing: 8) {
@@ -214,6 +216,44 @@ struct HomeTestView: View {
             .foregroundStyle(Color(Design.Palette.slate))
             .padding(.top, 4)
         }
+    }
+
+    /// 旗舰任务助手的非阻断入口：一个任务输入 → 六种工作流，保持试打页主路径不被遮挡。
+    private var taskAssistantCard: some View {
+        NavigationLink {
+            FlagshipAssistantView()
+        } label: {
+            LXCard {
+                VStack(alignment: .leading, spacing: Design.Spacing.sm) {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        LXIconTile(icon: "sparkles", tint: Color(Design.Palette.accent), size: 36)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("任务助手")
+                                .font(.headline)
+                                .foregroundStyle(Color(Design.Palette.ink))
+                            Text("回复、润色、翻译、整理、写代码、做分析，一次给到结论与草稿")
+                                .font(.footnote)
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color(Design.Palette.muted))
+                    }
+                    HStack(spacing: 8) {
+                        LXTag(text: "回复", icon: "arrowshape.turn.up.left")
+                        LXTag(text: "润色", icon: "pencil")
+                        LXTag(text: "翻译", icon: "character.bubble")
+                        LXTag(text: "整理", icon: "list.bullet")
+                        LXTag(text: "代码", icon: "chevron.forward.2")
+                        LXTag(text: "分析", icon: "chart.bar.xaxis")
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+        }
+        .accessibilityLabel("打开任务助手，处理一段内容")
     }
 
     private var setupCard: some View {

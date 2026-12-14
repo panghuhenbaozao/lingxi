@@ -5,10 +5,12 @@
 - macOS + Xcode 15+，或仅改文档/Python 时任意系统。
 - `brew install xcodegen`；`xcodegen generate` 生成工程。
 - 最低部署目标 iOS 16.0；Swift 5 语言模式。
+- 后端行为测试使用 Node.js 20+ 内置 `node:test`，不需要额外测试依赖。
 
 ## 本地检查（提交前必跑）
 
 ```bash
+node --test Tests/*.mjs
 python3 Tools/verify_swift_integrity.py
 python3 Tools/ci_guardrails.py
 python3 -m unittest discover -s Tests -p 'test_*.py'

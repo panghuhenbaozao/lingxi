@@ -526,8 +526,12 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     public static let shared = CloudBackendClient()
 
     private let urlSession: URLSession
+    private var testingConfiguration: CloudBackendConfig?
+    private var testingAPIKey: String?
+    private var testingAuthSession: AuthSession?
     private let refreshLock = NSLock()
     private var inFlightRefreshTask: Task<AuthSession?, Error>?
+    private var inFlightRefreshRequiresSyncPrivacy = false
     private static let maxPushBatchSize = 150
     private static let maxAnalyticsBatchSize = 80
     public private(set) var lastActiveRouteDescription: String = "国内直连 (lingxi-ime.pages.dev)"
@@ -543,19 +547,42 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         self.urlSession = URLSession(configuration: cfg)
     }
 
+    /// 仅供单元测试注入带 `URLProtocol` 拦截器的 `URLSession`，以在生产网络路径上验证
+    /// 隐私门禁拦截时确实零出网；运行时仍只走上面的公开初始化，行为不变。
+    internal init(urlSession: URLSession, configuration: CloudBackendConfig, apiKey: String? = nil, authSession: AuthSession? = nil) {
+        self.urlSession = urlSession
+        self.testingConfiguration = configuration
+        self.testingAPIKey = apiKey
+        self.testingAuthSession = authSession
+    }
+
+    /// 同步入口统一在鉴权、加密及刷新 Token 前拒绝无痕操作。
+    private func enforceSyncPrivacy() throws {
+        guard PrivacyGate.enforce(.syncToCloud, in: PrivacyContext(
+            isFullAccess: true,
+            isIncognito: LingxiSettings.load().incognitoModeEnabled,
+            isCloudSyncEnabled: true
+        )) else {
+            throw CloudBackendError.badRequest(PrivacyGate.message(for: .incognito))
+        }
+    }
+
     // MARK: AuthService
 
     public var currentSession: AuthSession? {
-        CloudCredentialStore.loadSession()
+        // 配置注入的测试实例不读取真实 Keychain 或凭证回退文件。
+        if testingConfiguration != nil { return testingAuthSession }
+        return CloudCredentialStore.loadSession()
     }
 
     public var activeAPIKey: String? {
-        CloudCredentialStore.loadAPIKey()
+        if testingConfiguration != nil { return testingAPIKey }
+        return CloudCredentialStore.loadAPIKey()
     }
 
     /// 是否已真实登录云端（排除历史遗留的 lx_local_ 本机离线档案）
     public var isRealCloudAuthenticated: Bool {
-        let cfg = CloudBackendConfig.load()
+        let cfg = testingConfiguration ?? CloudBackendConfig.load()
         if cfg.isLocalOnlyAccount { return false }
         if let s = currentSession, !s.accessToken.isEmpty, !s.accessToken.hasPrefix("lx_local_") {
             return true
@@ -857,12 +884,20 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     private func clearInFlightRefreshTask() {
         refreshLock.lock()
         inFlightRefreshTask = nil
+        inFlightRefreshRequiresSyncPrivacy = false
         refreshLock.unlock()
     }
 
-    private func acquireOrCreateRefreshTask() -> Task<AuthSession?, Error> {
+    private var refreshRequiresSyncPrivacy: Bool {
         refreshLock.lock()
         defer { refreshLock.unlock() }
+        return inFlightRefreshRequiresSyncPrivacy
+    }
+
+    private func acquireOrCreateRefreshTask(originatedFromSync: Bool) -> Task<AuthSession?, Error> {
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        if originatedFromSync { inFlightRefreshRequiresSyncPrivacy = true }
         if let existing = inFlightRefreshTask {
             return existing
         }
@@ -872,7 +907,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             guard let latest = self.currentSession else { return nil }
             guard latest.needsRefresh else { return latest }
             let payload: [String: Any] = ["refreshToken": latest.refreshToken]
-            let dict = try await self.requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false)
+            let dict = try await self.requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, originatedFromSync: originatedFromSync)
+            if self.refreshRequiresSyncPrivacy { try self.enforceSyncPrivacy() }
             return try self.persistAuthResponse(dict)
         }
         inFlightRefreshTask = created
@@ -880,10 +916,17 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     }
 
     public func refreshIfNeeded() async throws -> AuthSession? {
+        try await refreshSessionIfNeeded(originatedFromSync: false)
+    }
+
+    private func refreshSessionIfNeeded(originatedFromSync: Bool) async throws -> AuthSession? {
+        if originatedFromSync { try enforceSyncPrivacy() }
         guard let session = currentSession else { return nil }
         guard session.needsRefresh else { return session }
-        let task = acquireOrCreateRefreshTask()
-        return try await task.value
+        let task = acquireOrCreateRefreshTask(originatedFromSync: originatedFromSync)
+        let refreshed = try await task.value
+        if originatedFromSync { try enforceSyncPrivacy() }
+        return refreshed
     }
 
     /// 生成或轮换客户专属 API Key (lx_live_...)
@@ -923,6 +966,11 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             refreshToken: refreshToken,
             accessExpiry: Date(timeIntervalSince1970: expSeconds)
         )
+        if testingConfiguration != nil {
+            testingAuthSession = session
+            if let apiKey = dict["apiKey"] as? String { testingAPIKey = apiKey }
+            return session
+        }
         CloudCredentialStore.saveSession(session)
         if let rawAPIKey = dict["apiKey"] as? String, !rawAPIKey.isEmpty {
             CloudCredentialStore.saveAPIKey(rawAPIKey)
@@ -1019,6 +1067,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     }
 
     public func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage {
+        try enforceSyncPrivacy()
         guard isRealCloudAuthenticated else {
             return SyncPage(changes: [], nextCursor: since, hasMore: false)
         }
@@ -1066,10 +1115,12 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     }
 
     public func push(_ changes: [SyncChange]) async throws -> [SyncConflict] {
+        try enforceSyncPrivacy()
         guard isRealCloudAuthenticated, !changes.isEmpty else { return [] }
         var allConflicts: [SyncConflict] = []
         var offset = 0
         while offset < changes.count {
+            try enforceSyncPrivacy()
             let end = min(offset + Self.maxPushBatchSize, changes.count)
             let chunk = changes[offset..<end]
             let serialized: [[String: Any]] = try chunk.map { c in
@@ -1140,11 +1191,9 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     /// 执行全量重要数据云同步；仅在用户显式授权且非无痕时同步脱敏统计画像。
     @discardableResult
     public func syncAllImportantDataAndHabits() async throws -> SyncRunReport {
+        try enforceSyncPrivacy()
         guard isRealCloudAuthenticated else { throw CloudBackendError.unauthorized("当前尚未登录云端账号，请先点上方「登录」连接国内云端后再同步") }
         let settingsSnapshot = LingxiSettings.load()
-        guard PrivacyGate.enforce(.syncToCloud, in: PrivacyContext(isFullAccess: true, isIncognito: settingsSnapshot.incognitoModeEnabled, isCloudSyncEnabled: true)) else {
-            throw CloudBackendError.badRequest(PrivacyGate.message(for: .incognito))
-        }
         let engine = SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource())
         let report = try await engine.syncNow()
         if isAuthorized && !settingsSnapshot.incognitoModeEnabled {
@@ -1378,18 +1427,25 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return headers
     }
 
-    private func requestJSON(
+    internal func requestJSON(
         method: String,
         path: String,
         body: [String: Any]?,
         requireAuth: Bool,
-        allowRetryOn401: Bool = true
+        allowRetryOn401: Bool = true,
+        originatedFromSync: Bool = false
     ) async throws -> [String: Any] {
+        // 同步派生的刷新请求与同步本身共享门禁；显式账号操作保持原行为。
+        var requiresSyncPrivacy: Bool {
+            originatedFromSync || path.hasPrefix("/api/v1/sync/") || (path == "/api/v1/auth/refresh" && refreshRequiresSyncPrivacy)
+        }
+        if requiresSyncPrivacy { try enforceSyncPrivacy() }
         if requireAuth, path != "/api/v1/auth/refresh", let session = currentSession, session.needsRefresh, !session.accessToken.hasPrefix("lx_local_") {
-            _ = try? await refreshIfNeeded()
+            _ = try? await refreshSessionIfNeeded(originatedFromSync: requiresSyncPrivacy)
+            if requiresSyncPrivacy { try enforceSyncPrivacy() }
         }
 
-        let baseURL = CloudBackendConfig.load().normalizedBaseURL
+        let baseURL = (testingConfiguration ?? CloudBackendConfig.load()).normalizedBaseURL
         let isDefaultCloud = (baseURL == CloudBackendConfig.defaultCloudServerURL)
 
         var rawBodyData = Data()
@@ -1405,6 +1461,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
 
         // 通道 1：标准 URLSession（关闭易被国内运营商限速的 HTTP/3 QUIC，纯 TCP TLS 1.3 直连）
         func tryURLSession(base: String) async throws -> (Int, Data) {
+            if requiresSyncPrivacy { try enforceSyncPrivacy() }
             guard let url = URL(string: base + path) else {
                 throw CloudBackendError.invalidURL
             }
@@ -1436,6 +1493,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         // 通道 2（国内 4G/5G 核心兜底）：若标准请求因 IPv6 黑洞/运营商 DNS/坏节点超时，自动强制 IPv4 竞速直连 5 组国内实测可用边缘节点
         if statusCode == nil && isDefaultCloud,
            let host = URL(string: CloudBackendConfig.defaultCloudServerURL)?.host {
+            if requiresSyncPrivacy { try enforceSyncPrivacy() }
             do {
                 let res = try await ChinaDirectIPv4Transport.send(
                     host: host,
@@ -1455,6 +1513,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
 
         // 通道 3（海外/代理容灾）：备用 Cloudflare Workers 节点
         if statusCode == nil && isDefaultCloud {
+            if requiresSyncPrivacy { try enforceSyncPrivacy() }
             do {
                 let (code, data) = try await tryURLSession(base: CloudBackendConfig.fallbackCloudServerURL)
                 statusCode = code
@@ -1476,10 +1535,13 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         }
 
         if httpCode == 401, requireAuth, allowRetryOn401, let session = currentSession, !session.refreshToken.isEmpty, !session.refreshToken.hasPrefix("lx_local_") {
+            if requiresSyncPrivacy { try enforceSyncPrivacy() }
             let payload: [String: Any] = ["refreshToken": session.refreshToken]
-            if let refreshedDict = try? await requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, allowRetryOn401: false),
-               (try? persistAuthResponse(refreshedDict)) != nil {
-                return try await requestJSON(method: method, path: path, body: body, requireAuth: requireAuth, allowRetryOn401: false)
+            if let refreshedDict = try? await requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, allowRetryOn401: false, originatedFromSync: requiresSyncPrivacy),
+               !refreshedDict.isEmpty {
+                if requiresSyncPrivacy { try enforceSyncPrivacy() }
+                _ = try persistAuthResponse(refreshedDict)
+                return try await requestJSON(method: method, path: path, body: body, requireAuth: requireAuth, allowRetryOn401: false, originatedFromSync: requiresSyncPrivacy)
             }
         }
 

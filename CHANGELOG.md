@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+### Fixed
+- 无痕隐私收口：工作台话题/旧会话保存、用量合并与迁移禁止新增持久化；显式清空与删除使用磁盘数据，不把无痕内存对话写回。
+- 云同步与跨屏接力入口增加无痕门禁；同步派生的 Token 刷新继承门禁并保留并发刷新去重。
+- 隐私测试拆分离线候选与网络入口，加入实际传输正向对照、隔离 App Group 临时目录及持久化正反测试，避免清空真实云凭证。
+- Worker 控制台管理员令牌仅存页面内存，删除旧持久化令牌；HTML 脚本 CSP 改为每响应随机 nonce，移除内联事件处理器并修复渲染后脚本语法。
+- Cloudflare Access 部分/畸形配置 fail-closed；严格拒绝到期断言，保留 Access 与 ADMIN_TOKEN 双层鉴权。部署流程拒绝单边 Access 配置并修正 Bash 密钥长度检查。
+
+### Added
+- 首批任务工作区与个人理解：六类任务输入/目标/语气、结构化结论与草稿、取消/旧结果隔离、明确历史保存；用户手动维护的个人偏好/事实/项目/假设与来源/有效期/AI参考授权。首页试打与配置保持优先，助手整合入口，原有模型配置保留。
+- `Tests/AssistantIntentTests.swift` 与 `Tests/PersonalUnderstandingTests.swift`：任务规划、严格结果解析、资料有效期与持久化边界测试；本轮尚未在macOS执行。
+- 文本快捷入口：键盘 AI 面板深度分析、一次性交接与主 App 任务助手、Siri/快捷指令转交；无痕和敏感内容拒绝，失败清理暂存。模型质量对照支持 2–3 个目标盲评、五维人工评分与 JSON/CSV 导出。200 条合成输入评测集与评测器已加入，实测结果见 `docs/input_quality_report.json`。
+- 三组 Node 内置行为测试覆盖 Access 实际 RSA 验签/JWKS、管理员令牌/DOM/CSP 与 Worker 管理路由；双 CI 工作流接入。Worker 源目录明确 ESM 类型，兼容 Node 20+ 无需实验标志。
+
+### Changed
+- README、隐私/安全文档与证据对照统一为「无痕不等于离线」，明确用户触发的 AI 请求、请求分类计数与用量账本的区别；Swift/XCTest 与真机验证仍需 macOS/iPhone。
+
 ### Added
 - 灵犀 8.0 破局套件（零界面第二大脑 × 跨屏破壁 × 玻璃盒可证隐私 × 生态配方）：
   - `Shared/AmbientContextRecallEngine.swift`、`Keyboard/Engine/SmartCandidateHelper.swift`、`Keyboard/KeyboardViewController+InputAndCandidates.swift`、`Shared/AIAutoInsightService.swift`、`Keyboard/UI/TopToolbarView.swift` & `Keyboard/KeyboardViewController+EventDispatch.swift`：0ms 离线光标内上下文幽灵召回（自然打「地址/税号/邮箱/手机」或笔记标题免背指令自动浮出）、跨全系统 `/note` 暗道闪念直存本地 Obsidian 收件箱并清空宿主框（附顶栏非阻塞确认胶囊）、以及 `/soft`（温和降火）与 `/sharp`（极简干脆）一步语气宏。

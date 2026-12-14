@@ -1,4 +1,4 @@
-import { DASHBOARD_HTML } from "./dashboard.js";
+import { renderDashboardHTML } from "./dashboard.js";
 import { verifyAccessAssertion } from "./access.js";
 
 const VERSION = "5.2.0";
@@ -115,7 +115,7 @@ async function ensurePasskeyTables(env) {
   ).run();
 }
 
-function renderApplePasskeyHTML(rpId, defaultDevId) {
+function renderApplePasskeyHTML(rpId, defaultDevId, nonce) {
   return `<!DOCTYPE html><html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>通过 Apple 通行密钥登录灵犀</title>
 <style>
 :root{color-scheme:light dark;--bg:#F2F2F7;--card:#FFFFFF;--ink:#000;--mut:#6E6E73;--blue:#007AFF;--btn:#000;--btnt:#FFF;--bd:#E5E5EA}
@@ -133,10 +133,10 @@ p{margin:0 0 18px;font-size:13.5px;color:var(--mut);text-align:center;line-heigh
 <h1>Apple iCloud 通行密钥登录</h1>
 <p>凭证通过 iOS 系统面容 ID 加密保存于您的 Apple ID iCloud 钥匙串，跨 iPhone / iPad / Mac 自动同步，并直连灵犀 Cloudflare 云端词库。</p>
 <input id="nick" class="in" placeholder="昵称（首次创建时可选填，如：我的 iPhone）" maxlength="24"/>
-<button class="btn btn-apple" onclick="doRegister()"> 首次使用：用 Apple ID 创建通行密钥并登录</button>
-<button class="btn btn-sub" onclick="doLogin()">🔑 已有通行密钥：刷面容 ID 直接登录</button>
+<button class="btn btn-apple" data-action="doRegister"> 首次使用：用 Apple ID 创建通行密钥并登录</button>
+<button class="btn btn-sub" data-action="doLogin">🔑 已有通行密钥：刷面容 ID 直接登录</button>
 <div id="st" class="msg">首次登录请点上方黑色按钮，老用户点蓝色按钮</div>
-</div><script>
+</div><script nonce="${nonce}">
 const RP_ID = ${JSON.stringify(rpId)};
 const DEV_ID = ${JSON.stringify(defaultDevId)};
 const st = (m, cls='') => { const e=document.getElementById('st'); e.textContent=m; e.className='msg '+cls; };
@@ -205,6 +205,8 @@ async function doLogin() {
     location.href = 'lingxi://auth-callback?payload=' + encodeURIComponent(out.callbackPayload);
   } catch (e) { st('提示：' + (e.message || e), 'err'); }
 }
+document.querySelector('[data-action="doRegister"]').addEventListener('click', doRegister);
+document.querySelector('[data-action="doLogin"]').addEventListener('click', doLogin);
 </script></body></html>`;
 }
 
@@ -266,10 +268,18 @@ const MAX_AUTH_BODY_BYTES = 256 * 1024;
 const MAX_SYNC_PUSH_CHANGES = 200;
 const MAX_TYPING_EVENTS_BATCH = 100;
 const MAX_API_USAGE_BATCH = 100;
-const HTML_SECURITY_HEADERS = {
+const HTML_SECURITY_HEADERS_BASE = {
   "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'"
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer"
 };
+
+// 每次渲染 HTML 生成一次性 nonce；script-src 用 nonce 授权，移除 unsafe-inline。
+const newCspNonce = () => randHex(16);
+const htmlSecurityHeaders = (nonce) => ({
+  ...HTML_SECURITY_HEADERS_BASE,
+  "Content-Security-Policy": `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'`
+});
 const jres = (d, s = 200, extraHeaders = null) =>
   new Response(JSON.stringify(d), {
     status: s,
@@ -324,8 +334,17 @@ function checkAdminAccess(request, env) {
   return { configured: true, authorized: Boolean(provided && ctEqualSecret(provided, expected)) };
 }
 
-async function requireAdmin(request, env, actionLabel) {
-  const access = await verifyAccessAssertion(request, env);
+// 管理路由的统一准入：先过 Cloudflare Access（若配置），再校验 ADMIN_TOKEN。
+// 导出以便 Node 集成测试直接覆盖「合法 ADMIN_TOKEN 仍被 Access 拒绝」等场景。
+export async function requireAdmin(request, env, actionLabel) {
+  let access;
+  try {
+    access = await verifyAccessAssertion(request, env);
+  } catch (err) {
+    // Access 配置残缺/公钥不可用等 misconfiguration：fail-closed 503，不降级为放行。
+    if (err && err.status && err.code) return eres(err.status, err.code, err.message);
+    throw err;
+  }
   if (access.enforced && !access.ok) {
     return eres(403, "ACCESS_DENIED", `${actionLabel}需要通过 Cloudflare Access 校验（Cf-Access-Jwt-Assertion）`);
   }
@@ -768,9 +787,10 @@ async function handleRequest(request, env, requestId) {
     try {
       // 1. Dashboard & Health
       if (m === "GET" && (path === "/" || path === "/dashboard")) {
-        return new Response(DASHBOARD_HTML, {
+        const nonce = newCspNonce();
+        return new Response(renderDashboardHTML(nonce), {
           status: 200,
-          headers: { "Content-Type": "text/html; charset=utf-8", ...CORS, ...HTML_SECURITY_HEADERS }
+          headers: { "Content-Type": "text/html; charset=utf-8", ...CORS, ...htmlSecurityHeaders(nonce) }
         });
       }
       if (m === "GET" && (path === "/api/v1/health" || path === "/v1/health")) {
@@ -912,9 +932,10 @@ async function handleRequest(request, env, requestId) {
 
       if (m === "GET" && path === "/auth/apple-passkey") {
         const devId = (url.searchParams.get("deviceID") || "ios-passkey").slice(0, 64);
-        return new Response(renderApplePasskeyHTML(url.hostname, devId), {
+        const nonce = newCspNonce();
+        return new Response(renderApplePasskeyHTML(url.hostname, devId, nonce), {
           status: 200,
-          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...HTML_SECURITY_HEADERS }
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...htmlSecurityHeaders(nonce) }
         });
       }
 

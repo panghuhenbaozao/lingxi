@@ -5,8 +5,11 @@
 // the Worker whether the request arrives directly via workers.dev or through the Pages proxy (the proxy
 // must forward Cf-Access-Jwt-Assertion, or Access must be attached to the Worker itself).
 //
-// When ACCESS_TEAM_DOMAIN/ACCESS_AUD are NOT configured, enforcement is disabled (enforced: false, ok: true)
-// so this never blocks the App's normal sync/auth traffic — Access is only required on admin routes.
+// Enforcement is disabled (enforced: false, ok: true) ONLY when ACCESS_TEAM_DOMAIN and ACCESS_AUD are
+// both absent, so this never blocks the App's normal sync/auth traffic — Access is only required on
+// admin routes. A partial (only one of the two set) or malformed configuration is a configuration error:
+// it throws ACCESS_CONFIG_INVALID (fail-closed 503) instead of being silently ignored, which would
+// otherwise leave admin routes unprotected while looking "configured".
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -23,12 +26,29 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 
 const accessJwksCache = { team: "", keys: null, fetchedAt: 0 };
 
+// 归一化团队域名：去掉协议前缀、尾斜杠与 .cloudflareaccess.com 后缀，并统一小写。
 function normalizeTeamDomain(raw) {
-  let s = String(raw || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-  if (s.toLowerCase().endsWith(".cloudflareaccess.com")) {
+  let s = String(raw || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+  if (s.endsWith(".cloudflareaccess.com")) {
     s = s.slice(0, -".cloudflareaccess.com".length);
   }
   return s;
+}
+
+// 归一化后的域名必须是合法的 DNS 主机名（用于拼装 issuer / JWKS URL）。
+// 带路径、空格、空标签、超长等一律视为配置错误，交由调用方 fail-closed 处理。
+function isValidTeamDomain(domain) {
+  if (!domain || domain.length > 253) return false;
+  if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return false;
+  return domain.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
+function invalidAccessConfig() {
+  return {
+    status: 503,
+    code: "ACCESS_CONFIG_INVALID",
+    message: "Cloudflare Access 配置不完整或格式非法：ACCESS_TEAM_DOMAIN 与 ACCESS_AUD 必须同时配置且域名合法，已启用 fail-closed 保护"
+  };
 }
 
 async function fetchAccessJwks(env, team, forceRefresh = false) {
@@ -75,11 +95,18 @@ async function fetchAccessJwks(env, team, forceRefresh = false) {
 }
 
 // Returns { enforced, ok }. Never throws for a malformed/missing assertion (fail-closed -> ok:false);
-// only an unreachable/invalid Access public key throws (fail-closed 503) so misconfiguration is loud.
+// throws only for misconfiguration that cannot be resolved per-request: an unreachable/invalid Access
+// public key (503 ACCESS_KEY_*) or a partial/malformed ACCESS_TEAM_DOMAIN/ACCESS_AUD setup
+// (503 ACCESS_CONFIG_INVALID), so a broken Access configuration is loud rather than silently open.
 export async function verifyAccessAssertion(request, env) {
-  const team = normalizeTeamDomain(env?.ACCESS_TEAM_DOMAIN);
+  const rawTeam = String(env?.ACCESS_TEAM_DOMAIN || "").trim();
+  const team = normalizeTeamDomain(rawTeam);
   const aud = String(env?.ACCESS_AUD || "").trim();
-  if (!team || !aud) return { enforced: false, ok: true };
+  // 仅原始配置均为空可关闭；畸形域名归一化为空不能伪装成未配置。
+  if (!rawTeam && !aud) return { enforced: false, ok: true };
+  if (!isValidTeamDomain(team) || !aud || aud.length > 512 || /\s/.test(aud)) {
+    throw invalidAccessConfig();
+  }
 
   const assertion = (request.headers.get("Cf-Access-Jwt-Assertion") || "").trim();
   if (!assertion) return { enforced: true, ok: false };
@@ -104,7 +131,8 @@ export async function verifyAccessAssertion(request, env) {
   const audOk = Array.isArray(audClaim) ? audClaim.includes(aud) : audClaim === aud;
   if (!audOk) return { enforced: true, ok: false };
   if (payload?.iss !== expectedIss) return { enforced: true, ok: false };
-  if (typeof payload?.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp < now) {
+  // exp == now 视为已过期（Access 断言在签发瞬间即失效），必须严格大于当前时间。
+  if (typeof payload?.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= now) {
     return { enforced: true, ok: false };
   }
   if (payload?.nbf !== undefined && (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > now + 60)) {

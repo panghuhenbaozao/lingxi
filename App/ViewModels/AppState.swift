@@ -160,6 +160,8 @@ final class AppState: ObservableObject {
         }
     }
     @Published var revealAIServices: Bool = false
+    /// 外部明确请求的一次性任务，不在进程间保存模型结果。
+    @Published var flagshipLaunch: FlagshipLaunch.Request?
     /// 各服务最近一次测试结果（只在 App 内保存）
     @Published var aiServiceHealth: [String: AIServiceHealthRecord] = AIServiceHealthStore.load()
 

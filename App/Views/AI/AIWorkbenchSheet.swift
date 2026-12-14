@@ -252,9 +252,12 @@ struct AIWorkbenchSheet: View {
             .confirmationDialog("清空当前话题的所有消息？", isPresented: $confirmClearChat, titleVisibility: .visible) {
                 Button("清空", role: .destructive) {
                     if let idx = activeThreadIndex {
+                        guard AIWorkbenchThreadsStore.clearThread(id: threads[idx].id) else {
+                            feedback = "清空失败，请重试"
+                            return
+                        }
                         threads[idx].turns = []
                         threads[idx].updatedAt = Date()
-                        AIWorkbenchThreadsStore.save(threads)
                     }
                     streamingAnswer = ""
                     streamingThought = ""
@@ -1724,11 +1727,14 @@ struct AIWorkbenchThreadsSheet: View {
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             if threads.count > 1 {
                                 Button(role: .destructive) {
+                                    guard AIWorkbenchThreadsStore.deleteThread(id: th.id) else {
+                                        sheetToast = "删除失败，请重试"
+                                        return
+                                    }
                                     threads.removeAll { $0.id == th.id }
                                     if activeThreadID == th.id, let first = threads.first {
                                         activeThreadID = first.id
                                     }
-                                    AIWorkbenchThreadsStore.save(threads)
                                     sheetToast = "已删除话题"
                                     onNotify("已删除话题")
                                 } label: {

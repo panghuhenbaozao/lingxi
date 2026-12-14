@@ -16,6 +16,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     var onReadingHeightChanged: ((Bool) -> Void)?
     var onOpenFullAccessSettings: ((@escaping (Bool) -> Void) -> Void)?
     var onOpenHostAppAI: ((@escaping (Bool) -> Void) -> Void)?
+    /// 用户明确点击“深度分析”后才转交当前输入，不在后台读取宿主正文。
+    var onOpenFlagshipTasks: ((String) -> Void)?
     var onImportBridgeToken: (() -> Bool)?
     /// 键盘内触发一键截屏识图
     var onTriggerScreenshotVision: (() -> Void)?
@@ -955,6 +957,11 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
 
         // 顶部只保留高价值实用能力：Obsidian 个人记忆库状态（异步缓存，避免在主线程同步扫 SQLite）、截屏识图、核心写作技能与离线排版/脱敏
+        addPill(title: "深度分析", selected: false) { [weak self] in
+            guard let self, self.stopOrRetryButton.title(for: .normal) != "停止" else { return }
+            cancelGeneration()
+            self.onOpenFlagshipTasks?(self.resolveWorkingTextOrFallback())
+        }
         if !vaultNotesLoaded {
             refreshVaultNotesCacheAsync()
         }
