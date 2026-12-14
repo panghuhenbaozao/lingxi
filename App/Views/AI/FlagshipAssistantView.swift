@@ -512,7 +512,7 @@ struct FlagshipAssistantView: View {
     }
 
     @ViewBuilder
-    private func resultBody(_ result: AssistantTaskResult, copy: (String) -> Void) -> some View {
+    private func resultBody(_ result: AssistantTaskResult, copy: @escaping (String) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(result.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "任务结果" : result.title)
                 .font(.headline)
@@ -728,7 +728,6 @@ struct FlagshipAssistantView: View {
                         if acc.utf8.count > AssistantTaskResult.maxJSONBytes ||
                             acc.count > AssistantTaskResult.maxJSONCharacters {
                             overflowed = true
-                            Task.cancel()
                             break
                         }
                     }

@@ -116,7 +116,7 @@ extension FlagshipQualityView {
                     }
                     .buttonStyle(LXCapsuleButtonStyle())
                 }
-            } else {
+            } else if let result {
                 Text(result.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "任务结果" : result.title)
                     .font(.headline).foregroundStyle(Color(Design.Palette.ink))
                 labeledSection("结论", items: [result.conclusion], icon: "checkmark.circle", tint: Color(Design.Palette.success))

@@ -49,7 +49,7 @@ struct QualityExportDocument: FileDocument {
 
     init(configuration: ReadConfiguration) throws {
         data = configuration.file.regularFileContents ?? Data()
-        filename = configuration.file.name
+        filename = configuration.file.preferredFilename ?? configuration.file.filename ?? "export"
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {

@@ -645,7 +645,6 @@ struct FlagshipQualityView: View {
                             if acc.utf8.count > AssistantTaskResult.maxJSONBytes
                                 || acc.count > AssistantTaskResult.maxJSONCharacters {
                                 overflowed = true
-                                Task.cancel()
                                 break
                             }
                         }
