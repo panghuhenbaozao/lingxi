@@ -303,7 +303,7 @@ def _format_result(command: Sequence[str], result: subprocess.CompletedProcess[s
 
 
 def _fast_commands(root: Path, path: Path) -> list[list[str]]:
-    relative = path.relative_to(root).as_posix()
+    relative = path.resolve().relative_to(root.resolve()).as_posix()
     suffix = path.suffix.lower()
     if suffix == ".py":
         return [[
@@ -327,7 +327,8 @@ def _stop_commands(root: Path, dirty_paths: Sequence[Path] | None = None) -> lis
         for path in dict.fromkeys(dirty_paths):
             if path.is_file():
                 commands.extend(_fast_commands(root, path))
-    node_tests = sorted(str(path.relative_to(root)) for path in (root / "Tests").glob("test_*.mjs"))
+    resolved_root = root.resolve()
+    node_tests = sorted(str(path.resolve().relative_to(resolved_root)) for path in (resolved_root / "Tests").glob("test_*.mjs"))
     if node_tests:
         commands.append(["node", "--test", *node_tests])
     commands.extend([

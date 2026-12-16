@@ -30,12 +30,19 @@ jobs:
 
       - name: Verify Pinyin Dictionary, Prototype & Cloud Backend Server
         run: |
-          python3 Tools/verify_swift_integrity.py
-          node --check CloudflareWorker/src/worker.js
-          python3 -m unittest discover -s Tests -p 'test_*.py'
-          python3 Tools/engine_prototype.py
-          python3 Server/lingxi_server.py --self-test
-          python3 Server/lingxi_server.py --backup-drill
+          set -o pipefail
+          (
+            python3 Tools/verify_swift_integrity.py &&
+            node --check CloudflareWorker/src/worker.js &&
+            python3 -m unittest discover -s Tests -p 'test_*.py' &&
+            python3 Tools/engine_prototype.py &&
+            python3 Server/lingxi_server.py --self-test &&
+            python3 Server/lingxi_server.py --backup-drill
+          ) 2>&1 | tee precheck.log || {
+            SUMMARY=$(tail -n 30 precheck.log | tr '\r\n' ' | ' | cut -c1-1200)
+            echo "::error::PRECHECK_FAILURE: ${SUMMARY}"
+            exit 1
+          }
 
       - name: Select Xcode & Install XcodeGen
         run: |

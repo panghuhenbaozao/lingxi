@@ -28,11 +28,12 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "repo"
+        temp_root = Path(self.temp.name).resolve()
+        self.root = temp_root / "repo"
         self.root.mkdir()
         (self.root / "Tools").mkdir()
         (self.root / "Tests").mkdir()
-        self.state_dir = Path(self.temp.name) / "state"
+        self.state_dir = temp_root / "state"
         self.session_id = "session-test"
         self.stdout = io.StringIO()
         self.stderr = io.StringIO()
@@ -226,7 +227,7 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         original_unlink = Path.unlink
 
         def deny_old_marker(path, *args, **kwargs):
-            if path == old_marker:
+            if path.resolve() == old_marker.resolve():
                 raise PermissionError("simulated locked terminal marker")
             return original_unlink(path, *args, **kwargs)
 
@@ -320,12 +321,18 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
     def test_stop_failure_requests_one_repair_then_allows_manual_followup(self) -> None:
         source = self.root / "Tools" / "sample.py"
         source.write_text("value = 1\n", encoding="utf-8")
-        count = 0
+        suite_failures = 0
+        fast_checks = 0
 
         def failing_runner(command, **kwargs):
-            nonlocal count
-            count += 1
-            return SimpleNamespace(returncode=1, stdout="", stderr="controlled failure")
+            nonlocal suite_failures, fast_checks
+            if command[1:4] == ["-B", "-I", "-c"]:
+                fast_checks += 1
+                return subprocess.run(command, **kwargs)
+            if command[-1] == "Tools/verify_swift_integrity.py":
+                suite_failures += 1
+                return subprocess.CompletedProcess(command, 1, "", "controlled suite failure")
+            return subprocess.CompletedProcess(command, 0, "ok\n", "")
 
         self.assertEqual(0, self.capture(self.edit_payload(source)))
         decisions: list[dict] = []
@@ -340,9 +347,11 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
                 self.assertEqual("block", decisions[-1].get("decision"))
 
         self.assertNotEqual("block", decisions[-1].get("decision"))
-        self.assertEqual(2, count)
+        self.assertEqual(2, suite_failures)
+        self.assertEqual(2, fast_checks)
         self.assertEqual(0, self.capture(self.stop_payload(), runner=failing_runner))
-        self.assertEqual(2, count, "exhausted checks must clear their state and not run again")
+        self.assertEqual(2, suite_failures, "exhausted checks must clear their state and not run again")
+        self.assertEqual(2, fast_checks, "a clean follow-up Stop must not rerun file or suite checks")
 
     def test_exhausted_stop_diagnostic_uses_a_real_line_break(self) -> None:
         source = self.root / "Tools" / "sample.swift"
@@ -622,6 +631,7 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
             "    def test_ok(self): self.assertEqual(2 + 2, 4)\n",
             encoding="utf-8",
         )
+        state_root = local_state if os.name == "nt" else local_state / "lingxi-claude-hooks"
         env = os.environ.copy()
         env.update(
             LOCALAPPDATA=str(local_state),
@@ -665,8 +675,8 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         self.assertIn("通过", outcome.get("systemMessage", ""))
         quiet_stop = invoke(self.stop_payload())
         self.assertEqual((0, "", ""), (quiet_stop.returncode, quiet_stop.stdout, quiet_stop.stderr))
-        self.assertEqual([], list(local_state.rglob("*.marker")))
-        self.assertEqual([], list(local_state.rglob("*.json")))
+        self.assertEqual([], list(state_root.rglob("*.marker")))
+        self.assertEqual([], list(state_root.rglob("*.json")))
 
     def test_windows_state_directory_uses_local_appdata_and_rejects_network_paths(self) -> None:
         if os.name != "nt":
