@@ -17,11 +17,12 @@ final class PrivacyGateTests: XCTestCase {
         super.tearDown()
     }
 
-    func testDefaultContextDeniesEveryAction() {
+    func testDefaultContextDeniesActionsRequiringKeyboardAccess() {
         let context = PrivacyContext()
-        for action in PrivacyAction.allCases {
+        for action in PrivacyAction.allCases where action != .readClipboardHistory {
             XCTAssertFalse(PrivacyGate.allows(action, in: context), "\(action) must be denied by default")
         }
+        XCTAssertEqual(PrivacyGate.evaluate(.readClipboardHistory, in: context), .allowed)
     }
 
     func testPermissiveContextAllowsEveryAction() {
@@ -45,6 +46,7 @@ final class PrivacyGateTests: XCTestCase {
         XCTAssertEqual(PrivacyGate.evaluate(.recordTypingStats, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.persistDraft, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.readClipboard, in: context), .denied(.incognito))
+        XCTAssertEqual(PrivacyGate.evaluate(.readClipboardHistory, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.writeClipboard, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.recordClipboardHistory, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.recordAIHistory, in: context), .denied(.incognito))
@@ -60,6 +62,7 @@ final class PrivacyGateTests: XCTestCase {
         XCTAssertEqual(PrivacyGate.evaluate(.recordTypingStats, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.persistDraft, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.readClipboard, in: context), .denied(.noFullAccess))
+        XCTAssertEqual(PrivacyGate.evaluate(.readClipboardHistory, in: context), .allowed)
         XCTAssertEqual(PrivacyGate.evaluate(.writeClipboard, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.recordClipboardHistory, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.syncToCloud, in: context), .denied(.noFullAccess))

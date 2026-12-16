@@ -561,7 +561,8 @@ public final class TypingHabitTracker {
         let rawFlat = rawInput.lowercased().replacingOccurrences(of: "'", with: "")
         let targetSyls = resolvedPinyin.lowercased().split(separator: "'").map(String.init)
         let targetFlat = targetSyls.joined()
-        guard !rawFlat.isEmpty, !targetFlat.isEmpty, rawFlat != targetFlat else { return [:] }
+        // U 前缀属于拆字/笔画反查，不能作为拼音易混音样本。
+        guard !rawFlat.isEmpty, !rawFlat.hasPrefix("u"), !targetFlat.isEmpty, rawFlat != targetFlat else { return [:] }
 
         var counts: [String: Int] = [:]
         if (targetFlat.contains("zh") && !rawFlat.contains("zh") && rawFlat.contains("z"))

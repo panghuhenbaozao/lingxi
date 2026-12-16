@@ -213,6 +213,10 @@ final class KeyboardCanvasView: UIView {
             self.returnTitle != returnTitle ||
             self.returnHighlighted != returnHighlighted
 
+        if fullVisualChanged {
+            resetTransientTouches()
+        }
+
         self.theme = theme
         self.settings = settings
         self.isEnglishMode = isEnglishMode
@@ -304,7 +308,8 @@ final class KeyboardCanvasView: UIView {
 
         let totalW = bounds.width
         let totalH = bounds.height
-        let isOneHanded = settings.handedness != .full && totalW >= 320
+        let handLayout = KeyboardHandednessLayout(width: totalW, handedness: settings.handedness, sideRailWidth: 48)
+        let isOneHanded = handLayout.isOneHanded
         let sig = LayoutSignature(
             width: totalW,
             height: totalH,
@@ -333,27 +338,13 @@ final class KeyboardCanvasView: UIView {
                 calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
             }
             lastLayoutSignature = sig
-            let railWidth: CGFloat = isOneHanded ? 48 : 0
-            let gridWidth = totalW - (isOneHanded ? railWidth + 8 : 0)
+            let railWidth = handLayout.railWidth
+            let gridWidth = handLayout.gridWidth
 
-            let gridX: CGFloat
-            let railX: CGFloat
-            switch settings.handedness {
-            case .full:
-                gridX = 0
-                railX = 0
-            case .left:
-                gridX = 0
-                railX = gridWidth + 4
-            case .right:
-                gridX = railWidth + 8
-                railX = 4
-            }
-
-            keysContainer.frame = CGRect(x: gridX, y: 0, width: gridWidth, height: totalH)
+            keysContainer.frame = CGRect(x: handLayout.gridX, y: 0, width: gridWidth, height: totalH)
             if isOneHanded {
                 sideRailStack.isHidden = false
-                sideRailStack.frame = CGRect(x: railX, y: 8, width: railWidth, height: totalH - 14)
+                sideRailStack.frame = CGRect(x: handLayout.railX, y: 8, width: railWidth, height: totalH - 14)
                 rebuildSideRail()
             } else {
                 sideRailStack.isHidden = true

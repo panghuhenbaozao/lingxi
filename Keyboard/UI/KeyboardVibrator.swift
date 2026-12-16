@@ -7,61 +7,104 @@ final class KeyboardVibrator {
 
     private lazy var selectionGenerator = UISelectionFeedbackGenerator()
     private lazy var notificationGenerator = UINotificationFeedbackGenerator()
+    private lazy var lightGenerator = UIImpactFeedbackGenerator(style: .light)
+    private lazy var mediumGenerator = UIImpactFeedbackGenerator(style: .medium)
     private lazy var heavyGenerator = UIImpactFeedbackGenerator(style: .heavy)
 
-    /// 用户「按键震动」开关缓存：LingxiSettings.load() 内部按文件 mtime 缓存，
-    /// 这里再做 0.4s 节流，避免每次按键都触发文件 stat。
-    /// 修复此前完全绕过设置、用户关闭震动后按键仍会震动的缺陷。
-    private var cachedHapticsEnabled = true
+    /// Settings are cached by LingxiSettings; throttle reads while honoring all feedback levels.
+    private var cachedHapticStrength: HapticStrength = .light
     private var lastSettingsCheck: CFTimeInterval = 0
 
-    private var hapticsEnabled: Bool {
+    private var hapticStrength: HapticStrength {
         let now = CACurrentMediaTime()
         if now - lastSettingsCheck > 0.4 {
             lastSettingsCheck = now
-            cachedHapticsEnabled = LingxiSettings.load().hapticStrength != .off
+            cachedHapticStrength = LingxiSettings.load().hapticStrength
         }
-        return cachedHapticsEnabled
+        return cachedHapticStrength
     }
 
-    /// 普通按压：普通选择级
+    private func selectionFeedback() {
+        selectionGenerator.selectionChanged()
+    }
+
+    private func impactFeedback() {
+        switch hapticStrength {
+        case .off:
+            break
+        case .light:
+            lightGenerator.impactOccurred()
+            lightGenerator.prepare()
+        case .medium:
+            mediumGenerator.impactOccurred()
+            mediumGenerator.prepare()
+        case .strong:
+            heavyGenerator.impactOccurred()
+            heavyGenerator.prepare()
+        }
+    }
+
+    private func notificationFeedback() {
+        switch hapticStrength {
+        case .off:
+            break
+        case .light:
+            selectionFeedback()
+        case .medium:
+            notificationGenerator.notificationOccurred(.success)
+            notificationGenerator.prepare()
+        case .strong:
+            heavyGenerator.impactOccurred()
+            heavyGenerator.prepare()
+        }
+    }
+
+    /// 普通按压：按设置使用轻微/适中/清脆反馈。
     func lightTap() {
-        guard hapticsEnabled else { return }
-        selectionGenerator.selectionChanged()
+        switch hapticStrength {
+        case .off: break
+        case .light: selectionFeedback()
+        case .medium, .strong: impactFeedback()
+        }
         selectionGenerator.prepare()
     }
 
-    /// 上屏 / 语言切换 / 方向：中等通知级
+    /// 上屏 / 语言切换 / 方向：按设置提升反馈层级。
     func mediumTap() {
-        guard hapticsEnabled else { return }
-        notificationGenerator.notificationOccurred(.success)
-        notificationGenerator.prepare()
+        notificationFeedback()
     }
 
-    /// 退格：重删级
+    /// 退格：使用设置中的最强反馈档位。
     func heavyTap() {
-        guard hapticsEnabled else { return }
-        heavyGenerator.impactOccurred()
-        heavyGenerator.prepare()
+        impactFeedback()
     }
 
-    /// 空格触控板滑动：轻选择级
+    /// 空格触控板滑动：根据设置调整反馈强度。
     func softTap() {
-        guard hapticsEnabled else { return }
-        selectionGenerator.selectionChanged()
+        switch hapticStrength {
+        case .off: break
+        case .light: selectionFeedback()
+        case .medium, .strong: impactFeedback()
+        }
     }
 
-    /// 空格跟踪器动态敲击：每一步滑动都有快速感知（选择级 + 预热）
+    /// 空格跟踪器动态敲击：每一步都按当前设置反馈。
     func spaceTick() {
-        guard hapticsEnabled else { return }
-        selectionGenerator.selectionChanged()
+        switch hapticStrength {
+        case .off: break
+        case .light: selectionFeedback()
+        case .medium, .strong: impactFeedback()
+        }
         selectionGenerator.prepare()
     }
 
-    /// 候选词高亮移动/选中：轻选择级
+    /// 候选词高亮移动/选中：按设置反馈。
     func candidateTick() {
-        guard hapticsEnabled else { return }
-        selectionGenerator.selectionChanged()
+        switch hapticStrength {
+        case .off: break
+        case .light: selectionFeedback()
+        case .medium, .strong: impactFeedback()
+        }
     }
 
     private init() {}

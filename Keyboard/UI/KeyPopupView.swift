@@ -128,8 +128,9 @@ final class KeyPopupView: UIView {
         guard isShowingAlternatives, !alternatives.isEmpty else { return false }
         let localX = point.x - frame.minX - alternativesStack.frame.minX
         let stackWidth = max(1, alternativesStack.frame.width)
-        let ratio = min(max(0, localX / stackWidth), 0.9999)
-        let nextIndex = Int(ratio * CGFloat(alternatives.count))
+        let itemWidth = max(0, (stackWidth - alternativesStack.spacing * CGFloat(alternatives.count - 1)) / CGFloat(alternatives.count))
+        let itemStride = itemWidth + alternativesStack.spacing
+        let nextIndex = min(max(0, Int((localX + alternativesStack.spacing / 2) / max(1, itemStride))), alternatives.count - 1)
         guard nextIndex != selectedAlternativeIndex else { return false }
         selectedAlternativeIndex = nextIndex
         refreshAlternativeHighlights()

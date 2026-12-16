@@ -979,7 +979,7 @@ struct AIWorkbenchSheet: View {
                     }
                     self.streamingAnswer = ""
                     self.streamingThought = ""
-                    self.appState.refreshAll()
+                    self.appState.refreshAfterAIRequest()
                 }
             } catch {
                 await MainActor.run {
@@ -1180,7 +1180,7 @@ struct AIWorkbenchSheet: View {
                     self.strategistResult = res
                     let summaryText = res.options.map { "\($0.tag)：\($0.reply)" }.joined(separator: "\n")
                     AIRecentHistoryStore.record(title: "博弈军师", output: summaryText, prompt: msg)
-                    self.appState.refreshAll()
+                    self.appState.refreshAfterAIRequest()
                 }
             } catch {
                 await MainActor.run {
@@ -1616,7 +1616,7 @@ struct AIWorkbenchSheet: View {
         }()
 
         _ = await (taskA, taskB)
-        appState.refreshAll()
+        appState.refreshAfterAIRequest()
     }
 
     // MARK: - 通用辅助卡片

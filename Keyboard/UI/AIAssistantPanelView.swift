@@ -24,6 +24,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     /// 唤起主 App 截屏识图工作台（可携带待删除截屏 assetID 完成系统删除确认）
     var onOpenScreenshotWorkbench: ((String?) -> Void)?
     var onClose: (() -> Void)?
+    var onReadClipboardText: (() -> String?)?
+    var clipboardPrivacyContextProvider: (() -> PrivacyContext)?
 
     private let client = AIClient()
     private var streamTask: Task<Void, Never>?
@@ -32,7 +34,12 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     var theme: ResolvedTheme?
     var hasFullAccess = false
     /// 当前 AI 输入框里的内容（可打字、可粘贴、可自动带入当前输入框文本）
-    var inputDraftText = ""
+    private var inputDraft = ClipboardAwareDraft()
+    var inputDraftText: String {
+        get { inputDraft.text }
+        set { inputDraft.update(newValue) }
+    }
+    var inputDraftContainsClipboard: Bool { inputDraft.containsClipboardText }
     /// 用于「替换」宿主输入框光标前文本的字数（仅当输入来源于宿主光标前文本时 > 0）
     private var hostReplaceCount = 0
     private var lastAction: AIPresetAction? = nil
@@ -91,6 +98,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     private var choosingModelFor: String?
     private var cachedVaultNotes: [ObsidianVaultNote] = []
     private var vaultNotesLoaded = false
+    private var isRefreshingVaultNotes = false
 
 
     // 一键精调追问条（AI 完稿后自动显现：更短 / 更礼貌 / 更口语 / 更犀利 / 扩写 / 译英 / 💬 追问）
@@ -508,7 +516,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         beforeCursor: String,
         clipboardText: String?,
         preferredAction: AIPresetAction? = nil,
-        preservedDraft: String? = nil
+        preservedDraft: String? = nil,
+        preservedDraftContainsClipboard: Bool = false
     ) {
         self.theme = theme
         self.hasFullAccess = hasFullAccess
@@ -520,13 +529,13 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         let cleanClip = (clipboardText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let draft = preservedDraft {
-            self.inputDraftText = draft
+            self.inputDraft.set(draft, fromClipboard: preservedDraftContainsClipboard)
             self.hostReplaceCount = 0
         } else if !cleanClip.isEmpty {
-            self.inputDraftText = cleanClip
+            self.inputDraft.set(cleanClip, fromClipboard: true)
             self.hostReplaceCount = 0
         } else if !cleanBefore.isEmpty {
-            self.inputDraftText = cleanBefore
+            self.inputDraft.set(cleanBefore)
             self.hostReplaceCount = beforeCursor.count
         } else if inputDraftText.isEmpty {
             self.hostReplaceCount = 0
@@ -552,7 +561,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         _ question: String,
         theme: ResolvedTheme,
         hasFullAccess: Bool,
-        beforeCursor: String
+        beforeCursor: String,
+        containsClipboardText: Bool
     ) {
         self.theme = theme
         self.hasFullAccess = hasFullAccess
@@ -561,7 +571,9 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         outputTextView.isHidden = false
 
         let cleanQ = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.inputDraftText = cleanQ
+        self.inputDraft.set(cleanQ, fromClipboard: containsClipboardText)
+        refreshClipboardPrivacyContext()
+        guard !inputDraftText.isEmpty else { return }
         let cleanBefore = beforeCursor.trimmingCharacters(in: .whitespacesAndNewlines)
         self.hostReplaceCount = cleanBefore.isEmpty ? 0 : beforeCursor.count
 
@@ -608,7 +620,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         self.showingHistory = false
         historyScroll.isHidden = true
         outputTextView.isHidden = false
-        self.inputDraftText = sourceText
+        self.inputDraft.set(sourceText)
         self.hostReplaceCount = replaceCount
 
         reloadPinnedPrompts()
@@ -643,7 +655,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         self.showingHistory = false
         historyScroll.isHidden = true
         outputTextView.isHidden = false
-        self.inputDraftText = sourceText
+        self.inputDraft.set(sourceText)
         self.hostReplaceCount = replaceCount
 
         reloadPinnedPrompts()
@@ -660,6 +672,13 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         } else {
             runThreeVariantsInKeyboard(source: cleanSource)
         }
+    }
+
+    func refreshClipboardPrivacyContext() {
+        let context = clipboardPrivacyContextProvider?() ?? PrivacyContext(isSecureField: true)
+        guard inputDraft.discardClipboardText(in: context) else { return }
+        lastRunPair = nil
+        handleClearInputBox()
     }
 
     func refreshAfterConfigChange(hasFullAccess: Bool) {
@@ -809,12 +828,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private func handlePasteIntoInputBox() {
         cancelGeneration()
-        let clipText: String? = {
-            if let sys = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) {
-                return sys
-            }
-            return ClipboardStore.items().first?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        }()
+        let clipText = onReadClipboardText?()
 
         guard let pasted = clipText, !pasted.isEmpty else {
             showingHistory = false
@@ -830,7 +844,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         showingHistory = false
         historyScroll.isHidden = true
         outputTextView.isHidden = false
-        inputDraftText = pasted
+        inputDraft.set(pasted, fromClipboard: true)
         hostReplaceCount = 0
         reloadPinnedPrompts()
         if let theme { rebuildActionButtons(theme: theme) }
@@ -859,10 +873,13 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func refreshVaultNotesCacheAsync() {
+        guard !isRefreshingVaultNotes else { return }
+        isRefreshingVaultNotes = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let notes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 12)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.isRefreshingVaultNotes = false
                 let changed = !self.vaultNotesLoaded || self.cachedVaultNotes.count != notes.count
                 self.cachedVaultNotes = notes
                 self.vaultNotesLoaded = true
@@ -874,6 +891,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func handleSendFreeQuestion() {
+        refreshClipboardPrivacyContext()
         let q = inputDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             onBeginTypingPrompt?("")
@@ -1048,16 +1066,11 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func resolveWorkingTextOrFallback() -> String {
+        refreshClipboardPrivacyContext()
         let draft = inputDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !draft.isEmpty { return draft }
-        if let sys = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) {
-            inputDraftText = sys
-            hostReplaceCount = 0
-            refreshInputBoxDisplay()
-            return sys
-        }
-        if let clip = ClipboardStore.items().first?.text.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
-            inputDraftText = clip
+        if let clip = onReadClipboardText?(), !clip.isEmpty {
+            inputDraft.set(clip, fromClipboard: true)
             hostReplaceCount = 0
             refreshInputBoxDisplay()
             return clip

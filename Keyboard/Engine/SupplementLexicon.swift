@@ -29,7 +29,6 @@ final class SupplementLexicon {
         lock.lock()
         defer { lock.unlock() }
         if isLoaded { return }
-        isLoaded = true
 
         guard let url = Self.resolveResourceURL(nearDatabaseURL: dbURL),
               let content = try? String(contentsOf: url, encoding: .utf8) else {
@@ -72,6 +71,7 @@ final class SupplementLexicon {
         self.rareCharsMap = rare
         self.phrasesByAbbr = byAbbr
         self.phrasesByT9 = byT9
+        isLoaded = true
     }
 
     func releaseMemory() {

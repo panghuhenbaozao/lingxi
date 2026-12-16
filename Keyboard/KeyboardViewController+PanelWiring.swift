@@ -2,18 +2,23 @@ import UIKit
 
 extension KeyboardViewController {
     func wireClipboardPanel(_ panel: ClipboardPanelView) {
+        panel.privacyContextProvider = { [weak self] in
+            self?.clipboardPrivacyContext ?? PrivacyContext(isSecureField: true)
+        }
         panel.onInsertText = { [weak self] text in
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .letter, settings: self.settings, hasFullAccess: self.hasFullAccess)
             let rendered = DynamicTemplateEngine.render(
                 text,
-                clipboard: ClipboardStore.items().first?.text,
+                clipboard: PrivacyGate.allows(.readClipboardHistory, in: self.clipboardPrivacyContext)
+                    ? ClipboardStore.items().first?.text : nil,
                 selectedText: self.textDocumentProxy.selectedText
             )
             self.insertFinalText(rendered, checkPairing: false, recordTypingStats: false)
         }
         panel.onSendToAI = { [weak self] text in
-            self?.openAIPanel(preferredAction: .replyClipboard, explicitClipboard: text)
+            guard let self, PrivacyGate.enforce(.readClipboardHistory, in: self.clipboardPrivacyContext) else { return }
+            self.openAIPanel(preferredAction: .replyClipboard, explicitClipboard: text)
         }
         panel.onStylishFontChanged = { [weak self] style in
             guard let self else { return }
@@ -26,6 +31,12 @@ extension KeyboardViewController {
     }
 
     func wireAIPanel(_ panel: AIAssistantPanelView) {
+        panel.clipboardPrivacyContextProvider = { [weak self] in
+            self?.clipboardPrivacyContext ?? PrivacyContext(isSecureField: true)
+        }
+        panel.onReadClipboardText = { [weak self] in
+            self?.readClipboardTextForPaste()
+        }
         panel.onInsertText = { [weak self, weak panel] text in
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
@@ -64,7 +75,7 @@ extension KeyboardViewController {
             TypingStatsStore.shared.recordCommit(text: replacement, context: self.typingStatsContext(typed: false))
             self.switchToPanel(.letters)
         }
-        panel.onBeginTypingPrompt = { [weak self] existingDraft in
+        panel.onBeginTypingPrompt = { [weak self, weak panel] existingDraft in
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
             if self.isTranslateMode {
@@ -76,6 +87,7 @@ extension KeyboardViewController {
             }
             self.clearAllComposing()
             self.aiPromptDraft = existingDraft
+            self.aiPromptDraftContainsClipboard = !existingDraft.isEmpty && panel?.inputDraftContainsClipboard == true
             self.switchToPanel(.letters)
         }
         panel.onReadingHeightChanged = { [weak self] _ in
@@ -269,9 +281,8 @@ extension KeyboardViewController {
             self.updatePreferredHeight()
             if !self.rawComposing.isEmpty {
                 self.recomputeCandidates()
-            } else if !updated.bigramPredictionEnabled {
-                self.currentCandidates = []
-                self.lastCommittedWord = nil
+            } else if self.englishComposing.isEmpty {
+                self.updateIdleSuggestions()
             }
             if translateLangChanged && self.isTranslateMode && !self.translateSourceBuffer.isEmpty {
                 self.triggerTranslation(immediately: true)

@@ -197,7 +197,8 @@ final class T9KeyboardCanvasView: UIView {
         guard bounds.width > 60, bounds.height > 80 else { return }
         let totalW = bounds.width
         let totalH = bounds.height
-        let isOneHanded = settings.handedness != .full && totalW >= 320
+        let handLayout = KeyboardHandednessLayout(width: totalW, handedness: settings.handedness, sideRailWidth: 46)
+        let isOneHanded = handLayout.isOneHanded
         let sig = LayoutSignature(
             width: totalW,
             height: totalH,
@@ -208,31 +209,17 @@ final class T9KeyboardCanvasView: UIView {
         )
         let pad: CGFloat = 5
         let gap: CGFloat = 5.5 * CGFloat(settings.elderCareModeEnabled ? 1 : min(1.25, max(0.75, settings.keySpacingScale)))
-        let railWidth: CGFloat = isOneHanded ? 46 : 0
-        let hostW = totalW - (isOneHanded ? railWidth + 8 : 0)
+        let railWidth = handLayout.railWidth
+        let hostW = handLayout.gridWidth
         let leftColW = min(64, max(48, hostW * 0.165))
 
         let layoutChanged = (sig != lastLayoutSignature)
         if layoutChanged {
             lastLayoutSignature = sig
-            let hostX: CGFloat
-            let railX: CGFloat
-            switch settings.handedness {
-            case .full:
-                hostX = 0
-                railX = 0
-            case .left:
-                hostX = 0
-                railX = hostW + 4
-            case .right:
-                hostX = railWidth + 8
-                railX = 4
-            }
-
-            gridHost.frame = CGRect(x: hostX, y: 0, width: hostW, height: totalH)
+            gridHost.frame = CGRect(x: handLayout.gridX, y: 0, width: hostW, height: totalH)
             if isOneHanded {
                 sideRailStack.isHidden = false
-                sideRailStack.frame = CGRect(x: railX, y: 8, width: railWidth, height: totalH - 14)
+                sideRailStack.frame = CGRect(x: handLayout.railX, y: 8, width: railWidth, height: totalH - 14)
                 rebuildSideRail()
             } else {
                 sideRailStack.isHidden = true

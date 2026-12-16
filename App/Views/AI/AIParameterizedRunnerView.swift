@@ -383,7 +383,7 @@ struct AIParameterizedRunnerView: View {
                 Task { @MainActor in
                     guard generationGate.accepts(requestID) else { return }
                     isRunning = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             do {

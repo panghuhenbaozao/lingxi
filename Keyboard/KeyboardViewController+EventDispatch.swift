@@ -61,10 +61,14 @@ extension KeyboardViewController {
             feedback.triggerCursorSound(settings: settings)
             if steps != 0 && aiPromptDraft == nil {
                 lastSelectionUndo = nil
+                clearUndoBuffer()
                 performEdit {
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 }
                 invalidateHostContextSnapshot()
+                if !rawComposing.isEmpty {
+                    recomputeCandidates()
+                }
             }
 
         case .switchToNumberPad:
@@ -178,9 +182,10 @@ extension KeyboardViewController {
                     reordered.append(cand)
                 }
             }
-            for c in currentCandidates where seen.insert(c.word).inserted {
+            for c in (candidateComputeTask == nil ? currentCandidates : []) where seen.insert(c.word).inserted {
                 reordered.append(c)
             }
+            glideCandidatePriority = (candidateGeneration, reordered)
             currentCandidates = reordered
             if isCandidatesExpanded {
                 mountSubpanelIfNeeded(expandedCandidates)
@@ -266,10 +271,14 @@ extension KeyboardViewController {
             feedback.triggerCursorSound(settings: settings)
             if steps != 0 && aiPromptDraft == nil {
                 lastSelectionUndo = nil
+                clearUndoBuffer()
                 performEdit {
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 }
                 invalidateHostContextSnapshot()
+                if !rawComposing.isEmpty {
+                    recomputeCandidates()
+                }
             }
 
         case .switchToNumberPad:
@@ -362,6 +371,7 @@ extension KeyboardViewController {
                 switchToPanel(.letters)
             } else if let draft = aiPromptDraft {
                 commitRawIfNeeded()
+                let draftContainsClipboard = aiPromptDraftContainsClipboard
                 aiPromptDraft = nil
                 switchToPanel(.ai)
                 aiPanel.prepare(
@@ -370,7 +380,8 @@ extension KeyboardViewController {
                     beforeCursor: textDocumentProxy.documentContextBeforeInput ?? "",
                     clipboardText: nil,
                     preferredAction: nil,
-                    preservedDraft: draft
+                    preservedDraft: draft,
+                    preservedDraftContainsClipboard: draftContainsClipboard
                 )
             } else {
                 openAIPanel(preferredAction: nil, explicitClipboard: nil)
@@ -657,13 +668,13 @@ extension KeyboardViewController {
         case .forgetWord(let word, let py):
             engine?.userLexicon.forget(word: word, py: py.isEmpty ? nil : py)
             learningQueue.async { AICognitiveMemoryDB.shared.forgetVocab(word: word) }
-            engine?.invalidateCache()
+            invalidateEngineAndCandidateCaches()
             recomputeCandidates()
         case .pinWord(let word, let py):
             if !py.isEmpty {
                 engine?.userLexicon.learn(word: word, py: py)
                 engine?.userLexicon.togglePin(word: word, py: py)
-                engine?.invalidateCache()
+                invalidateEngineAndCandidateCaches()
                 recomputeCandidates()
             }
         case .pickFirstChar(let ch), .pickLastChar(let ch):
@@ -671,6 +682,7 @@ extension KeyboardViewController {
         case .sendAIPrompt:
             commitRawIfNeeded()
             let question = (aiPromptDraft ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let containsClipboardText = aiPromptDraftContainsClipboard
             aiPromptDraft = nil
             guard !question.isEmpty else {
                 switchToPanel(.ai)
@@ -681,7 +693,8 @@ extension KeyboardViewController {
                 question,
                 theme: resolvedTheme,
                 hasFullAccess: hasFullAccess,
-                beforeCursor: textDocumentProxy.documentContextBeforeInput ?? ""
+                beforeCursor: textDocumentProxy.documentContextBeforeInput ?? "",
+                containsClipboardText: containsClipboardText
             )
         case .cancelAIPrompt:
             aiPromptDraft = nil

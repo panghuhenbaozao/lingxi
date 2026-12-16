@@ -4,6 +4,10 @@ extension KeyboardViewController {
     // MARK: - 面板切换与主题刷新
 
     func switchToPanel(_ target: ActivePanel, autoPrepareScreenshot: Bool = true) {
+        // AI 面板与内部输入缓冲区不编辑宿主正文；切入时废弃宿主文本的旧撤销入口。
+        if target == .ai || aiPromptDraft != nil || isTranslateMode {
+            clearUndoBuffer()
+        }
         lettersCanvas.resetTransientTouches()
         if panelRegistry.isCreated(.t9Canvas) {
             t9Canvas.resetTransientTouches()
@@ -187,6 +191,7 @@ extension KeyboardViewController {
     }
 
     func refreshUI() {
+        refreshClipboardPrivacyState()
         refreshToolbar()
         refreshCanvas()
         updateVisiblePanel()
@@ -288,7 +293,7 @@ extension KeyboardViewController {
             activeSyllableIndex: editingSyllableIndex,
             candidates: effectiveCandidates,
             expanded: isCandidatesExpanded,
-            showUndo: undoHistory.current != nil,
+            showUndo: undoHistory.current != nil && activePanel != .ai && aiPromptDraft == nil && !isTranslateMode,
             undoTitle: undoHistory.current?.title,
             bannerState: pasteMonitor.bannerState,
             aiPanelActive: activePanel == .ai,

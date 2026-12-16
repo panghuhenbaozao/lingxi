@@ -28,7 +28,7 @@ struct AIMultiModelCouncilView: View {
     private struct SeatResultState: Identifiable {
         let seat: CouncilSeat
         var id: String { seat.id }
-        var isStreaming: Bool = false
+        var status: AIStreamResultStatus = .streaming
         var thought: String = ""
         var answer: String = ""
         var errorMessage: String? = nil
@@ -69,14 +69,17 @@ struct AIMultiModelCouncilView: View {
     @State private var seatStates: [SeatResultState] = []
     @State private var isRunningCouncil = false
     @State private var councilTask: Task<Void, Never>?
+    @State private var councilRunGate = AIStreamRunGate()
 
     // 主席综合裁决（MoA Synthesizer）
     @State private var chairmanVerdict = ""
     @State private var chairmanThought = ""
+    @State private var chairmanStatus: AIStreamResultStatus = .completed
     @State private var isRunningChairman = false
     @State private var showChairmanThought = false
     @State private var diffCompareSeatID: String? = nil
     @State private var chairmanTask: Task<Void, Never>?
+    @State private var chairmanRunGate = AIStreamRunGate()
 
     @State private var toastMessage: String?
     @State private var toastIsError = false
@@ -84,7 +87,7 @@ struct AIMultiModelCouncilView: View {
     private let client = AIClient(timeout: 60)
 
     private var completedSeatStates: [SeatResultState] {
-        seatStates.filter { !$0.isStreaming && !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        seatStates.filter { $0.status.isComplete && !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     var body: some View {
@@ -113,8 +116,8 @@ struct AIMultiModelCouncilView: View {
             rebuildAvailableSeats()
         }
         .onDisappear {
-            councilTask?.cancel()
-            chairmanTask?.cancel()
+            stopCouncil()
+            stopChairman()
         }
     }
 
@@ -267,7 +270,7 @@ struct AIMultiModelCouncilView: View {
                 HStack(spacing: 10) {
                     if isRunningCouncil {
                         Button {
-                            councilTask?.cancel()
+                            stopCouncil()
                         } label: {
                             Label("停止并发会诊", systemImage: "stop.fill")
                         }
@@ -318,7 +321,7 @@ struct AIMultiModelCouncilView: View {
                         .lineLimit(1)
                     LXTag(text: st.seat.providerLabel)
                     Spacer()
-                    if st.isStreaming {
+                    if st.status == .streaming {
                         ProgressView().controlSize(.mini)
                     } else if let ttft = st.ttftMs, let total = st.totalMs {
                         Text("首字 \(ttft)ms · \(String(format: "%.1fs", Double(total) / 1000.0))")
@@ -372,15 +375,25 @@ struct AIMultiModelCouncilView: View {
                             .foregroundStyle(Color(Design.Palette.error))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                } else if st.answer.isEmpty && st.isStreaming {
+                }
+                if st.status == .stopped {
+                    Text("已停止，以下内容未完成，不参与主席融合。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                } else if st.status == .failed && !st.answer.isEmpty {
+                    Text("生成未完成，以下内容不参与主席融合。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                }
+                if st.answer.isEmpty && st.status == .streaming {
                     Text("正在思考并流式生成…")
                         .font(.caption)
                         .foregroundStyle(Color(Design.Palette.stone))
-                } else {
+                } else if !st.answer.isEmpty {
                     LXMarkdownMessageView(text: st.answer, font: .subheadline)
                 }
 
-                if !st.isStreaming && !st.answer.isEmpty {
+                if st.status.isComplete && !st.answer.isEmpty {
                     HStack(spacing: 8) {
                         Button {
                             UIPasteboard.general.string = st.answer
@@ -390,7 +403,7 @@ struct AIMultiModelCouncilView: View {
                         }
                         .buttonStyle(LXCapsuleButtonStyle(prominent: false))
 
-                        if !chairmanVerdict.isEmpty {
+                        if chairmanStatus.isComplete && !chairmanVerdict.isEmpty {
                             let isComparing = diffCompareSeatID == st.id
                             Button {
                                 diffCompareSeatID = isComparing ? nil : st.id
@@ -434,7 +447,7 @@ struct AIMultiModelCouncilView: View {
 
                 if isRunningChairman {
                     Button {
-                        chairmanTask?.cancel()
+                        stopChairman()
                     } label: {
                         Label("停止融合", systemImage: "stop.fill")
                     }
@@ -477,8 +490,18 @@ struct AIMultiModelCouncilView: View {
                     }
                 }
 
+                if chairmanStatus == .stopped {
+                    Text("融合已停止，以下内容未完成，未存入历史。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                } else if chairmanStatus == .failed {
+                    Text("融合未完成，以下内容不是终版，未存入历史。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                }
+
                 if !chairmanVerdict.isEmpty {
-                    if let cmpID = diffCompareSeatID,
+                    if chairmanStatus.isComplete, let cmpID = diffCompareSeatID,
                        let seat = seatStates.first(where: { $0.id == cmpID }),
                        !seat.answer.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -501,7 +524,7 @@ struct AIMultiModelCouncilView: View {
                             .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
 
-                    if !isRunningChairman {
+                    if chairmanStatus.isComplete && !isRunningChairman {
                         HStack(spacing: 8) {
                             Button {
                                 UIPasteboard.general.string = chairmanVerdict
@@ -616,27 +639,39 @@ struct AIMultiModelCouncilView: View {
         }
     }
 
+    private func stopCouncil() {
+        councilRunGate.invalidate()
+        councilTask?.cancel()
+        for idx in seatStates.indices where seatStates[idx].status == .streaming {
+            seatStates[idx].status = .stopped
+        }
+        isRunningCouncil = false
+    }
+
+    private func stopChairman() {
+        chairmanRunGate.invalidate()
+        chairmanTask?.cancel()
+        if isRunningChairman { chairmanStatus = .stopped }
+        isRunningChairman = false
+    }
+
     private func startCouncil() {
         let q = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
         let chosen = availableSeats.filter { selectedSeatIDs.contains($0.id) }
         guard !chosen.isEmpty else { return }
 
-        councilTask?.cancel()
-        chairmanTask?.cancel()
+        stopCouncil()
+        stopChairman()
+        let runID = councilRunGate.begin()
         chairmanVerdict = ""
         chairmanThought = ""
+        chairmanStatus = .completed
         diffCompareSeatID = nil
         isRunningCouncil = true
-        seatStates = chosen.map { SeatResultState(seat: $0, isStreaming: true) }
+        seatStates = chosen.map { SeatResultState(seat: $0) }
 
-        councilTask = Task {
-            defer {
-                Task { @MainActor in
-                    isRunningCouncil = false
-                    appState.refreshAll()
-                }
-            }
+        councilTask = Task { @MainActor in
             await withTaskGroup(of: Void.self) { group in
                 for seat in chosen {
                     group.addTask {
@@ -645,6 +680,7 @@ struct AIMultiModelCouncilView: View {
                         var thoughtAcc = ""
                         var answerAcc = ""
                         do {
+                            try Task.checkCancellation()
                             for try await chunk in client.streamEvents(
                                 prompt: q,
                                 systemInstruction: seat.personaDirective,
@@ -653,48 +689,54 @@ struct AIMultiModelCouncilView: View {
                                 modelOverride: seat.model,
                                 allowMarkdown: true
                             ) {
-                                if Task.isCancelled { break }
+                                try Task.checkCancellation()
                                 if firstAt == nil { firstAt = Date() }
                                 switch chunk {
-                                case .thought(let t):
-                                    thoughtAcc += t
-                                case .answer(let a):
-                                    answerAcc += a
+                                case .thought(let t): thoughtAcc += t
+                                case .answer(let a): answerAcc += a
                                 }
                                 let cleanAns = AITextSanitizer.cleanPreservingMarkdown(answerAcc, streaming: true)
                                 let curThought = thoughtAcc
                                 let curTTFT = firstAt.map { max(1, Int($0.timeIntervalSince(started) * 1000)) }
                                 await MainActor.run {
-                                    if let idx = seatStates.firstIndex(where: { $0.id == seat.id }) {
-                                        seatStates[idx].thought = curThought
-                                        seatStates[idx].answer = cleanAns
-                                        seatStates[idx].ttftMs = curTTFT
-                                    }
+                                    guard councilRunGate.accepts(runID), !Task.isCancelled,
+                                          let idx = seatStates.firstIndex(where: { $0.id == seat.id }) else { return }
+                                    seatStates[idx].thought = curThought
+                                    seatStates[idx].answer = cleanAns
+                                    seatStates[idx].ttftMs = curTTFT
                                 }
                             }
+                            try Task.checkCancellation()
                             let finalAns = AITextSanitizer.cleanPreservingMarkdown(answerAcc, streaming: false)
                             let totalMs = max(1, Int(Date().timeIntervalSince(started) * 1000))
                             let finalTTFT = firstAt.map { max(1, Int($0.timeIntervalSince(started) * 1000)) } ?? totalMs
                             await MainActor.run {
-                                if let idx = seatStates.firstIndex(where: { $0.id == seat.id }) {
-                                    seatStates[idx].answer = finalAns
-                                    seatStates[idx].ttftMs = finalTTFT
-                                    seatStates[idx].totalMs = totalMs
-                                    seatStates[idx].isStreaming = false
+                                guard councilRunGate.accepts(runID), !Task.isCancelled,
+                                      let idx = seatStates.firstIndex(where: { $0.id == seat.id }) else { return }
+                                seatStates[idx].answer = finalAns
+                                seatStates[idx].ttftMs = finalTTFT
+                                seatStates[idx].totalMs = totalMs
+                                seatStates[idx].status = .final(isCancelled: false, hasOutput: !finalAns.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                if !seatStates[idx].status.isComplete {
+                                    seatStates[idx].errorMessage = AIClientError.emptyResponse.localizedDescription
                                 }
                             }
                         } catch {
-                            let errDesc = Task.isCancelled ? nil : AIErrorPresenter.format(error, serviceName: seat.config.activeServiceName)
+                            let cancelled = Task.isCancelled || error is CancellationError
+                            let errDesc = cancelled ? nil : AIErrorPresenter.format(error, serviceName: seat.config.activeServiceName)
                             await MainActor.run {
-                                if let idx = seatStates.firstIndex(where: { $0.id == seat.id }) {
-                                    seatStates[idx].errorMessage = errDesc
-                                    seatStates[idx].isStreaming = false
-                                }
+                                guard councilRunGate.accepts(runID),
+                                      let idx = seatStates.firstIndex(where: { $0.id == seat.id }) else { return }
+                                seatStates[idx].errorMessage = errDesc
+                                seatStates[idx].status = cancelled ? .stopped : .failed
                             }
                         }
                     }
                 }
             }
+            guard councilRunGate.finish(runID) else { return }
+            isRunningCouncil = false
+            appState.refreshAfterAIRequest()
         }
     }
 
@@ -703,9 +745,11 @@ struct AIMultiModelCouncilView: View {
         guard ready.count >= 2 else { return }
         let q = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        chairmanTask?.cancel()
+        stopChairman()
+        let runID = chairmanRunGate.begin()
         chairmanVerdict = ""
         chairmanThought = ""
+        chairmanStatus = .streaming
         diffCompareSeatID = nil
         isRunningChairman = true
 
@@ -723,16 +767,11 @@ struct AIMultiModelCouncilView: View {
         """
 
         let cfg = appState.aiConfig
-        chairmanTask = Task {
+        chairmanTask = Task { @MainActor in
             var thoughtAcc = ""
             var answerAcc = ""
-            defer {
-                Task { @MainActor in
-                    isRunningChairman = false
-                    appState.refreshAll()
-                }
-            }
             do {
+                try Task.checkCancellation()
                 for try await chunk in client.streamEvents(
                     prompt: synthesisPrompt,
                     systemInstruction: chairmanSys,
@@ -741,32 +780,37 @@ struct AIMultiModelCouncilView: View {
                     preferDeep: true,
                     allowMarkdown: true
                 ) {
-                    if Task.isCancelled { break }
+                    try Task.checkCancellation()
+                    guard chairmanRunGate.accepts(runID) else { return }
                     switch chunk {
                     case .thought(let t): thoughtAcc += t
                     case .answer(let a): answerAcc += a
                     }
-                    let cleanAns = AITextSanitizer.cleanPreservingMarkdown(answerAcc, streaming: true)
-                    let curThought = thoughtAcc
-                    await MainActor.run {
-                        chairmanThought = curThought
-                        chairmanVerdict = cleanAns
-                    }
+                    chairmanThought = thoughtAcc
+                    chairmanVerdict = AITextSanitizer.cleanPreservingMarkdown(answerAcc, streaming: true)
                 }
+                try Task.checkCancellation()
+                guard chairmanRunGate.accepts(runID) else { return }
                 let finalVerdict = AITextSanitizer.cleanPreservingMarkdown(answerAcc, streaming: false)
-                await MainActor.run {
-                    chairmanVerdict = finalVerdict
-                    if !finalVerdict.isEmpty {
-                        AIRecentHistoryStore.record(title: "圆桌主席融合", output: finalVerdict, prompt: q)
-                    }
+                chairmanStatus = .final(isCancelled: false, hasOutput: !finalVerdict.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                chairmanVerdict = finalVerdict
+                if chairmanStatus.isComplete {
+                    AIRecentHistoryStore.record(title: "圆桌主席融合", output: finalVerdict, prompt: q)
+                } else {
+                    showToast("主席融合：\(AIClientError.emptyResponse.localizedDescription)", isError: true)
                 }
             } catch {
-                if !Task.isCancelled {
-                    await MainActor.run {
-                        showToast("主席融合：\(AIErrorPresenter.format(error))", isError: true)
-                    }
+                guard chairmanRunGate.accepts(runID) else { return }
+                if Task.isCancelled || error is CancellationError {
+                    chairmanStatus = .stopped
+                } else {
+                    chairmanStatus = .failed
+                    showToast("主席融合：\(AIErrorPresenter.format(error))", isError: true)
                 }
             }
+            guard chairmanRunGate.finish(runID) else { return }
+            isRunningChairman = false
+            appState.refreshAfterAIRequest()
         }
     }
 

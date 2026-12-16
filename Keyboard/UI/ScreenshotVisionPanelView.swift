@@ -332,6 +332,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         self.sourceDescription = sourceLabel
         self.deletionStatusNotice = nil
         self.needsAIConfigNotice = false
+        self.generatedText = ""
 
         applyTheme(theme)
         rebuildPresetPills()
@@ -453,6 +454,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     func scanLatestScreenshot(autoAnalyze: Bool) {
         generationGate.invalidate()
         streamTask?.cancel()
+        generatedText = ""
         deletionStatusNotice = nil
         needsAIConfigNotice = false
 

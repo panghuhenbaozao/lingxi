@@ -341,13 +341,18 @@ final class AICognitiveMemoryDB {
     private let dbURL: URL
     private let lock = NSRecursiveLock()
     private var db: OpaquePointer?
+    private var cognitiveMemoryObserver: AppGroupNotifications.Observer?
 
     // 供 AIClient.mergeSystem 热路径 5 秒内存缓存，杜绝每次调用重复查库
     private var cachedPromptBlock: String = ""
     private var cachedPromptBlockAt: CFAbsoluteTime = 0
+    private var cachedPromptDataVersion: Int64 = -1
 
     init(url: URL) {
         self.dbURL = url
+        cognitiveMemoryObserver = AppGroupNotifications.Observer(name: AppGroupNotifications.cognitiveMemoryChanged) { [weak self] in
+            self?.invalidatePromptContextCache()
+        }
         openAndMigrateIfNeeded()
     }
 
@@ -371,7 +376,10 @@ final class AICognitiveMemoryDB {
 
     func restore(data: Data) throws {
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            AmbientContextRecallEngine.invalidateCache()
+        }
         guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
         try SQLiteSnapshot.restore(data, to: db, requiredTables: ["typing_events", "learned_memories", "autopilot_decisions", "vocab_learning_log", "vault_notes", "vault_links"])
         cachedPromptBlock = ""
@@ -547,6 +555,10 @@ final class AICognitiveMemoryDB {
         return collapsed.lowercased()
     }
 
+    static func manualMemoryVaultSlug(for id: String) -> String {
+        "manual-memory-\(normalizeSlug(id))"
+    }
+
     private func execUnsafe(_ sql: String) {
         guard let db else { return }
         sqlite3_exec(db, sql, nil, nil, nil)
@@ -554,6 +566,22 @@ final class AICognitiveMemoryDB {
 
     private func invalidatePromptCacheUnsafe() {
         cachedPromptBlockAt = 0
+        cachedPromptDataVersion = -1
+    }
+
+    private func promptDataVersionUnsafe() -> Int64 {
+        guard let db else { return -1 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA data_version;", -1, &stmt, nil) == SQLITE_OK, let stmt else { return -1 }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return -1 }
+        return sqlite3_column_int64(stmt, 0)
+    }
+
+    func invalidatePromptContextCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        invalidatePromptCacheUnsafe()
     }
 
     private func allowsCognitiveWrite(isIncognito: Bool? = nil) -> Bool {
@@ -814,18 +842,103 @@ final class AICognitiveMemoryDB {
         invalidatePromptCacheUnsafe()
     }
 
-    func deleteMemory(id: String) {
+    @discardableResult
+    func deleteMemory(id: String) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
         openAndMigrateIfNeeded()
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM learned_memories WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt {
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, id, -1, Self.sqliteTransient)
-            sqlite3_step(stmt)
+        guard let db else {
+            lock.unlock()
+            return false
         }
+
+        var deletionCommitted = false
+        let transactionStarted = sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK
+        if transactionStarted {
+            var legacyMirror: (slug: String, title: String, body: String)?
+            var legacyLookupSucceeded = false
+            var lookup: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT category, content FROM learned_memories WHERE id = ? AND source = 'user_manual' LIMIT 1;", -1, &lookup, nil) == SQLITE_OK,
+               let lookup {
+                sqlite3_bind_text(lookup, 1, id, -1, Self.sqliteTransient)
+                let lookupResult = sqlite3_step(lookup)
+                if lookupResult == SQLITE_ROW {
+                    let category = colString(lookup, 0)
+                    let content = colString(lookup, 1)
+                    let title = String(content.prefix(12)).replacingOccurrences(of: "\n", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let body = "\(content)\n\n相关节点：[[AI 个人记忆总览]]\n#\(category) #手动录入"
+                    legacyMirror = (Self.normalizeSlug(title), title, body)
+                }
+                legacyLookupSucceeded = lookupResult == SQLITE_ROW || lookupResult == SQLITE_DONE
+                sqlite3_finalize(lookup)
+            }
+
+            let executeBoundDelete: (String, String) -> Bool = { sql, value in
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_text(stmt, 1, value, -1, Self.sqliteTransient)
+                if sqlite3_bind_parameter_count(stmt) > 1 {
+                    sqlite3_bind_text(stmt, 2, value, -1, Self.sqliteTransient)
+                }
+                return sqlite3_step(stmt) == SQLITE_DONE
+            }
+            let memoryDeleted = executeBoundDelete("DELETE FROM learned_memories WHERE id = ?;", id)
+            let mirrorSlug = Self.manualMemoryVaultSlug(for: id)
+            var deletedMirrorSlugs: [String] = []
+            let mirrorDeleteSucceeded = executeBoundDelete(
+                "DELETE FROM vault_notes WHERE slug = ? AND source = 'user_manual';",
+                mirrorSlug
+            )
+            if mirrorDeleteSucceeded, sqlite3_changes(db) > 0 {
+                deletedMirrorSlugs.append(mirrorSlug)
+            }
+
+            var legacyDeleteSucceeded = true
+            if let legacyMirror, legacyMirror.slug != mirrorSlug {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(
+                    db,
+                    "DELETE FROM vault_notes WHERE slug = ? AND source = 'user_manual' AND title = ? AND body_markdown = ?;",
+                    -1,
+                    &stmt,
+                    nil
+                ) == SQLITE_OK, let stmt {
+                    sqlite3_bind_text(stmt, 1, legacyMirror.slug, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 2, legacyMirror.title, -1, Self.sqliteTransient)
+                    sqlite3_bind_text(stmt, 3, legacyMirror.body, -1, Self.sqliteTransient)
+                    legacyDeleteSucceeded = sqlite3_step(stmt) == SQLITE_DONE
+                    sqlite3_finalize(stmt)
+                    if legacyDeleteSucceeded, sqlite3_changes(db) > 0 {
+                        deletedMirrorSlugs.append(legacyMirror.slug)
+                    }
+                } else {
+                    legacyDeleteSucceeded = false
+                }
+            }
+
+            let linksDeleted = deletedMirrorSlugs.allSatisfy {
+                executeBoundDelete("DELETE FROM vault_links WHERE from_slug = ? OR to_slug = ?;", $0)
+            }
+            if legacyLookupSucceeded && memoryDeleted && mirrorDeleteSucceeded && legacyDeleteSucceeded && linksDeleted {
+                deletionCommitted = sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK
+                if !deletionCommitted {
+                    sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                }
+            } else {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            }
+        }
+
         invalidatePromptCacheUnsafe()
+        if deletionCommitted {
+            AmbientContextRecallEngine.invalidateCache()
+        }
+        lock.unlock()
+        if deletionCommitted {
+            AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)
+        }
+        return deletionCommitted
     }
 
     // MARK: - 4. AI 托管决策审计日志 CRUD（autopilot_decisions）
@@ -1064,7 +1177,8 @@ final class AICognitiveMemoryDB {
         lock.lock()
         defer { lock.unlock() }
         let now = CFAbsoluteTimeGetCurrent()
-        if now - cachedPromptBlockAt < 5.0 {
+        let dataVersion = promptDataVersionUnsafe()
+        if now - cachedPromptBlockAt < 5.0, dataVersion == cachedPromptDataVersion {
             return cachedPromptBlock
         }
         let digest = (getMeta("persona_digest") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1084,6 +1198,7 @@ final class AICognitiveMemoryDB {
         let block = lines.isEmpty ? "" : lines.joined(separator: "\n")
         cachedPromptBlock = block
         cachedPromptBlockAt = now
+        cachedPromptDataVersion = dataVersion
         return block
     }
 
@@ -1117,7 +1232,7 @@ final class AICognitiveMemoryDB {
 
     // MARK: - 6. Obsidian 双链知识图谱记忆库 CRUD（vault_notes / vault_links / vault_evolution_log）
 
-    func upsertVaultNote(_ note: ObsidianVaultNote, extraLinks: [(toTitle: String, relation: String)] = [], isIncognito: Bool? = nil) {
+    func upsertVaultNote(_ note: ObsidianVaultNote, extraLinks: [(toTitle: String, relation: String)] = [], isIncognito: Bool? = nil, replaceSummary: Bool = false, requiredMemoryID: String? = nil) {
         guard allowsCognitiveWrite(isIncognito: isIncognito) else { return }
         let cleanTitle = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSlug = Self.normalizeSlug(note.slug.isEmpty ? cleanTitle : note.slug)
@@ -1137,7 +1252,10 @@ final class AICognitiveMemoryDB {
         let nowTs = Int(Date().timeIntervalSince1970)
 
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            AmbientContextRecallEngine.invalidateCache()
+        }
         openAndMigrateIfNeeded()
         guard let db else { return }
 
@@ -1145,11 +1263,12 @@ final class AICognitiveMemoryDB {
         INSERT INTO vault_notes (
             id, slug, title, folder, summary, body_markdown, tags_csv,
             strength, recall_count, source, is_pinned, created_at, updated_at, last_recalled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE ? IS NULL OR EXISTS (SELECT 1 FROM learned_memories WHERE id = ? AND source = 'user_manual')
         ON CONFLICT(slug) DO UPDATE SET
             title = excluded.title,
             folder = excluded.folder,
-            summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE vault_notes.summary END,
+            summary = CASE WHEN ? = 1 OR excluded.summary != '' THEN excluded.summary ELSE vault_notes.summary END,
             body_markdown = excluded.body_markdown,
             tags_csv = excluded.tags_csv,
             strength = MIN(1.0, MAX(vault_notes.strength, excluded.strength) + 0.04),
@@ -1174,7 +1293,17 @@ final class AICognitiveMemoryDB {
             sqlite3_bind_int64(stmt, 12, Int64(note.createdAt))
             sqlite3_bind_int64(stmt, 13, Int64(nowTs))
             sqlite3_bind_int64(stmt, 14, Int64(note.lastRecalledAt))
-            sqlite3_step(stmt)
+            if let requiredMemoryID {
+                sqlite3_bind_text(stmt, 15, requiredMemoryID, -1, Self.sqliteTransient)
+                sqlite3_bind_text(stmt, 16, requiredMemoryID, -1, Self.sqliteTransient)
+            } else {
+                sqlite3_bind_null(stmt, 15)
+                sqlite3_bind_null(stmt, 16)
+            }
+            sqlite3_bind_int(stmt, 17, replaceSummary ? 1 : 0)
+            guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) > 0 else { return }
+        } else {
+            return
         }
 
         // 重建此笔记的出链边（自动解析正文中的 [[wikilink]] + 显式关联边）
@@ -1199,7 +1328,7 @@ final class AICognitiveMemoryDB {
                 edgeMap[tSlug] = (rel.isEmpty ? "related" : rel, 1.15)
             }
         }
-        let linkSQL = "INSERT OR REPLACE INTO vault_links (from_slug, to_slug, relation, weight, updated_at) VALUES (?, ?, ?, ?, ?);"
+        let linkSQL = "INSERT OR REPLACE INTO vault_links (from_slug, to_slug, relation, weight, updated_at) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM vault_notes WHERE slug = ?);"
         for (toSlug, info) in edgeMap {
             var lStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, linkSQL, -1, &lStmt, nil) == SQLITE_OK, let lStmt {
@@ -1209,6 +1338,7 @@ final class AICognitiveMemoryDB {
                 sqlite3_bind_text(lStmt, 3, info.relation, -1, Self.sqliteTransient)
                 sqlite3_bind_double(lStmt, 4, info.weight)
                 sqlite3_bind_int64(lStmt, 5, Int64(nowTs))
+                sqlite3_bind_text(lStmt, 6, cleanSlug, -1, Self.sqliteTransient)
                 sqlite3_step(lStmt)
             }
         }
@@ -1323,7 +1453,10 @@ final class AICognitiveMemoryDB {
     func reinforceVaultNotes(slugs: [String], boost: Double = 0.03) {
         guard !slugs.isEmpty else { return }
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            AmbientContextRecallEngine.invalidateCache()
+        }
         openAndMigrateIfNeeded()
         guard let db else { return }
         let nowTs = Int(Date().timeIntervalSince1970)
@@ -1344,7 +1477,10 @@ final class AICognitiveMemoryDB {
     func togglePinVaultNote(slug: String) {
         let key = Self.normalizeSlug(slug)
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            AmbientContextRecallEngine.invalidateCache()
+        }
         openAndMigrateIfNeeded()
         guard let db else { return }
         var stmt: OpaquePointer?
@@ -1359,7 +1495,10 @@ final class AICognitiveMemoryDB {
     func deleteVaultNote(slug: String) {
         let key = Self.normalizeSlug(slug)
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            AmbientContextRecallEngine.invalidateCache()
+        }
         openAndMigrateIfNeeded()
         guard let db else { return }
         for sql in [
@@ -1501,7 +1640,10 @@ final class AICognitiveMemoryDB {
 
     func clearAllData() {
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            lock.unlock()
+            AmbientContextRecallEngine.invalidateCache()
+        }
         openAndMigrateIfNeeded()
         execUnsafe("DELETE FROM typing_events;")
         execUnsafe("DELETE FROM learned_memories;")

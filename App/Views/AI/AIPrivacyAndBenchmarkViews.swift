@@ -412,7 +412,7 @@ struct AIRouteBenchmarkSheet: View {
             defer {
                 Task { @MainActor in
                     isRunning = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             await withTaskGroup(of: AIModelBenchmarkResult.self) { group in

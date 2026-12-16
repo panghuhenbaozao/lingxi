@@ -49,6 +49,9 @@ final class CandidateBarView: UIView {
     private var lastExpanded = false
     /// 防闪烁：每个按钮已应用的配置签名，未变化时跳过标题/背景/边框重设
     private var buttonAppliedKeys: [String] = []
+    /// 每个候选按钮当前生效的显式宽度约束（内容自适应，按标题重算）
+    private var candidateWidthConstraints: [UIButton: NSLayoutConstraint] = [:]
+    private var layoutCache = CandidateBarLayoutCache()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -103,6 +106,9 @@ final class CandidateBarView: UIView {
                 reloadButtons()
             }
         }
+        let contentSignature = "\(lastSignature)|\(lastExpanded)"
+        guard layoutCache.shouldLayout(size: bounds.size, contentSignature: contentSignature, fontSize: appliedFontSize) else { return }
+
         var rightEdge = bounds.width - 2
         let btnW: CGFloat = 34
         if !dismissKeyboardButton.isHidden {
@@ -118,16 +124,56 @@ final class CandidateBarView: UIView {
             rightEdge = expandButton.frame.minX
         }
         scrollView.frame = CGRect(x: 0, y: 0, width: max(0, rightEdge - 2), height: bounds.height)
-        let visibleButtons = stackView.arrangedSubviews.filter { !$0.isHidden }
-        let measuredWidth = visibleButtons.reduce(CGFloat(0)) { acc, v in
-            let w = v.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: scrollView.bounds.height)).width
-            return acc + max(32, ceil(w))
-        } + CGFloat(max(0, visibleButtons.count - 1)) * stackView.spacing
-        let fitWidth = ceil(stackView.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
+        // 内容自适应候选宽度：按当前标题（属性标题优先，其次普通标题）+ 左右内容边距逐按钮测量，
+        // 最短 36pt、最长不超过可用滚动区宽度，长候选不再被固定宽度挤压换行，点选区域也保持清晰；
+        // 展开/关闭联想/收起键盘三个控件仍沿用固定 btnW，尺寸不受影响。
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let stackLeading: CGFloat = 6
+        let maxButtonWidth = max(36, scrollView.bounds.width - stackLeading)
+        // 候选池按钮是 stackView 内唯一的 arrangedSubview，用 compactMap 拿到类型安全的 [UIButton]
+        // （直接 filter 得到的是 [UIView]，无法传给下面按 UIButton 测量的宽度函数）
+        let visibleButtons: [UIButton] = stackView.arrangedSubviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+        var targetWidth: CGFloat = 0
+        for (i, btn) in visibleButtons.enumerated() {
+            let width = candidateButtonWidth(btn, maxWidth: maxButtonWidth)
+            applyCandidateWidth(btn, width)
+            targetWidth += width
+            if i < visibleButtons.count - 1 { targetWidth += stackView.spacing }
+        }
         // 绝不把 UIStackView 的 frame 强行拉宽到 scrollView.bounds.width，防止少量候选词被横向扯散
-        let targetWidth = max(measuredWidth, fitWidth)
-        stackView.frame = CGRect(x: 6, y: 0, width: targetWidth, height: scrollView.bounds.height)
+        stackView.frame = CGRect(x: stackLeading, y: 0, width: max(0, targetWidth), height: scrollView.bounds.height)
+        stackView.layoutIfNeeded()
         scrollView.contentSize = CGSize(width: max(scrollView.bounds.width, stackView.frame.maxX + 10), height: scrollView.bounds.height)
+    }
+
+    /// 候选按钮宽度：标题测量宽度 + 左右内容边距，最短 36pt，最长不超过由可用滚动区推导的 maxWidth
+    private func candidateButtonWidth(_ btn: UIButton, maxWidth: CGFloat) -> CGFloat {
+        let insetWidth = btn.contentEdgeInsets.left + btn.contentEdgeInsets.right
+        return min(max(ceil(candidateTitleWidth(btn) + insetWidth), 36), max(36, maxWidth))
+    }
+
+    /// 优先按属性标题（含代码提示后缀）测量，无属性标题时按普通标题 + 当前字号测量
+    private func candidateTitleWidth(_ btn: UIButton) -> CGFloat {
+        if let attr = btn.attributedTitle(for: .normal), !attr.string.isEmpty {
+            return ceil(attr.size().width)
+        }
+        guard let title = btn.title(for: .normal), !title.isEmpty else { return 0 }
+        let font = btn.titleLabel?.font ?? .systemFont(ofSize: appliedFontSize)
+        return ceil((title as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    /// 把显式宽度约束挂到候选按钮上交由 UIStackView 排版；复用同一约束对象，避免每轮布局反复增删
+    private func applyCandidateWidth(_ btn: UIButton, _ width: CGFloat) {
+        if let constraint = candidateWidthConstraints[btn] {
+            constraint.constant = width
+            constraint.isActive = true
+            return
+        }
+        let constraint = btn.widthAnchor.constraint(equalToConstant: width)
+        candidateWidthConstraints[btn] = constraint
+        constraint.isActive = true
     }
 
     func apply(theme: ResolvedTheme) {
@@ -192,8 +238,15 @@ final class CandidateBarView: UIView {
             let btn = UIButton(type: .custom)
             btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
             btn.layer.cornerRadius = 8
-            btn.setContentHuggingPriority(.required, for: .horizontal)
-            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+            // 标题强制单行 + 尾截断：宽度被视口上限压缩时显示省略号，而不是换行撑高
+            btn.titleLabel?.lineBreakMode = .byTruncatingTail
+            // 候选条每轮布局都会用显式宽度约束（widthAnchor == constant，required）钉死按钮宽度：
+            // 若这里仍保持 required 的横向拥抱/压缩阻力，短词被最小 36 撑大（宽 > 内容宽，撞拥抱）、
+            // 长词被视口上限截断（宽 < 内容宽，撞压缩阻力）时，都会与显式宽度构成 required 冲突，
+            // Auto Layout 会随意破一条并打印冲突日志。降到 defaultHigh(750) 让显式宽度必胜，
+            // 被上限截断的长候选才能真正缩下去；垂直方向不受影响。
+            btn.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            btn.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
             btn.addTarget(self, action: #selector(handleCandidateTap(_:)), for: .touchUpInside)
 
             let lp = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -279,7 +332,11 @@ final class CandidateBarView: UIView {
         }
 
         for idx in visibleCount..<buttonPool.count {
-            buttonPool[idx].isHidden = true
+            let button = buttonPool[idx]
+            button.isHidden = true
+            // UIStackView 会把隐藏的 arrangedSubview 沿主轴收至零宽；解除显式宽度约束，
+            // 避免候选池复用时固定宽度与隐藏尺寸约束冲突。
+            candidateWidthConstraints[button]?.isActive = false
         }
     }
 

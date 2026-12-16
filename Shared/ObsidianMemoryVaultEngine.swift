@@ -424,6 +424,7 @@ enum ObsidianMemoryVaultEngine {
             #\(mem.category) #手动录入
             """
             db.upsertVaultNote(ObsidianVaultNote(
+                slug: AICognitiveMemoryDB.manualMemoryVaultSlug(for: mem.id),
                 title: title.isEmpty ? mem.category : title,
                 folder: .persona,
                 summary: mem.content,
@@ -432,7 +433,7 @@ enum ObsidianMemoryVaultEngine {
                 strength: 0.96,
                 source: "user_manual",
                 isPinned: true
-            ))
+            ), requiredMemoryID: mem.id)
         }
 
         return created

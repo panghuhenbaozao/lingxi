@@ -118,7 +118,10 @@ extension AIAssistantPanelView {
             insertCardBtn.layer.cornerRadius = 7
             insertCardBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 9, bottom: 3, right: 9)
             insertCardBtn.actionHandler = { [weak self] in
-                self?.onInsertText?(item.output)
+                guard let self else { return }
+                let context = self.clipboardPrivacyContextProvider?() ?? PrivacyContext(isSecureField: true)
+                guard !context.isSecureField else { return }
+                self.onInsertText?(item.output)
             }
             topMeta.addArrangedSubview(insertCardBtn)
             inner.addArrangedSubview(topMeta)

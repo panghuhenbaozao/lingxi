@@ -403,7 +403,7 @@ final class LiveInputDockView: UIView {
             rightEdge = translatePasteBtn.frame.minX - 5
 
             let srcX = toneButton.frame.maxX + 5
-            let srcW = max(60, rightEdge - srcX)
+            let srcW = max(1, rightEdge - srcX)
             sourceScroll.frame = CGRect(x: srcX, y: r1Y, width: srcW, height: r1H)
             let fitSrc = sourceLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: r1H))
             let innerSrcW = max(srcW - 12, ceil(fitSrc.width) + 4)

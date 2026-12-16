@@ -1,0 +1,942 @@
+[
+  {
+    "id": "CH-001",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "jintiantianqizhenbucuo",
+    "context": null,
+    "expected": ["今天天气真不错"],
+    "expectedTop5": ["今天天气真不错"],
+    "description": "长句全拼：七音节日常口语长句，考察长串输入的首候选稳定性"
+  },
+  {
+    "id": "CH-002",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "womenmingtianyiqiyiqugongyuanba",
+    "context": null,
+    "expected": ["我们明天一起去公园吧"],
+    "expectedTop5": ["我们明天一起去公园吧"],
+    "description": "长句全拼：邀约语气长句，含连读常见音节组合，考察长串首候选"
+  },
+  {
+    "id": "CH-003",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "nizenmezhemewancaihuilai",
+    "context": null,
+    "expected": ["你怎么这么晚才回来"],
+    "expectedTop5": ["你怎么这么晚才回来"],
+    "description": "长句全拼：疑问语气长句，考察长串输入的候选排序"
+  },
+  {
+    "id": "CH-004",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zhegefanganwojuedetinghaode",
+    "context": null,
+    "expected": ["这个方案我觉得挺好的"],
+    "expectedTop5": ["这个方案我觉得挺好的"],
+    "description": "长句全拼：陈述长句，含多个常用音节，考察长串首候选"
+  },
+  {
+    "id": "CH-005",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zuotianwanshangwohepengyouchifanle",
+    "context": null,
+    "expected": ["昨天晚上我和朋友吃饭了"],
+    "expectedTop5": ["昨天晚上我和朋友吃饭了"],
+    "description": "长句全拼：叙事长句，含轻声与常见组合，考察长串输入"
+  },
+  {
+    "id": "CH-006",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "xiazhoumowomenqukandianyingba",
+    "context": null,
+    "expected": ["下周末我们去看电影吧"],
+    "expectedTop5": ["下周末我们去看电影吧"],
+    "description": "长句全拼：计划安排长句，考察长串输入的首候选"
+  },
+  {
+    "id": "CH-007",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "zhedaocaizuoqilaiqishijiandan",
+    "context": null,
+    "expected": ["这道菜做起来其实很简单"],
+    "expectedTop5": ["这道菜做起来其实很简单"],
+    "description": "长句全拼：说明性长句，考察长串输入候选稳定性"
+  },
+  {
+    "id": "CH-008",
+    "category": "long",
+    "scheme": "quanpin",
+    "raw": "mafannibangwonayixiakuaidi",
+    "context": null,
+    "expected": ["麻烦你帮我拿一下快递"],
+    "expectedTop5": ["麻烦你帮我拿一下快递"],
+    "description": "长句全拼：请求语气长句，考察长串输入的首候选"
+  },
+  {
+    "id": "CH-009",
+    "category": "long",
+    "scheme": "xiaohe",
+    "raw": "yiqiqvduuu",
+    "context": null,
+    "expected": ["一起去读书"],
+    "expectedTop5": ["一起去读书"],
+    "description": "长句小鹤双拼：五音节日常短语，考察双拼长串输入"
+  },
+  {
+    "id": "CH-010",
+    "category": "long",
+    "scheme": "xiaohe",
+    "raw": "yiqinuli",
+    "context": null,
+    "expected": ["一起努力"],
+    "expectedTop5": ["一起努力"],
+    "description": "长句小鹤双拼：四音节日常短语，考察双拼长串输入"
+  },
+  {
+    "id": "CH-011",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "jintianqushopping",
+    "context": null,
+    "expected": ["今天去shopping"],
+    "expectedTop5": ["今天去shopping"],
+    "description": "中英混排全拼：拼音与英文单词相邻，考察混排切分与首候选"
+  },
+  {
+    "id": "CH-012",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "fagemessagegeiwo",
+    "context": null,
+    "expected": ["发个message给我"],
+    "expectedTop5": ["发个message给我"],
+    "description": "中英混排全拼：英文单词位于句中，考察混排切分"
+  },
+  {
+    "id": "CH-013",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "zhegeideabucuo",
+    "context": null,
+    "expected": ["这个idea不错"],
+    "expectedTop5": ["这个idea不错"],
+    "description": "中英混排全拼：英文词位于句中，考察混排切分与首候选"
+  },
+  {
+    "id": "CH-014",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "zhoumoyiqiclimbing",
+    "context": null,
+    "expected": ["周末一起climbing"],
+    "expectedTop5": ["周末一起climbing"],
+    "description": "中英混排全拼：英文词位于句末，考察混排输入"
+  },
+  {
+    "id": "CH-015",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "diangetakeawayba",
+    "context": null,
+    "expected": ["点个takeaway吧"],
+    "expectedTop5": ["点个takeaway吧"],
+    "description": "中英混排全拼：英文词位于句中，考察混排切分"
+  },
+  {
+    "id": "CH-016",
+    "category": "mixed",
+    "scheme": "quanpin",
+    "raw": "gaodinglebug",
+    "context": null,
+    "expected": ["搞定了bug"],
+    "expectedTop5": ["搞定了bug"],
+    "description": "中英混排全拼：短句混排，考察混排首候选"
+  },
+  {
+    "id": "CH-017",
+    "category": "mixed",
+    "scheme": "xiaohe",
+    "raw": "qvbookstore",
+    "context": null,
+    "expected": ["去bookstore"],
+    "expectedTop5": ["去bookstore"],
+    "description": "中英混排小鹤双拼：双拼与英文单词混排，考察双拼混排切分"
+  },
+  {
+    "id": "CH-018",
+    "category": "mixed",
+    "scheme": "xiaohe",
+    "raw": "iigeapple",
+    "context": null,
+    "expected": ["吃个apple"],
+    "expectedTop5": ["吃个apple"],
+    "description": "中英混排小鹤双拼：双拼与英文单词混排，考察双拼混排切分"
+  },
+  {
+    "id": "CH-019",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "dianmao",
+    "context": null,
+    "expected": ["电脑"],
+    "expectedTop5": ["电脑"],
+    "description": "拼音笔误：声母邻键误触（n→m），考察纠错后首候选"
+  },
+  {
+    "id": "CH-020",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "shoui",
+    "context": null,
+    "expected": ["手机"],
+    "expectedTop5": ["手机"],
+    "description": "拼音笔误：漏按字母 j（单处删除），考察纠错后首候选"
+  },
+  {
+    "id": "CH-021",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "wangkuo",
+    "context": null,
+    "expected": ["网络"],
+    "expectedTop5": ["网络"],
+    "description": "拼音笔误：声母邻键误触（l→k），考察纠错后首候选"
+  },
+  {
+    "id": "CH-022",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "yinngai",
+    "context": null,
+    "expected": ["应该"],
+    "expectedTop5": ["应该"],
+    "description": "拼音笔误：多打一个字母，考察纠错后首候选"
+  },
+  {
+    "id": "CH-023",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "wenri",
+    "context": null,
+    "expected": ["问题"],
+    "expectedTop5": ["问题"],
+    "description": "拼音笔误：声母邻键误触（t→r），考察纠错后首候选"
+  },
+  {
+    "id": "CH-024",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "bangnang",
+    "context": null,
+    "expected": ["帮忙"],
+    "expectedTop5": ["帮忙"],
+    "description": "拼音笔误：声母混淆误触（m→n），考察纠错后首候选"
+  },
+  {
+    "id": "CH-025",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "liaorian",
+    "context": null,
+    "expected": ["聊天"],
+    "expectedTop5": ["聊天"],
+    "description": "拼音笔误：声母邻键误触（t→r），考察纠错后首候选"
+  },
+  {
+    "id": "CH-026",
+    "category": "typo",
+    "scheme": "quanpin",
+    "raw": "mavan",
+    "context": null,
+    "expected": ["麻烦"],
+    "expectedTop5": ["麻烦"],
+    "description": "拼音笔误：声母邻键误触（f→v），考察纠错后首候选"
+  },
+  {
+    "id": "CH-027",
+    "category": "typo",
+    "scheme": "xiaohe",
+    "raw": "kewi",
+    "context": null,
+    "expected": ["客气"],
+    "expectedTop5": ["客气"],
+    "description": "双拼笔误：声母键位误触（q→w，Q/W 相邻），考察双拼纠错后首候选"
+  },
+  {
+    "id": "CH-028",
+    "category": "typo",
+    "scheme": "xiaohe",
+    "raw": "iuqf",
+    "context": null,
+    "expected": ["出去"],
+    "expectedTop5": ["出去"],
+    "description": "双拼笔误：韵母键位误触（v→f，V/F 相邻），考察双拼纠错后首候选"
+  },
+  {
+    "id": "CH-029",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "bgs",
+    "context": null,
+    "expected": ["办公室"],
+    "expectedTop5": ["办公室"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-030",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "tsg",
+    "context": null,
+    "expected": ["图书馆"],
+    "expectedTop5": ["图书馆"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-031",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "pth",
+    "context": null,
+    "expected": ["普通话"],
+    "expectedTop5": ["普通话"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-032",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "dyy",
+    "context": null,
+    "expected": ["电影院"],
+    "expectedTop5": ["电影院"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-033",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "tcc",
+    "context": null,
+    "expected": ["停车场"],
+    "expectedTop5": ["停车场"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-034",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "dyj",
+    "context": null,
+    "expected": ["打印机"],
+    "expectedTop5": ["打印机"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-035",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "pxb",
+    "context": null,
+    "expected": ["培训班"],
+    "expectedTop5": ["培训班"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-036",
+    "category": "jianpin",
+    "scheme": "quanpin",
+    "raw": "hys",
+    "context": null,
+    "expected": ["会议室"],
+    "expectedTop5": ["会议室"],
+    "description": "简拼全拼：三字词首字母输入，考察简拼首候选"
+  },
+  {
+    "id": "CH-037",
+    "category": "jianpin",
+    "scheme": "xiaohe",
+    "raw": "jsj",
+    "context": null,
+    "expected": ["计算机"],
+    "expectedTop5": ["计算机"],
+    "description": "简拼小鹤双拼：三字词首字母输入，考察双拼简拼首候选"
+  },
+  {
+    "id": "CH-038",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "shuijiao",
+    "context": "我困了，准备先去",
+    "expected": ["睡觉"],
+    "expectedTop5": ["睡觉"],
+    "description": "同音词消歧：'睡觉'语境，与 CH-039 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-039",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "shuijiao",
+    "context": "冬至全家包了很多",
+    "expected": ["水饺"],
+    "expectedTop5": ["水饺"],
+    "description": "同音词消歧：'水饺'语境，与 CH-038 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-040",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "shiqi",
+    "context": "回想这段",
+    "expected": ["时期"],
+    "expectedTop5": ["时期"],
+    "description": "同音词消歧：'时期'语境，与 CH-041 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-041",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "shiqi",
+    "context": "梅雨天气容易有",
+    "expected": ["湿气"],
+    "expectedTop5": ["湿气"],
+    "description": "同音词消歧：'湿气'语境，与 CH-040 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-042",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "zhishi",
+    "context": "他正在学习新",
+    "expected": ["知识"],
+    "expectedTop5": ["知识"],
+    "description": "同音词消歧：'知识'语境，与 CH-043 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-043",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "zhishi",
+    "context": "这",
+    "expected": ["只是"],
+    "expectedTop5": ["只是"],
+    "description": "同音词消歧：'只是'语境，与 CH-042 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-044",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "yiyi",
+    "context": "这件事很有",
+    "expected": ["意义"],
+    "expectedTop5": ["意义"],
+    "description": "同音词消歧：'意义'语境，与 CH-045 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-045",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "yiyi",
+    "context": "会上，他提出了",
+    "expected": ["异议"],
+    "expectedTop5": ["异议"],
+    "description": "同音词消歧：'异议'语境，与 CH-044 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-046",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "weizhi",
+    "context": "请告诉我你的",
+    "expected": ["位置"],
+    "expectedTop5": ["位置"],
+    "description": "同音词消歧：'位置'语境，与 CH-047 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-047",
+    "category": "context",
+    "scheme": "quanpin",
+    "raw": "weizhi",
+    "context": "这个问题的答案仍然",
+    "expected": ["未知"],
+    "expectedTop5": ["未知"],
+    "description": "同音词消歧：'未知'语境，与 CH-046 构成同拼音配对，考察语境首候选"
+  },
+  {
+    "id": "CH-048",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "zhangwei",
+    "context": null,
+    "expected": ["张伟"],
+    "expectedTop5": ["张伟"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-049",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "wangfang",
+    "context": null,
+    "expected": ["王芳"],
+    "expectedTop5": ["王芳"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-050",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "liuyang",
+    "context": null,
+    "expected": ["刘洋"],
+    "expectedTop5": ["刘洋"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-051",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "chenjing",
+    "context": null,
+    "expected": ["陈静"],
+    "expectedTop5": ["陈静"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-052",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "yangtao",
+    "context": null,
+    "expected": ["杨涛"],
+    "expectedTop5": ["杨涛"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-053",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "zhaolei",
+    "context": null,
+    "expected": ["赵磊"],
+    "expectedTop5": ["赵磊"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-054",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "sunyue",
+    "context": null,
+    "expected": ["孙悦"],
+    "expectedTop5": ["孙悦"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-055",
+    "category": "names",
+    "scheme": "quanpin",
+    "raw": "wumin",
+    "context": null,
+    "expected": ["吴敏"],
+    "expectedTop5": ["吴敏"],
+    "description": "常见姓名全拼：双字名输入，考察姓名首候选"
+  },
+  {
+    "id": "CH-056",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "vudi",
+    "context": null,
+    "expected": ["朱迪"],
+    "expectedTop5": ["朱迪"],
+    "description": "常见姓名小鹤双拼：双字名输入，考察双拼姓名首候选"
+  },
+  {
+    "id": "CH-057",
+    "category": "names",
+    "scheme": "xiaohe",
+    "raw": "lina",
+    "context": null,
+    "expected": ["李娜"],
+    "expectedTop5": ["李娜"],
+    "description": "常见姓名小鹤双拼：双字名输入，考察双拼姓名首候选"
+  },
+  {
+    "id": "CH-058",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "hulianwang",
+    "context": null,
+    "expected": ["互联网"],
+    "expectedTop5": ["互联网"],
+    "description": "领域术语全拼：互联网常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-059",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "yunjisuan",
+    "context": null,
+    "expected": ["云计算"],
+    "expectedTop5": ["云计算"],
+    "description": "领域术语全拼：科技常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-060",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "caozuoxitong",
+    "context": null,
+    "expected": ["操作系统"],
+    "expectedTop5": ["操作系统"],
+    "description": "领域术语全拼：计算机常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-061",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "shenjingwangluo",
+    "context": null,
+    "expected": ["神经网络"],
+    "expectedTop5": ["神经网络"],
+    "description": "领域术语全拼：人工智能常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-062",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "huaxuefanying",
+    "context": null,
+    "expected": ["化学反应"],
+    "expectedTop5": ["化学反应"],
+    "description": "领域术语全拼：化学常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-063",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "jiyintubian",
+    "context": null,
+    "expected": ["基因突变"],
+    "expectedTop5": ["基因突变"],
+    "description": "领域术语全拼：生物学常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-064",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "jienengjianpai",
+    "context": null,
+    "expected": ["节能减排"],
+    "expectedTop5": ["节能减排"],
+    "description": "领域术语全拼：政策常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-065",
+    "category": "domain",
+    "scheme": "quanpin",
+    "raw": "shichangjingji",
+    "context": null,
+    "expected": ["市场经济"],
+    "expectedTop5": ["市场经济"],
+    "description": "领域术语全拼：经济常用词，考察专业词首候选"
+  },
+  {
+    "id": "CH-066",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "uujvku",
+    "context": null,
+    "expected": ["数据库"],
+    "expectedTop5": ["数据库"],
+    "description": "领域术语小鹤双拼：计算机常用词，考察双拼专业词首候选"
+  },
+  {
+    "id": "CH-067",
+    "category": "domain",
+    "scheme": "xiaohe",
+    "raw": "uujv",
+    "context": null,
+    "expected": ["数据"],
+    "expectedTop5": ["数据"],
+    "description": "领域术语小鹤双拼：计算机常用词，考察双拼专业词首候选"
+  },
+  {
+    "id": "CH-068",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "94664486",
+    "context": null,
+    "expected": ["中国"],
+    "expectedTop5": ["中国"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-069",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "98374364",
+    "context": null,
+    "expected": ["学生"],
+    "expectedTop5": ["学生"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-070",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "949826",
+    "context": null,
+    "expected": ["医院"],
+    "expectedTop5": ["医院"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-071",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "2426744",
+    "context": null,
+    "expected": ["超市"],
+    "expectedTop5": ["超市"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-072",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "34269464",
+    "context": null,
+    "expected": ["电影"],
+    "expectedTop5": ["电影"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-073",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "744543",
+    "context": null,
+    "expected": ["世界"],
+    "expectedTop5": ["世界"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-074",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "98394",
+    "context": null,
+    "expected": ["学习"],
+    "expectedTop5": ["学习"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-075",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "946866",
+    "context": null,
+    "expected": ["周末"],
+    "expectedTop5": ["周末"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-076",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "366494",
+    "context": null,
+    "expected": ["东西"],
+    "expectedTop5": ["东西"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-077",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "64326",
+    "context": null,
+    "expected": ["米饭"],
+    "expectedTop5": ["米饭"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-078",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "33454",
+    "context": null,
+    "expected": ["飞机"],
+    "expectedTop5": ["飞机"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-079",
+    "category": "t9",
+    "scheme": "t9",
+    "raw": "526744",
+    "context": null,
+    "expected": ["老师"],
+    "expectedTop5": ["老师"],
+    "description": "T9 数字输入：按标注拼音逐字母换算的数字串，考察 T9 候选"
+  },
+  {
+    "id": "CH-080",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "khlg",
+    "context": null,
+    "expected": ["中国"],
+    "expectedTop5": ["中国"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-081",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "vbrq",
+    "context": null,
+    "expected": ["好的"],
+    "expectedTop5": ["好的"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-082",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "wbwu",
+    "context": null,
+    "expected": ["他们"],
+    "expectedTop5": ["他们"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-083",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "wqwu",
+    "context": null,
+    "expected": ["你们"],
+    "expectedTop5": ["你们"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-084",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "iptg",
+    "context": null,
+    "expected": ["学生"],
+    "expectedTop5": ["学生"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-085",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "jfuj",
+    "context": null,
+    "expected": ["时间"],
+    "expectedTop5": ["时间"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-086",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "jfwh",
+    "context": null,
+    "expected": ["时候"],
+    "expectedTop5": ["时候"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-087",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "khyy",
+    "context": null,
+    "expected": ["中文"],
+    "expectedTop5": ["中文"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-088",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "khuj",
+    "context": null,
+    "expected": ["中间"],
+    "expectedTop5": ["中间"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-089",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "fpgo",
+    "context": null,
+    "expected": ["过来"],
+    "expectedTop5": ["过来"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-090",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "fpfc",
+    "context": null,
+    "expected": ["过去"],
+    "expectedTop5": ["过去"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-091",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "qqit",
+    "context": null,
+    "expected": ["多少"],
+    "expectedTop5": ["多少"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-092",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "jerr",
+    "context": null,
+    "expected": ["明白"],
+    "expectedTop5": ["明白"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-093",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "lgpe",
+    "context": null,
+    "expected": ["国家"],
+    "expectedTop5": ["国家"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  },
+  {
+    "id": "CH-094",
+    "category": "wubi",
+    "scheme": "wubi",
+    "raw": "bmgo",
+    "context": null,
+    "expected": ["出来"],
+    "expectedTop5": ["出来"],
+    "description": "五笔86双字词：按字根编码输入，考察五笔首候选"
+  }
+]

@@ -217,6 +217,7 @@ class ExitCodeTests(unittest.TestCase):
             [sys.executable, "-I", str(EVAL_PATH), "--dataset", str(dataset_path), *extra],
             capture_output=True,
             text=True,
+            encoding="utf-8",
         )
 
     def test_malformed_dataset_exits_nonzero(self):

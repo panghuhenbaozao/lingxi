@@ -137,11 +137,11 @@ struct AIUsageDashboardView: View {
                 .environmentObject(appState)
         }
         .onAppear {
-            appState.refreshAll()
+            appState.reloadAIUsage()
             balances.refreshAll(appState.aiConfig)
         }
         .refreshable {
-            appState.refreshAll()
+            appState.reloadAIUsage()
             await balances.refreshAllAndWait(appState.aiConfig, force: true)
         }
         .confirmationDialog("清空 AI 用量记录？", isPresented: $confirmClear, titleVisibility: .visible) {

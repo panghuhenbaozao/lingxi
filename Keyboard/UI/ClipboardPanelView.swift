@@ -24,6 +24,22 @@ final class ClipboardPanelView: UIView {
     var onSendToAI: ((String) -> Void)?
     var onStylishFontChanged: ((StylishFontStyle) -> Void)?
     var onClose: (() -> Void)?
+    var privacyContextProvider: (() -> PrivacyContext)?
+    private var displayedPrivacyContext: PrivacyContext?
+
+    private var privacyContext: PrivacyContext {
+        privacyContextProvider?() ?? PrivacyContext(isSecureField: true)
+    }
+
+    func refreshPrivacyContext() {
+        guard displayedPrivacyContext != privacyContext else { return }
+        reloadContent()
+    }
+
+    private func insertHistoryText(_ text: String) {
+        guard PrivacyGate.enforce(.readClipboardHistory, in: privacyContext) else { return }
+        onInsertText?(text)
+    }
 
     private let headerStack = UIStackView()
     private let subActionBar = UIView()
@@ -95,7 +111,7 @@ final class ClipboardPanelView: UIView {
         mergeCommitButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
         mergeCommitButton.isHidden = true
         mergeCommitButton.actionHandler = { [weak self] in
-            guard let self else { return }
+            guard let self, PrivacyGate.enforce(.readClipboardHistory, in: self.privacyContext) else { return }
             let all = ClipboardStore.items()
             let ordered = self.selectedMergeIDs.compactMap { id in
                 all.first(where: { $0.id == id })?.text
@@ -209,6 +225,10 @@ final class ClipboardPanelView: UIView {
     }
 
     private func handleManualClipboardRead() {
+        guard PrivacyGate.enforce(.readClipboard, in: privacyContext) else {
+            readClipboardButton.setTitle(" 读取已受限", for: .normal)
+            return
+        }
         if ConcealedPasteboard.isConcealed() {
             readClipboardButton.setTitle(" 跳过保险箱", for: .normal)
             return
@@ -224,10 +244,6 @@ final class ClipboardPanelView: UIView {
         }
         if ClipboardClassifier.isSensitiveContent(trimmed) {
             readClipboardButton.setTitle(" 已拦截敏感", for: .normal)
-            return
-        }
-        if LingxiSettings.load().incognitoModeEnabled {
-            readClipboardButton.setTitle(" 无痕不记录", for: .normal)
             return
         }
         _ = ClipboardStore.record(trimmed, changeCount: UIPasteboard.general.changeCount)
@@ -291,8 +307,17 @@ final class ClipboardPanelView: UIView {
             $0.removeFromSuperview()
         }
         guard let theme else { return }
+        let context = privacyContext
+        displayedPrivacyContext = context
+        let allowsHistory = PrivacyGate.allows(.readClipboardHistory, in: context)
+        let allowsDrafts = PrivacyGate.allows(.persistDraft, in: context)
+        if !allowsHistory {
+            isMergeMode = false
+            selectedMergeIDs.removeAll()
+            explodedItemID = nil
+        }
 
-        let showHistoryControls = (currentTab == .history)
+        let showHistoryControls = currentTab == .history && allowsHistory
         readClipboardButton.isHidden = !showHistoryControls || isMergeMode
         readClipboardButton.setTitle(" 读取剪贴板", for: .normal)
         mergeToggleButton.isHidden = !showHistoryControls
@@ -309,6 +334,11 @@ final class ClipboardPanelView: UIView {
 
         switch currentTab {
         case .history:
+            guard allowsHistory else {
+                listStack.addArrangedSubview(makeEmptyLabel("当前隐私模式不读取剪贴板或历史记录。\n退出安全输入框或关闭无痕模式后可查看。", theme: theme))
+                setNeedsLayout()
+                return
+            }
             let items = ClipboardStore.items()
             if items.isEmpty {
                 listStack.addArrangedSubview(makeEmptyLabel("暂无剪贴板记录\n点左上角「读取剪贴板」即可导入当前复制内容；\n在系统设置将「从其他 App 粘贴」设为「允许」后可自动免弹窗预览", theme: theme))
@@ -329,6 +359,11 @@ final class ClipboardPanelView: UIView {
             }
 
         case .drafts:
+            guard allowsDrafts else {
+                listStack.addArrangedSubview(makeEmptyLabel("当前隐私模式不读取草稿记录。\n退出安全输入框或关闭无痕模式，并开启「允许完全访问」后可查看。", theme: theme))
+                setNeedsLayout()
+                return
+            }
             let drafts = DraftRecoveryStore.load()
             if drafts.isEmpty {
                 listStack.addArrangedSubview(makeEmptyLabel("🛟 草稿防丢黑匣子目前为空\n打满 18 字以上长回复会自动在本地保存 24 小时（绝不记录密码框与无痕模式，永不上云）", theme: theme))
@@ -409,7 +444,7 @@ final class ClipboardPanelView: UIView {
                 }
                 self.reloadContent()
             } else {
-                self.onInsertText?(item.text)
+                self.insertHistoryText(item.text)
             }
         }
         rowStack.addArrangedSubview(textButton)
@@ -462,14 +497,14 @@ final class ClipboardPanelView: UIView {
 
         if let code = item.extractedCode {
             let otpBtn = makeMiniPill("填入 \(code)", bg: theme.accentFill, fg: theme.accentText) { [weak self] in
-                self?.onInsertText?(code)
+                self?.insertHistoryText(code)
             }
             actionsStack.addArrangedSubview(otpBtn)
         }
 
         if linkReport.hasChanges, let cleanTarget = linkReport.extractedCleanURL ?? (linkReport.cleanedText.isEmpty ? nil : linkReport.cleanedText) {
             let cleanBtn = makeMiniPill("🧼净链", bg: theme.accentFill.withAlphaComponent(0.18), fg: theme.candidateHighlight) { [weak self] in
-                self?.onInsertText?(cleanTarget)
+                self?.insertHistoryText(cleanTarget)
             }
             actionsStack.addArrangedSubview(cleanBtn)
         }
@@ -539,18 +574,19 @@ final class ClipboardPanelView: UIView {
                 bg: theme.accentFill.withAlphaComponent(0.14),
                 fg: theme.candidateHighlight
             ) { [weak self] in
-                self?.onInsertText?(field.value)
+                self?.insertHistoryText(field.value)
             }
             pill.accessibilityLabel = "单独填入\(field.label)：\(field.value)"
             stripStack.addArrangedSubview(pill)
         }
 
         let saveCardPill = makeMiniPill("+存名片", bg: theme.specialKeyFill, fg: theme.keyText) { [weak self] in
+            guard let self, PrivacyGate.enforce(.readClipboardHistory, in: self.privacyContext) else { return }
             if let card = PersonalFillCardStore.buildCardFromRawText(rawText) {
                 PersonalFillCardStore.upsert(card)
-                self?.currentTab = .cards
-                self?.rebuildHeader()
-                self?.reloadContent()
+                self.currentTab = .cards
+                self.rebuildHeader()
+                self.reloadContent()
             }
         }
         stripStack.addArrangedSubview(saveCardPill)
@@ -664,7 +700,8 @@ final class ClipboardPanelView: UIView {
         textBtn.setTitleColor(theme.keyText, for: .normal)
         textBtn.setTitle(record.singleLinePreview, for: .normal)
         textBtn.actionHandler = { [weak self] in
-            self?.onInsertText?(record.text)
+            guard let self, PrivacyGate.enforce(.persistDraft, in: self.privacyContext) else { return }
+            self.onInsertText?(record.text)
         }
         vStack.addArrangedSubview(textBtn)
 
@@ -684,7 +721,8 @@ final class ClipboardPanelView: UIView {
         meta.addArrangedSubview(sp)
 
         let restoreBtn = makeMiniPill("一键捞回", bg: theme.accentFill, fg: theme.accentText) { [weak self] in
-            self?.onInsertText?(record.text)
+            guard let self, PrivacyGate.enforce(.persistDraft, in: self.privacyContext) else { return }
+            self.onInsertText?(record.text)
         }
         let delBtn = makeMiniPill("删", bg: UIColor.systemRed.withAlphaComponent(0.14), fg: .systemRed) { [weak self] in
             DraftRecoveryStore.delete(id: record.id)
@@ -776,7 +814,7 @@ final class ClipboardPanelView: UIView {
         let container = FlowChipsView()
         let maxW = max(140, bounds.width - 36)
         container.configure(tokens: tokens, theme: theme, availableWidth: maxW) { [weak self] chosen in
-            self?.onInsertText?(chosen)
+            self?.insertHistoryText(chosen)
         }
         return container
     }
@@ -869,7 +907,8 @@ final class ClipboardPanelView: UIView {
         }
         container.addArrangedSubview(funButtonsRow)
 
-        if let latest = ClipboardStore.items().first?.text, !latest.isEmpty {
+        if PrivacyGate.allows(.readClipboardHistory, in: privacyContext),
+           let latest = ClipboardStore.items().first?.text, !latest.isEmpty {
             let fmtTitle = UILabel()
             fmtTitle.text = "🛠️ 转换最近剪贴板并上屏"
             fmtTitle.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -893,7 +932,8 @@ final class ClipboardPanelView: UIView {
             ]
             for (title, fn) in transforms {
                 let btn = makeMiniPill(title, bg: theme.specialKeyFill, fg: theme.keyText) { [weak self] in
-                    self?.onInsertText?(fn(latest))
+                    guard let self, PrivacyGate.enforce(.readClipboardHistory, in: self.privacyContext) else { return }
+                    self.onInsertText?(fn(latest))
                 }
                 btn.heightAnchor.constraint(equalToConstant: 32).isActive = true
                 fmtRow.addArrangedSubview(btn)

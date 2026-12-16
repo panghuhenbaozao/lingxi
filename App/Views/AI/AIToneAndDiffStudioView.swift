@@ -364,7 +364,7 @@ struct AIToneAndDiffStudioView: View {
             defer {
                 Task { @MainActor in
                     isGeneratingVariants = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             await withTaskGroup(of: Void.self) { group in
@@ -555,7 +555,7 @@ struct AIToneAndDiffStudioView: View {
             defer {
                 Task { @MainActor in
                     isTuning = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             do {

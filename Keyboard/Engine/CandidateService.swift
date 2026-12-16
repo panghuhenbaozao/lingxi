@@ -9,6 +9,7 @@ struct CandidateRequest: Equatable {
     let contextBeforeCursor: String?
     let settings: LingxiSettings
     let limit: Int
+    let geoContext: GeoLocationContext
 
     init(
         raw: String,
@@ -17,7 +18,8 @@ struct CandidateRequest: Equatable {
         lockedT9Syllables: [String] = [],
         contextBeforeCursor: String? = nil,
         settings: LingxiSettings,
-        limit: Int = 40
+        limit: Int = 40,
+        geoContext: GeoLocationContext? = nil
     ) {
         self.raw = raw
         self.scheme = scheme
@@ -26,6 +28,7 @@ struct CandidateRequest: Equatable {
         self.contextBeforeCursor = contextBeforeCursor
         self.settings = settings
         self.limit = limit
+        self.geoContext = settings.geoLocationBoostEnabled ? (geoContext ?? GeoLocationContext.load()) : GeoLocationContext()
     }
 
     var cacheKey: String {
@@ -38,11 +41,30 @@ struct CandidateRequest: Equatable {
             settings.bigramPredictionEnabled ? "1" : "0",
             settings.traditionalChineseEnabled ? "1" : "0",
             settings.typoCorrectionEnabled ? "1" : "0",
+            settings.smartEnglishCandidate ? "1" : "0",
+            settings.geoLocationBoostEnabled ? "1" : "0",
             settings.fuzzyFallbackEnabled ? "1" : "0",
             String(settings.autoLearnThreshold),
-            "\(f.zhZ)\(f.chC)\(f.shS)\(f.nl)\(f.rl)\(f.fh)\(f.huangWang)\(f.anAng)\(f.enEng)\(f.inIng)"
+            "\(f.zhZ)\(f.chC)\(f.shS)\(f.nl)\(f.rl)\(f.fh)\(f.huangWang)\(f.anAng)\(f.enEng)\(f.inIng)\(f.ianIang)\(f.uanUang)\(f.unOng)\(f.anAi)\(f.unIong)\(f.engOng)"
         ].joined()
-        return "\(scheme.rawValue)|\(flags)|\(limit)|\(locked)|\(ctx)|\(raw)"
+        return "\(scheme.rawValue)|\(flags)|\(limit)|\(locked)|\(ctx)|\(geoContext.candidateCacheSignature)|\(raw)"
+    }
+}
+
+struct CandidateSelection {
+    static func resolve(_ tapped: PinyinCandidate, in candidates: [PinyinCandidate]) -> PinyinCandidate? {
+        candidates.first {
+            $0.word == tapped.word && $0.py == tapped.py && $0.source == tapped.source &&
+                $0.consumed == tapped.consumed && $0.codeHint == tapped.codeHint
+        }
+    }
+}
+
+struct CandidateOrdering {
+    static func prioritize(_ candidates: [PinyinCandidate], with preferred: [PinyinCandidate]) -> [PinyinCandidate] {
+        var seen = Set<String>()
+        let prioritized = preferred.filter { seen.insert($0.word).inserted }
+        return prioritized + candidates.filter { seen.insert($0.word).inserted }
     }
 }
 
@@ -132,6 +154,7 @@ actor CandidateService {
         let token = Perf.begin("candidate.async")
         defer { Perf.end(token) }
 
+        let cancellationCheck = { Task.isCancelled }
         let entry: CacheEntry
         if request.isT9 {
             let res = engine.queryT9(
@@ -139,8 +162,11 @@ actor CandidateService {
                 lockedSyllables: request.lockedT9Syllables,
                 settings: request.settings,
                 contextBeforeCursor: request.contextBeforeCursor,
-                limit: request.limit
+                limit: request.limit,
+                cancellationCheck: cancellationCheck,
+                geoContext: request.geoContext
             )
+            guard !cancellationCheck() else { return nil }
             entry = CacheEntry(
                 tokens: res.tokens,
                 candidates: res.candidates,
@@ -152,8 +178,11 @@ actor CandidateService {
                 raw: request.raw,
                 settings: request.settings,
                 contextBeforeCursor: request.contextBeforeCursor,
-                limit: request.limit
+                limit: request.limit,
+                cancellationCheck: cancellationCheck,
+                geoContext: request.geoContext
             )
+            guard !cancellationCheck() else { return nil }
             entry = CacheEntry(
                 tokens: res.tokens,
                 candidates: res.candidates,

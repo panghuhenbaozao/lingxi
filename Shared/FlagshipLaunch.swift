@@ -79,3 +79,29 @@ enum FlagshipLaunch {
         return request
     }
 }
+
+enum FlagshipLaunchPresentationPolicy {
+    enum Blocker: Hashable, CaseIterable {
+        case assistantSheet
+        case assistantSheetTransition
+        case rootModal
+        case rootModalTransition
+        case presentationTransition
+        case importer
+        case exporter
+        case deletingService
+        case destination
+    }
+
+    static func requestToPresent(
+        pending: FlagshipLaunch.Request?,
+        blockers: Set<Blocker>
+    ) -> FlagshipLaunch.Request? {
+        guard blockers.isEmpty else { return nil }
+        return pending
+    }
+
+    static func shouldClearPending(pendingID: UUID?, presentedID: UUID) -> Bool {
+        pendingID == presentedID
+    }
+}

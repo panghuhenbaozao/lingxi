@@ -373,7 +373,7 @@ struct AITranslationStudioView: View {
                 Task { @MainActor in
                     guard generationGate.accepts(requestID) else { return }
                     isTranslating = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             do {

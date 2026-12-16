@@ -680,7 +680,7 @@ private struct ObsidianNoteDetailSheet: View {
                                 updated.summary = editSummary.trimmingCharacters(in: .whitespacesAndNewlines)
                                 updated.bodyMarkdown = editBody.trimmingCharacters(in: .whitespacesAndNewlines)
                                 updated.source = "user_manual"
-                                AICognitiveMemoryDB.shared.upsertVaultNote(updated)
+                                AICognitiveMemoryDB.shared.upsertVaultNote(updated, replaceSummary: true)
                                 AICognitiveMemoryDB.shared.appendEvolutionLog(
                                     action: "user_teach",
                                     noteTitle: updated.title,

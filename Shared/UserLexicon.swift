@@ -152,8 +152,6 @@ final class UserLexicon {
 
         let wordsBatch = Array(pendingWords.values)
         let bigramsBatch = Array(pendingBigrams.values)
-        pendingWords.removeAll(keepingCapacity: true)
-        pendingBigrams.removeAll(keepingCapacity: true)
 
         var ok = true
         if !wordsBatch.isEmpty {
@@ -216,8 +214,9 @@ final class UserLexicon {
             }
         }
 
-        if ok {
-            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+        if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
+            pendingWords.removeAll(keepingCapacity: true)
+            pendingBigrams.removeAll(keepingCapacity: true)
         } else {
             sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
         }
@@ -716,10 +715,20 @@ final class UserLexicon {
                     merged[delta.next] = (Int(delta.count), delta.lastUsed)
                 }
             }
+            let ranked = merged.map { nextWord, stats in
+                (nextWord: nextWord, stats: stats, effectiveFrequency: Self.decayedFrequency(stats.freq, lastUsed: stats.lastUsed, now: now))
+            }.sorted { lhs, rhs in
+                if lhs.effectiveFrequency != rhs.effectiveFrequency {
+                    return lhs.effectiveFrequency > rhs.effectiveFrequency
+                }
+                if lhs.stats.lastUsed != rhs.stats.lastUsed {
+                    return lhs.stats.lastUsed > rhs.stats.lastUsed
+                }
+                return lhs.nextWord < rhs.nextWord
+            }
             var map: [String: Double] = [:]
-            for (nextWord, stats) in merged.prefix(limit) {
-                let eff = Self.decayedFrequency(stats.freq, lastUsed: stats.lastUsed, now: now)
-                map[nextWord] = min(3.5, 0.8 + log(max(1.0, eff)) * 0.9)
+            for item in ranked.prefix(limit) {
+                map[item.nextWord] = min(3.5, 0.8 + log(max(1.0, item.effectiveFrequency)) * 0.9)
             }
             return map
         }
@@ -806,7 +815,8 @@ final class UserLexicon {
 
     /// 导出用户词库为纯文本 TSV（格式：`拼音<TAB>词条<TAB>频次<TAB>置顶`，对齐 WowType user.tsv）。
     func exportTSV() -> String {
-        let entries = allEntries(limit: 5000)
+        // SQLite LIMIT -1 表示不限制条数；完整导出不能沿用列表展示的数量上限。
+        let entries = allEntries(limit: -1)
         var lines = ["# 灵犀输入法用户词库 (拼音<TAB>词条<TAB>频次<TAB>置顶)"]
         for e in entries {
             let pySpaced = e.py.replacingOccurrences(of: "'", with: " ")

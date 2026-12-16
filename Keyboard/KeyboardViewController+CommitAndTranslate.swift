@@ -20,12 +20,14 @@ extension KeyboardViewController {
         }
 
         var inserted = text
+        var movedCursorForPairing = false
         performEdit {
             if checkPairing && self.settings.autoPairPunctuation {
                 // 1) 光标右侧紧邻即将输入的闭括号时，直接越过不重复插入
                 let nextChar = self.textDocumentProxy.documentContextAfterInput?.first
                 if PairedBracketHelper.shouldSkipCloser(text, nextChar: nextChar) {
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1)
+                    movedCursorForPairing = true
                     inserted = ""
                     return
                 }
@@ -33,6 +35,7 @@ extension KeyboardViewController {
                 if PairedBracketHelper.shouldAutoPlaceCursorInside(text) {
                     self.textDocumentProxy.insertText(text)
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+                    movedCursorForPairing = true
                     inserted = text
                     return
                 }
@@ -40,6 +43,7 @@ extension KeyboardViewController {
                 if let paired = PairedBracketHelper.expandedPair(for: text) {
                     self.textDocumentProxy.insertText(paired)
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+                    movedCursorForPairing = true
                     inserted = paired
                     return
                 }
@@ -69,7 +73,10 @@ extension KeyboardViewController {
             self.textDocumentProxy.insertText(text)
         }
         // 本地同步更新宿主快照，免去下一次敲键跨进程重读 documentContextBeforeInput
-        if hostSnapshot.isValid {
+        if movedCursorForPairing {
+            // 配对插入/越过闭括号会移动光标，整段 inserted 不等于光标前新增的文本。
+            invalidateHostContextSnapshot()
+        } else if hostSnapshot.isValid {
             hostSnapshot.beforeInput = (hostSnapshot.beforeInput ?? "") + inserted
             hostSnapshot.selectedText = nil
         }
@@ -283,6 +290,7 @@ extension KeyboardViewController {
     }
 
     func toggleTranslateMode() {
+        clearUndoBuffer()
         if isTranslateMode {
             cancelLiveTranslation()
             isTranslateMode = false
@@ -726,6 +734,10 @@ extension KeyboardViewController {
     }
 
     func restoreUndoBuffer() {
+        guard activePanel != .ai, aiPromptDraft == nil, !isTranslateMode else {
+            clearUndoBuffer()
+            return
+        }
         guard !isSecureField, !settings.incognitoModeEnabled,
               let undo = undoHistory.popValid(
                   documentBeforeInput: textDocumentProxy.documentContextBeforeInput,

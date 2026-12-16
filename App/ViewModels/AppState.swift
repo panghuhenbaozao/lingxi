@@ -92,7 +92,11 @@ final class AppState: ObservableObject {
     /// 带回的数据显示键盘正在用另一个服务时，询问 App 要不要也切换；不自动切换
     @Published var keyboardServiceSuggestion: KeyboardServiceSuggestion? = nil
     /// 单一弹窗路由，杜绝多个 `.sheet(isPresented:)` 互相覆盖或吞掉弹窗
-    @Published var activeModalSheet: AppModalSheet? = nil
+    @Published var activeModalSheet: AppModalSheet? = nil {
+        didSet {
+            if activeModalSheet != nil { flagshipLaunchBlockedByRootModal = true }
+        }
+    }
 
     var showKeyboardDataImport: Bool {
         get { activeModalSheet == .keyboardDataImport }
@@ -162,6 +166,19 @@ final class AppState: ObservableObject {
     @Published var revealAIServices: Bool = false
     /// 外部明确请求的一次性任务，不在进程间保存模型结果。
     @Published var flagshipLaunch: FlagshipLaunch.Request?
+    @Published private(set) var flagshipLaunchRetryToken = 0
+    @Published private(set) var flagshipLaunchBlockedByRootModal = false
+
+    func clearFlagshipLaunch(ifID id: UUID) {
+        guard FlagshipLaunchPresentationPolicy.shouldClearPending(pendingID: flagshipLaunch?.id, presentedID: id) else { return }
+        flagshipLaunch = nil
+    }
+
+    func notifyRootModalDidDismiss() {
+        flagshipLaunchBlockedByRootModal = false
+        flagshipLaunchRetryToken += 1
+    }
+
     /// 各服务最近一次测试结果（只在 App 内保存）
     @Published var aiServiceHealth: [String: AIServiceHealthRecord] = AIServiceHealthStore.load()
 
@@ -416,6 +433,11 @@ final class AppState: ObservableObject {
         let snapshot = AIUsageLedgerStore.snapshot()
         aiUsage = snapshot
         aiUsageLedger = snapshot.entries
+    }
+
+    func refreshAfterAIRequest() {
+        reloadAIUsage()
+        habitProfile = TypingHabitTracker.shared.currentProfile()
     }
 
     /// 响应键盘扩展发出的 Darwin 跨进程变更通知或切 Tab 时静默拉平 App 与键盘的外观/设置/字数状态，绝不反向覆盖写盘。
@@ -1205,11 +1227,14 @@ final class AppState: ObservableObject {
         summary: String,
         bodyMarkdown: String,
         tags: [String],
-        isPinned: Bool = true
+        isPinned: Bool = true,
+        slug: String? = nil,
+        requiredMemoryID: String? = nil
     ) {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
         let note = ObsidianVaultNote(
+            slug: slug,
             title: cleanTitle,
             folder: folder,
             summary: summary.isEmpty ? String(bodyMarkdown.prefix(50)) : summary,
@@ -1219,7 +1244,7 @@ final class AppState: ObservableObject {
             source: "user_manual",
             isPinned: isPinned
         )
-        AICognitiveMemoryDB.shared.upsertVaultNote(note)
+        AICognitiveMemoryDB.shared.upsertVaultNote(note, requiredMemoryID: requiredMemoryID)
         AICognitiveMemoryDB.shared.appendEvolutionLog(
             action: "user_teach",
             noteTitle: cleanTitle,
@@ -1390,7 +1415,9 @@ final class AppState: ObservableObject {
             summary: clean,
             bodyMarkdown: "\(clean)\n\n相关节点：[[AI 个人记忆总览]]\n#\(category) #手动录入",
             tags: [category, "手动录入"],
-            isPinned: true
+            isPinned: true,
+            slug: AICognitiveMemoryDB.manualMemoryVaultSlug(for: fact.id),
+            requiredMemoryID: fact.id
         )
     }
 

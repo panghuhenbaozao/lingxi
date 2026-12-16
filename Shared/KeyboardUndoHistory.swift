@@ -141,6 +141,11 @@ struct KeyboardUndoHistory: Equatable {
         return entry
     }
 
+    mutating func clearForExternalDocumentChange() {
+        entries.removeAll(keepingCapacity: true)
+        wasLastPopRejected = false
+    }
+
     /// 清空历史。返回是否真的有内容被清掉（供调用方决定要不要停定时器、刷新工具栏）。
     @discardableResult
     mutating func removeAll() -> Bool {

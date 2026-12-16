@@ -50,6 +50,47 @@ final class Lingxi80BreakthroughTests: XCTestCase {
         ).isEmpty)
     }
 
+    func testAmbientRecallDefersCardLoadingUntilPersonalFillIntent() {
+        let card = PersonalFillCard(
+            title: "公司开票",
+            kind: .invoice,
+            fields: [.init(label: "税号", value: "TEST-TAX-ID")]
+        )
+        var reads = 0
+        func loadCards() -> [PersonalFillCard] {
+            reads += 1
+            return [card]
+        }
+
+        _ = AmbientContextRecallEngine.recallForBeforeCursor(
+            "明天上午开会", cards: loadCards(), isIncognito: false, isSecureField: false
+        )
+        XCTAssertEqual(reads, 0)
+
+        let hits = AmbientContextRecallEngine.recallForBeforeCursor(
+            "公司税号：", cards: loadCards(), isIncognito: false, isSecureField: false
+        )
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(hits.first?.text, "TEST-TAX-ID")
+    }
+
+    func testAmbientRecallPrivacyGuardsDoNotLoadCards() {
+        var reads = 0
+        func loadCards() -> [PersonalFillCard] {
+            reads += 1
+            return []
+        }
+
+        _ = AmbientContextRecallEngine.recallForBeforeCursor(
+            "我地址是", cards: loadCards(), isIncognito: true, isSecureField: false
+        )
+        _ = AmbientContextRecallEngine.recallForBeforeCursor(
+            "我地址是", cards: loadCards(), isIncognito: false, isSecureField: true
+        )
+
+        XCTAssertEqual(reads, 0)
+    }
+
     func testStealthNoteAndInlineToneMacrosDetectProperly() throws {
         let notePrefix = try XCTUnwrap(InlineAICommandDetector.detect(in: "/note 下周把反向键盘上线 #产品"))
         XCTAssertEqual(notePrefix.offlineMacro, .stealthNote)

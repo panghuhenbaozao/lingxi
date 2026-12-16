@@ -51,6 +51,39 @@ final class PersonalUnderstandingTests: PrivacyIsolatedTestCase {
         XCTAssertEqual(try Data(contentsOf: fileURL), data, file: file, line: line)
     }
 
+    func testInlineDraftPolicyTracksContentAndExpiryChangesSeparatelyFromSavedProfile() {
+        let expiry = now.addingTimeInterval(86_400)
+        let baseline = item(id: "draft", expiry: expiry)
+        XCTAssertFalse(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: baseline, baseline: baseline, expiryEnabled: true, expiryDate: expiry
+        ))
+
+        var edited = baseline
+        edited.content = "已修改但尚未加入档案"
+        XCTAssertTrue(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: edited, baseline: baseline, expiryEnabled: true, expiryDate: expiry
+        ))
+        XCTAssertTrue(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: baseline, baseline: baseline, expiryEnabled: false, expiryDate: expiry
+        ))
+        XCTAssertTrue(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: baseline, baseline: baseline, expiryEnabled: true, expiryDate: expiry.addingTimeInterval(1)
+        ))
+        XCTAssertTrue(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: baseline, baseline: nil, expiryEnabled: false, expiryDate: now
+        ))
+        XCTAssertFalse(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: nil, baseline: nil, expiryEnabled: false, expiryDate: now
+        ))
+        let blank = PersonalMemoryItem(kind: .preference, title: "", content: "", source: "手动录入")
+        XCTAssertFalse(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: blank, baseline: blank, expiryEnabled: false, expiryDate: now.addingTimeInterval(1)
+        ))
+        XCTAssertTrue(PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: blank, baseline: blank, expiryEnabled: true, expiryDate: expiry
+        ))
+    }
+
     func testContractDefaultsAndKindIdentity() throws {
         let defaults = PersonalUnderstandingProfile()
         XCTAssertEqual(defaults.schemaVersion, 1)

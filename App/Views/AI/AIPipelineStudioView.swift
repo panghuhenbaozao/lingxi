@@ -382,7 +382,7 @@ struct PipelineRunnerSheet: View {
                 Task { @MainActor in
                     isRunning = false
                     currentStepIndex = nil
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             for (idx, step) in pipeline.steps.enumerated() {

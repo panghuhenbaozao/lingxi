@@ -41,6 +41,22 @@ struct PersonalMemoryItem: Codable, Identifiable, Equatable {
     }
 }
 
+/// Tracks unsaved inline edits independently from the profile-wide save snapshot.
+enum PersonalUnderstandingDraftPolicy {
+    static func hasChanges(
+        draft: PersonalMemoryItem?,
+        baseline: PersonalMemoryItem?,
+        expiryEnabled: Bool,
+        expiryDate: Date
+    ) -> Bool {
+        guard let draft else { return false }
+        guard let baseline else { return true }
+        guard draft == baseline else { return true }
+        guard expiryEnabled == (baseline.expiresAt != nil) else { return true }
+        return expiryEnabled && expiryDate != baseline.expiresAt
+    }
+}
+
 struct PersonalUnderstandingProfile: Codable, Equatable {
     var schemaVersion: Int = 1
     var preferredName: String = ""

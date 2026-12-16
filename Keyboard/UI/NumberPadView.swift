@@ -66,6 +66,7 @@ final class NumberPadView: UIView {
         returnTitle: String = "换行",
         packQuickTokens: [String] = []
     ) {
+        resetTransientTimers()
         self.theme = theme
         self.isChineseMode = isChineseMode
         self.returnTitle = returnTitle

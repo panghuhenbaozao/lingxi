@@ -53,6 +53,12 @@ struct GeoLocationContext: Codable, Equatable {
         !city.isEmpty || !district.isEmpty || !pois.isEmpty
     }
 
+    var candidateCacheSignature: String {
+        pois.map {
+            "\($0.word)\u{1F}\($0.pinyin)\u{1F}\($0.abbr)\u{1F}\($0.t9Abbr)\u{1F}\($0.boostScore)"
+        }.joined(separator: "\u{1E}")
+    }
+
     /// 去除「市/自治州/地区」后缀的口语简称（如「临沂市」->「临沂」）
     var shortCityName: String {
         Self.stripSuffix(city, suffixes: ["特别行政区", "自治州", "地区", "市", "盟"])

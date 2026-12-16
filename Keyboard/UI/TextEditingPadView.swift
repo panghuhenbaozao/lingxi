@@ -1,7 +1,7 @@
 import UIKit
 
 /// 专业文本编辑台 v2（借鉴 FlorisBoard / HeliBoard / WeType 精华）：
-/// - 4 行 16 键桌面级控制：精准 4 向光标、行首/行尾、撤销、按词删、隐私安全粘贴/复制/剪切；
+/// - 4 行 16 键桌面级控制：逐字/16 字符光标移动、行首/行尾、撤销、按词删、隐私安全粘贴/复制/剪切；
 /// - 零联网文本工坊行：离线文案体检排版（修重复字+标点+盘古空格）、一键隐私脱敏、OpenCC 繁⇄简互转、一键去乱空行。
 final class TextEditingPadView: UIView {
     enum EditAction {
@@ -68,10 +68,10 @@ final class TextEditingPadView: UIView {
         bodyStack.spacing = 6
         addSubview(bodyStack)
 
-        // 第 1 行：行首/上移/行尾/退格
+        // 第 1 行：行首/向前 16 字符/行尾/退格
         bodyStack.addArrangedSubview(makeRow([
             ("行首 ⇤", .lineStart),
-            ("↑ 上移", .moveUp),
+            ("← 16字", .moveUp),
             ("行尾 ⇥", .lineEnd),
             ("⌫ 删除", .deleteBackward),
         ], smartStyle: false))
@@ -79,7 +79,7 @@ final class TextEditingPadView: UIView {
         // 第 2 行：核心方向 + 撤销
         bodyStack.addArrangedSubview(makeRow([
             ("← 左移", .moveLeft),
-            ("↓ 下移", .moveDown),
+            ("16字 →", .moveDown),
             ("右移 →", .moveRight),
             ("↶ 撤销", .undo),
         ], smartStyle: false))
@@ -109,6 +109,14 @@ final class TextEditingPadView: UIView {
         for (title, act) in items {
             let btn = ActionClosureButton(type: .system)
             btn.setTitle(title, for: .normal)
+            switch act {
+            case .moveUp:
+                btn.accessibilityLabel = "光标向文本开头移动16个字符"
+            case .moveDown:
+                btn.accessibilityLabel = "光标向文本末尾移动16个字符"
+            default:
+                break
+            }
             btn.titleLabel?.font = .systemFont(ofSize: smartStyle ? 12.5 : 13, weight: .semibold)
             btn.titleLabel?.adjustsFontSizeToFitWidth = true
             btn.titleLabel?.minimumScaleFactor = 0.78

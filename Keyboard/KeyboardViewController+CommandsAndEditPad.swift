@@ -16,8 +16,7 @@ extension KeyboardViewController {
                 refreshUI()
             }
         case .paste:
-            let pasted = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess)
-                ?? ClipboardStore.items().first?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pasted = readClipboardTextForPaste()
             if let pasted, !pasted.isEmpty {
                 commitRawIfNeeded()
                 insertFinalText(pasted, checkPairing: false)
@@ -36,12 +35,14 @@ extension KeyboardViewController {
         case .cursorLeft:
             commitRawIfNeeded()
             KeyboardVibrator.shared.spaceTick()
+            clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1) }
             invalidateHostContextSnapshot()
             refreshToolbar()
         case .cursorRight:
             commitRawIfNeeded()
             KeyboardVibrator.shared.spaceTick()
+            clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1) }
             invalidateHostContextSnapshot()
             refreshToolbar()
@@ -130,41 +131,66 @@ extension KeyboardViewController {
         feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
         switch action {
         case .moveLeft:
+            clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1) }
         case .moveRight:
+            clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1) }
         case .moveUp:
+            clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -16) }
         case .moveDown:
+            clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 16) }
         case .lineStart:
             let before = textDocumentProxy.documentContextBeforeInput ?? ""
             let rev = before.reversed()
             let dist = rev.firstIndex(of: "\n").map { rev.distance(from: rev.startIndex, to: $0) } ?? before.count
-            if dist > 0 { performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -dist) } }
+            if dist > 0 {
+                clearUndoBuffer()
+                performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -dist) }
+            }
         case .lineEnd:
             let after = textDocumentProxy.documentContextAfterInput ?? ""
             let dist = after.firstIndex(of: "\n").map { after.distance(from: after.startIndex, to: $0) } ?? after.count
-            if dist > 0 { performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: dist) } }
-        case .copy:
-            if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
-                if hasFullAccess { UIPasteboard.general.string = sel }
-                if !isSecureField {
-                    _ = ClipboardStore.record(sel, changeCount: hasFullAccess ? UIPasteboard.general.changeCount : nil)
-                }
+            if dist > 0 {
+                clearUndoBuffer()
+                performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: dist) }
             }
-        case .cut:
+        case .copy, .cut:
             if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
-                if hasFullAccess { UIPasteboard.general.string = sel }
-                if !isSecureField {
-                    _ = ClipboardStore.record(sel, changeCount: hasFullAccess ? UIPasteboard.general.changeCount : nil)
+                var changeCount: Int?
+                let isCut: Bool
+                if case .cut = action {
+                    isCut = true
+                } else {
+                    isCut = false
                 }
-                setUndoBuffer(text: sel, title: "恢复剪切内容", deletedCount: sel.count)
-                performEdit { self.textDocumentProxy.deleteBackward() }
+                let decision = ClipboardWriteCoordinator.perform(
+                    isCut: isCut,
+                    context: PrivacyContext(
+                        isFullAccess: hasFullAccess,
+                        isIncognito: settings.incognitoModeEnabled,
+                        isSecureField: isSecureField
+                    ),
+                    writeClipboard: {
+                        UIPasteboard.general.string = sel
+                        changeCount = UIPasteboard.general.changeCount
+                    },
+                    recordHistory: {
+                        _ = ClipboardStore.record(sel, changeCount: changeCount)
+                    },
+                    deleteSelection: {
+                        self.setUndoBuffer(text: sel, title: "恢复剪切内容", deletedCount: sel.count)
+                        self.performEdit { self.textDocumentProxy.deleteBackward() }
+                    }
+                )
+                if case .denied(let reason) = decision {
+                    toolbarView.showTransientNotice(PrivacyGate.message(for: reason))
+                }
             }
         case .paste:
-            let safePaste = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess)
-                ?? ClipboardStore.items().first?.text
+            let safePaste = readClipboardTextForPaste()
             if let txt = safePaste, !txt.isEmpty {
                 insertDirectlyIntoHost(txt)
             }
@@ -206,7 +232,7 @@ extension KeyboardViewController {
                         self.textDocumentProxy.insertText(formatted)
                     }
                 }
-            } else if let clip = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) ?? ClipboardStore.items().first?.text, !clip.isEmpty {
+            } else if let clip = readClipboardTextForPaste(), !clip.isEmpty {
                 insertDirectlyIntoHost(TextFormatterToolbox.collapseBlankLines(clip))
             }
         }

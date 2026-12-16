@@ -8,6 +8,8 @@ struct HomeTestView: View {
 
     @State private var sandboxText = ""
     @State private var clearedText: String?
+    @State private var pendingSample: String?
+    @State private var showSampleChoice = false
     @State private var showGuide = false
     @State private var signingProfile: ProvisioningProfileInfo?
     @FocusState private var isTestingFocused: Bool
@@ -26,7 +28,7 @@ struct HomeTestView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: Design.Spacing.xl) {
+                LazyVStack(alignment: .leading, spacing: Design.Spacing.xl) {
                     if appState.isSettingsReadOnlySafeMode {
                         settingsSafeModeBanner
                     } else if let profile = signingProfile,
@@ -68,6 +70,17 @@ struct HomeTestView: View {
                 }
             }
             .sheet(isPresented: $showGuide) { OnboardingGuideView() }
+            .confirmationDialog("示例会替换或追加到当前试打内容", isPresented: $showSampleChoice,
+                               titleVisibility: .visible, presenting: pendingSample) { sample in
+                Button("替换当前内容") { applySample(sample, appending: false) }
+                Button("追加示例") { applySample(sample, appending: true) }
+                Button("取消", role: .cancel) { pendingSample = nil }
+            } message: { _ in
+                Text("替换后可以撤销；也可以把示例接在现有内容后面。")
+            }
+            .onChange(of: showSampleChoice) { showing in
+                if !showing { pendingSample = nil }
+            }
             .onAppear {
                 appState.reloadSharedThemeAndSettingsIfNeeded()
                 let profile = AppGroup.currentProvisioningProfile()
@@ -241,13 +254,17 @@ struct HomeTestView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(Color(Design.Palette.muted))
                     }
-                    HStack(spacing: 8) {
-                        LXTag(text: "回复", icon: "arrowshape.turn.up.left")
-                        LXTag(text: "润色", icon: "pencil")
-                        LXTag(text: "翻译", icon: "character.bubble")
-                        LXTag(text: "整理", icon: "list.bullet")
-                        LXTag(text: "代码", icon: "chevron.forward.2")
-                        LXTag(text: "分析", icon: "chart.bar.xaxis")
+                    LXFlowLayout(spacing: 8, lineSpacing: 8) {
+                        ForEach([
+                            ("回复", "arrowshape.turn.up.left"),
+                            ("润色", "pencil"),
+                            ("翻译", "character.bubble"),
+                            ("整理", "list.bullet"),
+                            ("代码", "chevron.forward.2"),
+                            ("分析", "chart.bar.xaxis")
+                        ], id: \.0) { title, icon in
+                            LXTag(text: title, icon: icon)
+                        }
                     }
                 }
             }
@@ -280,17 +297,18 @@ struct HomeTestView: View {
                     Spacer(minLength: 8)
                     if !sandboxText.isEmpty {
                         Button("清空") {
-                            clearedText = sandboxText
-                            sandboxText = ""
+                            replaceSandboxText("", preserving: sandboxText)
                         }
-                        .frame(minHeight: 44)
+                        .frame(minHeight: Design.HitTarget.minimum)
                         .accessibilityLabel("清空试打内容，可撤销")
-                    } else if let previous = clearedText {
-                        Button("撤销清空") {
+                    }
+                    if let previous = clearedText {
+                        Button("撤销") {
                             sandboxText = previous
                             clearedText = nil
                         }
-                        .frame(minHeight: 44)
+                        .frame(minHeight: Design.HitTarget.minimum)
+                        .accessibilityLabel("撤销上次清空或示例替换")
                     }
                     if isTestingFocused {
                         Button {
@@ -303,7 +321,10 @@ struct HomeTestView: View {
                     }
                 }
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: $sandboxText)
+                    TextEditor(text: Binding(
+                        get: { sandboxText },
+                        set: { sandboxText = $0; clearedText = nil }
+                    ))
                         .focused($isTestingFocused)
                         .scrollContentBackground(.hidden)
                         .font(.body)
@@ -329,25 +350,30 @@ struct HomeTestView: View {
                         .font(.footnote)
                         .foregroundStyle(Color(Design.Palette.stone))
                         .fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach([
-                                ("中英混输", "今天下班去 Apple Store 看看 MacBook，顺便喝杯咖啡"),
-                                ("AI 润色试炼", "老板这个方案我明天发你一下哈"),
-                                ("中译英例句", "麻烦帮我把这份报价单发到我邮箱，谢谢！"),
-                                ("标点与数字", "2026年Q4预算：￥12,800（含税）")
-                            ], id: \.0) { label, sample in
-                                Button(label) {
-                                    sandboxText = sample
+                    LXFlowLayout(spacing: 8, lineSpacing: 8) {
+                        ForEach([
+                            ("中英混输", "今天下班去 Apple Store 看看 MacBook，顺便喝杯咖啡"),
+                            ("AI 润色试炼", "老板这个方案我明天发你一下哈"),
+                            ("中译英例句", "麻烦帮我把这份报价单发到我邮箱，谢谢！"),
+                            ("标点与数字", "2026年Q4预算：￥12,800（含税）")
+                        ], id: \.0) { label, sample in
+                            Button(label) {
+                                if sandboxText.isEmpty {
+                                    replaceSandboxText(sample)
                                     isTestingFocused = true
+                                } else {
+                                    pendingSample = sample
+                                    showSampleChoice = true
                                 }
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color(Design.Palette.accent))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color(Design.Palette.accentSoft), in: Capsule())
-                                .buttonStyle(.plain)
                             }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color(Design.Palette.accent))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color(Design.Palette.accentSoft), in: Capsule())
+                            .frame(minHeight: Design.HitTarget.minimum)
+                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -421,6 +447,18 @@ struct HomeTestView: View {
                     .font(.footnote.weight(.medium))
             }
         }
+    }
+
+    private func replaceSandboxText(_ text: String, preserving previous: String? = nil) {
+        clearedText = previous?.isEmpty == false ? previous : nil
+        sandboxText = text
+    }
+
+    private func applySample(_ sample: String, appending: Bool) {
+        let text = appending && !sandboxText.isEmpty ? sandboxText + "\n" + sample : sample
+        replaceSandboxText(text, preserving: sandboxText)
+        pendingSample = nil
+        isTestingFocused = true
     }
 
     private func selectTab(_ index: Int) {

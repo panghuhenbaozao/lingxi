@@ -29,6 +29,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     var candidateService: CandidateService?
     var candidateComputeTask: Task<Void, Never>?
     var candidateGeneration: UInt64 = 0
+    var glideCandidatePriority: (generation: UInt64, candidates: [PinyinCandidate])?
     let feedback = FeedbackManager()
     let pasteMonitor = PasteboardMonitor()
     /// 懒加载选词轻声播报器（仅在用户开启「长辈选词播报」时实例化，零常驻内存）
@@ -64,6 +65,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     private var themeDarwinObserver: AppGroupNotifications.Observer?
     private var settingsDarwinObserver: AppGroupNotifications.Observer?
     private var aiConfigDarwinObserver: AppGroupNotifications.Observer?
+    private var cognitiveMemoryDarwinObserver: AppGroupNotifications.Observer?
+    private var ambientVaultObserver: NSObjectProtocol?
     private var heightConstraint: NSLayoutConstraint?
     /// 顶部常驻实时输入坞高度约束（实时翻译 88pt / AI 打字框 50pt / 平时 0pt，绝不被候选词遮挡）
     private var liveDockHeightConstraint: NSLayoutConstraint?
@@ -309,7 +312,12 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     lazy var translateClient = AIClient(timeout: 20)
 
     // AI 自由提问本地草稿模式（避免键盘内置 TextField 抢占宿主 FirstResponder）
-    var aiPromptDraft: String?
+    var aiPromptDraft: String? {
+        didSet {
+            if aiPromptDraft?.isEmpty != false { aiPromptDraftContainsClipboard = false }
+        }
+    }
+    var aiPromptDraftContainsClipboard = false
 
     var lastSelectionUndo: SelectionUndoRecord? {
         get { composition.lastSelectionUndo }
@@ -363,6 +371,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         translateDebounceWorkItem?.cancel()
         translateTask?.cancel()
         candidateComputeTask?.cancel()
+        if let ambientVaultObserver {
+            NotificationCenter.default.removeObserver(ambientVaultObserver)
+        }
         if isObservingPhotoLibrary {
             PHPhotoLibrary.shared().unregisterChangeObserver(self)
         }
@@ -387,6 +398,13 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         setupHierarchy()
         wireCallbacks()
         registerSharedContainerObservers()
+        ambientVaultObserver = NotificationCenter.default.addObserver(
+            forName: AmbientContextRecallEngine.vaultBriefsDidRefresh,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshSuggestionsAfterVaultRefresh()
+        }
         applyThemeAndSettings()
         preloadEngine()
     }
@@ -409,6 +427,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             if self.activePanel == .ai {
                 self.aiPanel.refreshAfterConfigChange(hasFullAccess: self.hasFullAccess)
             }
+        }
+        cognitiveMemoryDarwinObserver = AppGroupNotifications.Observer(name: AppGroupNotifications.cognitiveMemoryChanged) { [weak self] in
+            AmbientContextRecallEngine.invalidateCache()
+            self?.refreshSuggestionsAfterVaultRefresh()
         }
     }
 
@@ -759,13 +781,25 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
+        // 宿主可能在组合输入期间移动光标或插入文本；记录刷新前的上文，
+        // 让仍在运行的异步候选结果不会继续使用旧语境。
+        let previousContextBefore = hostSnapshot.isValid ? hostSnapshot.beforeInput : nil
         refreshHostContextSnapshot(includeSelection: rawComposing.isEmpty && englishComposing.isEmpty)
+        refreshClipboardPrivacyState()
+        let composingContextChanged = (!rawComposing.isEmpty || !englishComposing.isEmpty) &&
+            previousContextBefore != hostSnapshot.beforeInput
         let now = CACurrentMediaTime()
         let fieldSig = currentHostFieldSignature
         let hostFieldChanged = !lastHostFieldSignature.isEmpty && lastHostFieldSignature != fieldSig
         lastHostFieldSignature = fieldSig
-
         let sinceInternalEdit = now - lastInternalEditTime
+        if hostFieldChanged || sinceInternalEdit >= InputStabilityGuard.internalEditEchoWindow {
+            let hadUndo = undoHistory.current != nil
+            undoHistory.clearForExternalDocumentChange()
+            undoHideTimer?.invalidate()
+            undoHideTimer = nil
+            if hadUndo { refreshToolbar() }
+        }
         let sinceKeystroke = now - lastUserKeystrokeTime
         let sinceReturn = now - lastReturnTapTime
 
@@ -814,7 +848,15 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     currentCandidates = []
                     refreshToolbar()
                 }
-                if InputStabilityGuard.shouldRefreshIdleSuggestionsOnTextDidChange(
+                if composingContextChanged && !hostFieldChanged &&
+                    sinceInternalEdit >= InputStabilityGuard.internalEditEchoWindow {
+                    if !rawComposing.isEmpty {
+                        // 上文变化会影响二元词频及结构化消歧，必须推进候选代际。
+                        recomputeCandidates()
+                    } else {
+                        recomputeEnglishSuggestions()
+                    }
+                } else if InputStabilityGuard.shouldRefreshIdleSuggestionsOnTextDidChange(
                     hasRawComposing: !rawComposing.isEmpty,
                     hasEnglishComposing: !englishComposing.isEmpty,
                     hostFieldChanged: hostFieldChanged,
@@ -960,7 +1002,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         let bgChanged = newBgStamp != customBackgroundStamp
         let darkNow = isDarkInterface
         let darkMismatch = (newTheme.appearanceMode == .followSystem && darkNow != lastResolvedDarkAppearance)
-        if newSettings != settings || newTheme != themeCustomization || bgChanged || darkMismatch {
+        let settingsChanged = newSettings != settings
+        if settingsChanged || newTheme != themeCustomization || bgChanged || darkMismatch {
             let schemeOrLayoutChanged = newSettings.inputScheme != settings.inputScheme || newSettings.layoutMode != settings.layoutMode
             settings = newSettings
             themeCustomization = newTheme
@@ -977,6 +1020,13 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             toolbarHeightConstraint?.constant = effectiveToolbarHeight
             updatePreferredHeight()
             applyThemeAndSettings()
+            if settingsChanged {
+                if !rawComposing.isEmpty {
+                    recomputeCandidates()
+                } else if englishComposing.isEmpty {
+                    updateIdleSuggestions()
+                }
+            }
         }
     }
 
@@ -1185,11 +1235,47 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         return .hidden
     }
 
-    private func readLatestClipboardForDock() -> String? {
-        if let sys = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) {
-            return sys
+    var clipboardPrivacyContext: PrivacyContext {
+        PrivacyContext(
+            isFullAccess: hasFullAccess,
+            isIncognito: settings.incognitoModeEnabled,
+            isSecureField: isSecureField
+        )
+    }
+
+    func refreshClipboardPrivacyState() {
+        if aiPromptDraftContainsClipboard,
+           !PrivacyGate.allows(.readClipboardHistory, in: clipboardPrivacyContext) {
+            aiPromptDraft = ""
+            clearAllComposing(clearMarkedInHost: false)
         }
-        return ClipboardStore.items().first?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if panelRegistry.isCreated(.aiPanel) {
+            aiPanel.refreshClipboardPrivacyContext()
+        }
+        if panelRegistry.isCreated(.clipboardPanel) {
+            clipboardPanel.refreshPrivacyContext()
+        }
+    }
+
+    private func refreshSuggestionsAfterVaultRefresh() {
+        guard viewIfLoaded?.window != nil,
+              !settings.incognitoModeEnabled,
+              !isSecureField,
+              aiPromptDraft == nil,
+              !isTranslateMode else { return }
+        if !rawComposing.isEmpty {
+            recomputeCandidates()
+        } else if englishComposing.isEmpty {
+            updateIdleSuggestions()
+        }
+    }
+
+    func readClipboardTextForPaste() -> String? {
+        ClipboardHistoryPastePolicy.text(
+            context: clipboardPrivacyContext,
+            systemText: { ConcealedPasteboard.readNonSensitiveString(hasFullAccess: self.hasFullAccess) },
+            historyText: { ClipboardStore.items().first?.text }
+        )
     }
 
     // MARK: - 事件绑定
@@ -1238,7 +1324,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     self.refreshToolbar()
                 }
             case .pasteIntoTranslate:
-                if let clip = self.readLatestClipboardForDock(), !clip.isEmpty {
+                if let clip = self.readClipboardTextForPaste(), !clip.isEmpty {
                     self.clearAllComposing()
                     self.translateSourceBuffer = clip
                     self.triggerTranslation(immediately: true)
@@ -1271,9 +1357,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     self.openURLFromExtension(url) { _ in }
                 }
             case .pasteIntoAIDraft:
-                if let clip = self.readLatestClipboardForDock(), !clip.isEmpty {
+                if let clip = self.readClipboardTextForPaste(), !clip.isEmpty {
                     let existing = self.aiPromptDraft ?? ""
                     self.aiPromptDraft = existing.isEmpty ? clip : (existing + " " + clip)
+                    self.aiPromptDraftContainsClipboard = true
                     self.refreshUI()
                 }
             case .clearAIDraft:
@@ -1285,6 +1372,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             case .returnToAIPanel:
                 self.commitRawIfNeeded()
                 let draft = self.aiPromptDraft ?? ""
+                let draftContainsClipboard = self.aiPromptDraftContainsClipboard
                 self.aiPromptDraft = nil
                 self.switchToPanel(.ai)
                 self.aiPanel.prepare(
@@ -1293,7 +1381,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     beforeCursor: self.hostSnapshot.beforeInput ?? "",
                     clipboardText: nil,
                     preferredAction: nil,
-                    preservedDraft: draft
+                    preservedDraft: draft,
+                    preservedDraftContainsClipboard: draftContainsClipboard
                 )
             }
         }

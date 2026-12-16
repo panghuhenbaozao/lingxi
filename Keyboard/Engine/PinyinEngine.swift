@@ -130,7 +130,7 @@ final class PinyinEngine {
         sqlite3_prepare_v2(handle, "SELECT word, py FROM chaizi WHERE code = ? ORDER BY weight DESC LIMIT ?", -1, &chaiziExactStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT word, py FROM chaizi WHERE code > ? AND code < ? ORDER BY length(code) ASC, weight DESC LIMIT ?", -1, &chaiziPrefixStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT word, py FROM strokes WHERE code = ? ORDER BY weight DESC LIMIT ?", -1, &strokeExactStmt, nil)
-        sqlite3_prepare_v2(handle, "SELECT word, py FROM strokes WHERE code > ? AND code < ? ORDER BY length(code) ASC, weight DESC LIMIT ?", -1, &strokePrefixStmt, nil)
+        sqlite3_prepare_v2(handle, "SELECT word, py FROM strokes WHERE code > ? AND code < ? GROUP BY word, py ORDER BY MIN(length(code)) ASC, MAX(weight) DESC, word ASC LIMIT ?", -1, &strokePrefixStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT py_flat, py, word, lp FROM glide_dict WHERE first_c = ? AND last_c = ? ORDER BY lp DESC LIMIT 56", -1, &glideZhStmt, nil)
     }
 
@@ -163,18 +163,28 @@ final class PinyinEngine {
         raw: String,
         settings: LingxiSettings,
         contextBeforeCursor: String? = nil,
-        limit: Int = 128
+        limit: Int = 128,
+        cancellationCheck: () -> Bool = { false },
+        geoContext: GeoLocationContext? = nil
     ) -> (tokens: [PinyinToken], candidates: [PinyinCandidate], correctedHint: String?) {
         engineLock.lock()
         defer { engineLock.unlock() }
+        guard !cancellationCheck() else { return ([], [], nil) }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], [], nil) }
         let lower = trimmed.lowercased()
+        let geoSnapshot = settings.geoLocationBoostEnabled ? (geoContext ?? GeoLocationContext.load()) : GeoLocationContext()
 
         // 0. 中英数混输直出（含内嵌数字如 mingtian3dianjian -> 明天3点见，或含非法拼音段的常见英文缩写如 fayigepdfgeiwo -> 发一个PDF给我）
         let effectiveScheme: InputScheme = settings.inputScheme.isWubi ? .quanpin : settings.inputScheme
         if effectiveScheme == .quanpin && !lower.hasPrefix("v") && lower.count >= 3 && lower.contains(where: \.isNumber),
-           let mixed = attemptMixedChineseDigitEnglishDecode(raw: trimmed, settings: settings, contextBeforeCursor: contextBeforeCursor) {
+           let mixed = attemptMixedChineseDigitEnglishDecode(
+                raw: trimmed,
+                settings: settings,
+                contextBeforeCursor: contextBeforeCursor,
+                cancellationCheck: cancellationCheck
+           ) {
+            guard !cancellationCheck() else { return ([], [], nil) }
             return (mixed.tokens, mixed.candidates, nil)
         }
 
@@ -182,6 +192,7 @@ final class PinyinEngine {
             ? contextBonusMap(from: contextBeforeCursor, userLearning: settings.userLearningEnabled)
             : [:]
         let segs = segmenter.segmentations(raw: trimmed, scheme: effectiveScheme)
+        guard !cancellationCheck() else { return ([], [], nil) }
         // 单音节放宽至 420（100% 覆盖规范字+生僻字），多音节长输入放宽至 260（确保打很多字时首音节单字仍完整保留 140+ 字不截断！）
         let isSingleSyllableQuery = segs.contains { $0.count == 1 }
         let effectiveLimit: Int
@@ -196,8 +207,10 @@ final class PinyinEngine {
             settings: settings,
             contextMap: ctxMap,
             rawContext: contextBeforeCursor,
-            limit: effectiveLimit
+            limit: effectiveLimit,
+            cancellationCheck: cancellationCheck
         )
+        guard !cancellationCheck() else { return ([], [], nil) }
 
         let hasInvalid = bestSeg.contains { $0.kind == .invalid }
         let hasNonCompleteCluster: Bool = {
@@ -246,6 +259,7 @@ final class PinyinEngine {
             if !strongInitialHit {
                 let enCand = PinyinCandidate(word: exactEn, py: "", lp: 5.0, consumed: trimmed.count, isExact: true, source: .englishDirect)
                 out = [enCand] + out.filter { $0.word != exactEn }
+                guard !cancellationCheck() else { return ([], [], nil) }
                 return (bestSeg, Array(out.prefix(effectiveLimit)), nil)
             }
         }
@@ -256,7 +270,13 @@ final class PinyinEngine {
            !lower.hasPrefix("v"),
            (3...16).contains(trimmed.count) {
             if hasInvalid || hasAwkwardPartial {
-                if let fix = attemptTypoFix(raw: lower, rawSeg: bestSeg, settings: settings, contextMap: ctxMap) {
+                if let fix = attemptTypoFix(
+                    raw: lower,
+                    rawSeg: bestSeg,
+                    settings: settings,
+                    contextMap: ctxMap,
+                    cancellationCheck: cancellationCheck
+                ) {
                     let rawTopLP = out.first?.lp ?? -Double.infinity
                     // 仅含合法混简拼（无 invalid）时，需命中高频词 (> -11.5) 才覆盖，避免「拥吻」抢走「用中文」
                     let allowPromote = hasInvalid || (fix.topLP > -11.5 && fix.topLP - 3.8 > rawTopLP)
@@ -360,14 +380,19 @@ final class PinyinEngine {
 
         // 4.5 中英内嵌缩写混输（如 fayigepdfgeiwo -> 发一个PDF给我）：放在常规纠错之后，不劫持正常中文错拼纠错
         if effectiveScheme == .quanpin && (hasInvalid || hasNonCompleteCluster) && lower.count >= 5 && correctedHint == nil,
-           let mixed = attemptMixedChineseDigitEnglishDecode(raw: trimmed, settings: settings, contextBeforeCursor: contextBeforeCursor) {
+           let mixed = attemptMixedChineseDigitEnglishDecode(
+                raw: trimmed,
+                settings: settings,
+                contextBeforeCursor: contextBeforeCursor,
+                cancellationCheck: cancellationCheck
+           ) {
             let mixedWords = Set(mixed.candidates.map(\.word))
             out = mixed.candidates + out.filter { !mixedWords.contains($0.word) }
         }
 
         // 5. 实时地理位置与周边 POI 动态提权（当前所在城市/区县/街道/商圈/车站精准命中，不劫持日常短词）
         if settings.geoLocationBoostEnabled && effectiveScheme == .quanpin && !lower.hasPrefix("v") {
-            let geoHits = GeoLocationContext.load().matchCandidates(rawInput: lower, isT9: false, limit: 3)
+            let geoHits = geoSnapshot.matchCandidates(rawInput: lower, isT9: false, limit: 3)
             if !geoHits.isEmpty {
                 let cleanLower = lower.replacingOccurrences(of: "'", with: "")
                 var promotedTop: [PinyinCandidate] = []
@@ -402,6 +427,7 @@ final class PinyinEngine {
             }
         }
 
+        guard !cancellationCheck() else { return ([], [], nil) }
         return (bestSeg, Array(out.prefix(effectiveLimit)), correctedHint)
     }
 
@@ -412,8 +438,10 @@ final class PinyinEngine {
     private func attemptMixedChineseDigitEnglishDecode(
         raw: String,
         settings: LingxiSettings,
-        contextBeforeCursor: String?
+        contextBeforeCursor: String?,
+        cancellationCheck: () -> Bool = { false }
     ) -> (tokens: [PinyinToken], candidates: [PinyinCandidate])? {
+        guard !cancellationCheck() else { return nil }
         let lower = raw.lowercased()
         enum Piece { case py(String), literal(String) }
         var pieces: [Piece] = []
@@ -422,11 +450,13 @@ final class PinyinEngine {
         // 1. 先按数字块切分
         var buf = ""
         while idx < lower.endIndex {
+            if cancellationCheck() { return nil }
             let ch = lower[idx]
             if ch.isNumber {
                 if !buf.isEmpty { pieces.append(.py(buf)); buf = "" }
                 var numStr = ""
                 while idx < lower.endIndex && (lower[idx].isNumber || lower[idx] == ".") {
+                    if cancellationCheck() { return nil }
                     numStr.append(lower[idx])
                     idx = lower.index(after: idx)
                 }
@@ -442,6 +472,7 @@ final class PinyinEngine {
         var refined: [Piece] = []
         var foundMixedLiteral = pieces.contains { if case .literal = $0 { return true }; return false }
         for piece in pieces {
+            if cancellationCheck() { return nil }
             guard case .py(let segText) = piece, segText.count >= 3 else {
                 refined.append(piece)
                 continue
@@ -454,6 +485,7 @@ final class PinyinEngine {
             }
             var splitDone = false
             for entry in PinyinEngineTables.embeddedEnglishTokens where segText.contains(entry.lower) {
+                if cancellationCheck() { return nil }
                 if let range = segText.range(of: entry.lower) {
                     let left = String(segText[..<range.lowerBound])
                     let right = String(segText[range.upperBound...])
@@ -480,6 +512,7 @@ final class PinyinEngine {
         var assembledTokens: [PinyinToken] = []
         var cursorOffset = 0
         for p in refined {
+            if cancellationCheck() { return nil }
             switch p {
             case .literal(let lit):
                 pieceOptions.append([lit])
@@ -487,7 +520,15 @@ final class PinyinEngine {
                 cursorOffset += lit.count
             case .py(let pyPart):
                 let segs = segmenter.segmentations(raw: pyPart, scheme: .quanpin)
-                let (subSeg, subCands) = evaluateSegmentations(segs, isT9: false, settings: settings, contextMap: [:], limit: 5)
+                let (subSeg, subCands) = evaluateSegmentations(
+                    segs,
+                    isT9: false,
+                    settings: settings,
+                    contextMap: [:],
+                    limit: 5,
+                    cancellationCheck: cancellationCheck
+                )
+                if cancellationCheck() { return nil }
                 guard !subCands.isEmpty else { return nil }
                 pieceOptions.append(Array(subCands.prefix(4).map(\.word)))
                 for t in subSeg {
@@ -611,14 +652,19 @@ final class PinyinEngine {
         lockedSyllables: [String],
         settings: LingxiSettings,
         contextBeforeCursor: String? = nil,
-        limit: Int = 128
+        limit: Int = 128,
+        cancellationCheck: () -> Bool = { false },
+        geoContext: GeoLocationContext? = nil
     ) -> (tokens: [PinyinToken], candidates: [PinyinCandidate], leftSyllables: [String]) {
         engineLock.lock()
         defer { engineLock.unlock() }
+        guard !cancellationCheck() else { return ([], [], []) }
+        let geoSnapshot = settings.geoLocationBoostEnabled ? (geoContext ?? GeoLocationContext.load()) : GeoLocationContext()
         let ctxMap = settings.bigramPredictionEnabled
             ? contextBonusMap(from: contextBeforeCursor, userLearning: settings.userLearningEnabled)
             : [:]
         let segs = segmenter.t9Segmentations(digits: digits, lockedPrefixes: lockedSyllables)
+        guard !cancellationCheck() else { return ([], [], []) }
         let isSingleSyllableT9 = segs.contains { $0.count == 1 }
         let effectiveLimit: Int
         if limit >= 64 {
@@ -632,11 +678,13 @@ final class PinyinEngine {
             settings: settings,
             contextMap: ctxMap,
             rawContext: contextBeforeCursor,
-            limit: effectiveLimit
+            limit: effectiveLimit,
+            cancellationCheck: cancellationCheck
         )
+        guard !cancellationCheck() else { return ([], [], []) }
         var out = rawOut
         if settings.geoLocationBoostEnabled && digits.count >= 4 {
-            let geoHits = GeoLocationContext.load().matchCandidates(rawInput: digits, isT9: true, limit: 2)
+            let geoHits = geoSnapshot.matchCandidates(rawInput: digits, isT9: true, limit: 2)
             if !geoHits.isEmpty {
                 let geoCands = geoHits.map { entry in
                     PinyinCandidate(
@@ -653,6 +701,7 @@ final class PinyinEngine {
             }
         }
         let leftSyls = segmenter.candidateSyllablesForT9Prefix(digits, lockedCount: lockedSyllables.count, tokens: bestSeg)
+        guard !cancellationCheck() else { return ([], [], []) }
         return (bestSeg, Array(out.prefix(effectiveLimit)), leftSyls)
     }
 
@@ -881,14 +930,25 @@ final class PinyinEngine {
     private func evaluateTypoVariants(
         _ variants: [String],
         settings: LingxiSettings,
-        contextMap: [String: Double]
+        contextMap: [String: Double],
+        cancellationCheck: () -> Bool = { false }
     ) -> (seg: [PinyinToken], cands: [PinyinCandidate], topLP: Double)? {
         var bestFix: (seg: [PinyinToken], cands: [PinyinCandidate], topLP: Double)?
         for variant in variants {
+            if cancellationCheck() { return nil }
             let segs = segmenter.segmentations(raw: variant, scheme: .quanpin)
+            if cancellationCheck() { return nil }
             let completeSegs = segs.filter { $0.allSatisfy { $0.kind == .complete } }
             guard !completeSegs.isEmpty else { continue }
-            let (seg, cands) = evaluateSegmentations(completeSegs, isT9: false, settings: settings, contextMap: contextMap, limit: 6)
+            let (seg, cands) = evaluateSegmentations(
+                completeSegs,
+                isT9: false,
+                settings: settings,
+                contextMap: contextMap,
+                limit: 6,
+                cancellationCheck: cancellationCheck
+            )
+            if cancellationCheck() { return nil }
             guard let top = cands.first, top.word.count >= 2 else { continue }
             if bestFix.map({ top.lp > $0.topLP }) ?? true {
                 bestFix = (seg, cands, top.lp)
@@ -901,7 +961,8 @@ final class PinyinEngine {
         raw: String,
         rawSeg: [PinyinToken],
         settings: LingxiSettings,
-        contextMap: [String: Double]
+        contextMap: [String: Double],
+        cancellationCheck: () -> Bool = { false }
     ) -> (seg: [PinyinToken], cands: [PinyinCandidate], topLP: Double)? {
         let chars = Array(raw)
         guard chars.count >= 3 else { return nil }
@@ -915,6 +976,7 @@ final class PinyinEngine {
 
         // 1. 相邻字母换位（nihoa -> nihao）或误重击去重（niihao -> nihao）
         for idx in 0..<(chars.count - 1) {
+            if cancellationCheck() { return nil }
             if chars[idx] != chars[idx + 1] {
                 var sw = chars
                 sw.swapAt(idx, idx + 1)
@@ -929,6 +991,7 @@ final class PinyinEngine {
         // 2. 单字符多余误触删除（zhkngguo 等多按了一键的情况）
         if chars.count >= 4 {
             for idx in 0..<chars.count {
+                if cancellationCheck() { return nil }
                 var del = chars
                 del.remove(at: idx)
                 addVariant(String(del), into: &variants)
@@ -944,6 +1007,7 @@ final class PinyinEngine {
             suspectIndices.insert(min(chars.count - 1, p + 1))
         }
         for pos in suspectIndices.sorted() {
+            if cancellationCheck() { return nil }
             for rep in PinyinEngineTables.adjacentKeys[chars[pos]] ?? [] {
                 var sub = chars
                 sub[pos] = rep
@@ -951,7 +1015,7 @@ final class PinyinEngine {
             }
         }
 
-        if let hit = evaluateTypoVariants(variants, settings: settings, contextMap: contextMap) {
+        if let hit = evaluateTypoVariants(variants, settings: settings, contextMap: contextMap, cancellationCheck: cancellationCheck) {
             return hit
         }
 
@@ -965,13 +1029,14 @@ final class PinyinEngine {
         }
         var vowelVariants: [String] = []
         for pos in insertPositions {
+            if cancellationCheck() { return nil }
             for vowel in "aeiou" {
                 var ins = chars
                 ins.insert(vowel, at: pos)
                 addVariant(String(ins), into: &vowelVariants)
             }
         }
-        return evaluateTypoVariants(vowelVariants, settings: settings, contextMap: contextMap)
+        return evaluateTypoVariants(vowelVariants, settings: settings, contextMap: contextMap, cancellationCheck: cancellationCheck)
     }
 
     private func attemptCompleteSwapOrNasalFix(
@@ -1143,7 +1208,8 @@ final class PinyinEngine {
         settings: LingxiSettings,
         contextMap: [String: Double],
         rawContext: String? = nil,
-        limit: Int
+        limit: Int,
+        cancellationCheck: () -> Bool = { false }
     ) -> (bestSeg: [PinyinToken], candidates: [PinyinCandidate]) {
         guard !segs.isEmpty else { return ([], []) }
 
@@ -1155,6 +1221,7 @@ final class PinyinEngine {
         let hasSingleSyllableSeg = segs.contains { $0.count == 1 && $0[0].kind != .invalid }
 
         for tokens in segs {
+            if cancellationCheck() { break }
             let n = tokens.count
             var full = (n <= maxPhraseLen)
                 ? lookup(tokens: tokens, start: 0, end: n, openEnd: true, isT9: isT9, settings: settings)
@@ -1166,8 +1233,9 @@ final class PinyinEngine {
                 full = Array(full.filter { $0.isExact && $0.lp > -11.8 }.prefix(20))
             }
             let sents = (n > 1)
-                ? decodeSentenceBeam(tokens: tokens, isT9: isT9, settings: settings, contextMap: contextMap, maxAlts: 2)
+                ? decodeSentenceBeam(tokens: tokens, isT9: isT9, settings: settings, contextMap: contextMap, maxAlts: 2, cancellationCheck: cancellationCheck)
                 : []
+            if cancellationCheck() { break }
             sentences.append(contentsOf: sents)
 
             var fullBestExact = -Double.infinity
@@ -1349,7 +1417,8 @@ final class PinyinEngine {
         contextMap: [String: Double],
         maxAlts: Int = 2,
         timeBudgetSeconds: TimeInterval = 0.080,
-        maxStateExpansions: Int = 2_000
+        maxStateExpansions: Int = 2_000,
+        cancellationCheck: () -> Bool = { false }
     ) -> [PinyinCandidate] {
         let n = tokens.count
         guard n > 0 else { return [] }
@@ -1369,6 +1438,7 @@ final class PinyinEngine {
         states[0] = [BeamState(score: 0.0, words: [], pys: [])]
 
         for j in 1...n {
+            if cancellationCheck() { return [] }
             if enforceSafetyFuse && (CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions) {
                 timedOut = true
                 break
@@ -1378,6 +1448,7 @@ final class PinyinEngine {
             let lower = max(0, j - maxPhraseLen)
 
             for i in lower..<j {
+                if cancellationCheck() { return [] }
                 guard !states[i].isEmpty else { continue }
                 if enforceSafetyFuse && (CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions) {
                     timedOut = true
@@ -1394,6 +1465,7 @@ final class PinyinEngine {
                 }
 
                 for prevState in states[i] {
+                    if cancellationCheck() { return [] }
                     let prevWord = prevState.words.last ?? ""
                     let bgMap: [String: Double]
                     if settings.bigramPredictionEnabled && !prevWord.isEmpty {
@@ -1409,6 +1481,7 @@ final class PinyinEngine {
                     }
 
                     for choice in choices {
+                        if cancellationCheck() { return [] }
                         let bgBonus = bgMap[choice.word] ?? 0.0
                         let ctxBonus = (i == 0) ? ((contextMap[choice.word] ?? 0.0) * Self.contextBigramWeight) : 0.0
                         let nextScore = prevState.score + choice.baseScore + bgBonus + ctxBonus

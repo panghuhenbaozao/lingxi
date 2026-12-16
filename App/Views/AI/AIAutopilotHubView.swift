@@ -496,9 +496,9 @@ struct AIAutopilotHubView: View {
                     .padding(.vertical, 3)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
-                            AICognitiveMemoryDB.shared.deleteMemory(id: mem.id)
+                            let deleted = AICognitiveMemoryDB.shared.deleteMemory(id: mem.id)
                             reloadFromSQLite()
-                            showFeedback("已忘记这条记忆")
+                            showFeedback(deleted ? "已忘记这条记忆" : "未能完成删除，请重试")
                         } label: {
                             Label("删除", systemImage: "trash")
                         }

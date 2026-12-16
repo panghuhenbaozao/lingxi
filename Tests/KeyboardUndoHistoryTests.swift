@@ -20,6 +20,17 @@ final class KeyboardUndoHistoryTests: XCTestCase {
         )
     }
 
+    func testExternalDocumentChangeInvalidatesPriorUndoEntry() {
+        var history = KeyboardUndoHistory()
+        history.record(entry(.removeInserted, current: "相同后缀"))
+
+        history.clearForHostFieldChange()
+
+        XCTAssertNil(history.current)
+        XCTAssertNil(history.popValid(documentBeforeInput: "新输入框相同后缀", now: 1001))
+        XCTAssertFalse(history.wasLastPopRejected)
+    }
+
     // MARK: - 记录规则
 
     func testRecordRejectsEmptyAndNoOpEntries() {

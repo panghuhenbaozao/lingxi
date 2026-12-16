@@ -22,6 +22,7 @@ struct PersonalUnderstandingView: View {
     // 条目编辑
     @State private var editingItemID: String?
     @State private var draftItem: PersonalMemoryItem?
+    @State private var editingBaseItem: PersonalMemoryItem?
     @State private var draftExpiryOn: Bool = false
     @State private var draftExpiryDate: Date = Date()
 
@@ -35,10 +36,19 @@ struct PersonalUnderstandingView: View {
 
     // MARK: - 派生状态
 
-    private var hasUnsavedChanges: Bool { working != profile }
+    private var hasUncommittedItemChanges: Bool {
+        PersonalUnderstandingDraftPolicy.hasChanges(
+            draft: draftItem,
+            baseline: editingBaseItem,
+            expiryEnabled: draftExpiryOn,
+            expiryDate: draftExpiryDate
+        )
+    }
+
+    private var hasUnsavedChanges: Bool { working != profile || hasUncommittedItemChanges }
 
     private var canSave: Bool {
-        !incognitoMode && hasUnsavedChanges
+        !incognitoMode && working != profile && draftItem == nil
     }
 
     private var filteredItems: [PersonalMemoryItem] {
@@ -88,6 +98,7 @@ struct PersonalUnderstandingView: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
+            .interactiveDismissDisabled(hasUnsavedChanges)
             .onAppear {
                 reloadFromDisk(reason: nil)
                 incognitoMode = LingxiSettings.load(force: true).incognitoModeEnabled
@@ -111,14 +122,13 @@ struct PersonalUnderstandingView: View {
             } message: {
                 Text("将删除本机已保存的全部个人理解条目，且不会同步到其它设备。此操作不可撤销。")
             }
-            .alert(
-                "有未保存的修改",
-                isPresented: $warnDiscard
-            ) {
-                Button("仍然删除", role: .destructive) { confirmPendingDelete() }
+            .alert("删除个人理解条目？", isPresented: $warnDiscard) {
+                Button("删除", role: .destructive) { confirmPendingDelete() }
                 Button("取消", role: .cancel) { pendingDeleteID = nil }
             } message: {
-                Text("删除后会从磁盘重载，未保存的草稿不会被保留。")
+                Text(hasUnsavedChanges
+                     ? "删除后会从磁盘重载，未保存的草稿不会保留。"
+                     : "此操作将删除本机已保存条目，且无法撤销。")
             }
             .alert(
                 "清空前有未保存的修改",
@@ -190,6 +200,11 @@ struct PersonalUnderstandingView: View {
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(Color(Design.Palette.warning))
             }
+        }
+        if draftItem != nil {
+            Text("请先点「加入」或「更新条目」，再保存；也可取消当前编辑。")
+                .font(.caption)
+                .foregroundStyle(Color(Design.Palette.stone))
         }
         if let error = saveError {
             Text(error)
@@ -303,7 +318,7 @@ struct PersonalUnderstandingView: View {
             .background(Color(Design.Palette.accentSoft), in: Capsule())
         }
         .buttonStyle(.plain)
-        .disabled(incognitoMode)
+        .disabled(incognitoMode || draftItem != nil)
         .accessibilityLabel("新增一条个人理解")
     }
 
@@ -333,11 +348,11 @@ struct PersonalUnderstandingView: View {
                     Toggle("确认", isOn: bindingForConfirmed(item))
                         .tint(Color(Design.Palette.success))
                         .labelsHidden()
-                        .disabled(incognitoMode)
+                        .disabled(incognitoMode || draftItem != nil)
                     Toggle("含入", isOn: bindingForInclude(item))
                         .tint(Color(Design.Palette.accent))
                         .labelsHidden()
-                        .disabled(incognitoMode || includeBlockedReason(item) != nil)
+                        .disabled(incognitoMode || draftItem != nil || includeBlockedReason(item) != nil)
                     Spacer(minLength: 8)
                     Button {
                         startEditingExisting(item)
@@ -349,6 +364,7 @@ struct PersonalUnderstandingView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("编辑 \(item.title)")
+                    .disabled(draftItem != nil)
                     Button {
                         deleteOne(item)
                     } label: {
@@ -551,16 +567,20 @@ struct PersonalUnderstandingView: View {
     // MARK: - 编辑流程
 
     private func startEditingNew() {
-        draftItem = PersonalMemoryItem(kind: .preference, title: "", content: "", source: "手动录入")
+        guard draftItem == nil else { return }
+        let item = PersonalMemoryItem(kind: .preference, title: "", content: "", source: "手动录入")
         editingItemID = nil
+        editingBaseItem = item
+        draftItem = item
         draftExpiryOn = false
         draftExpiryDate = Date()
     }
 
     private func startEditingExisting(_ item: PersonalMemoryItem) {
-        var copy = item
+        guard draftItem == nil else { return }
         editingItemID = item.id
-        draftItem = copy
+        editingBaseItem = item
+        draftItem = item
         draftExpiryOn = item.expiresAt != nil
         draftExpiryDate = item.expiresAt ?? Date()
     }
@@ -596,6 +616,7 @@ struct PersonalUnderstandingView: View {
 
     private func cancelEditing() {
         editingItemID = nil
+        editingBaseItem = nil
         draftItem = nil
         draftExpiryOn = false
     }
@@ -605,6 +626,10 @@ struct PersonalUnderstandingView: View {
     private func save() {
         guard !incognitoMode else {
             saveError = "无痕模式下不能保存个人理解。"
+            return
+        }
+        guard draftItem == nil else {
+            saveError = "请先加入或更新当前条目，再保存。"
             return
         }
         let payload = working
@@ -619,10 +644,6 @@ struct PersonalUnderstandingView: View {
     }
 
     private func deleteOne(_ item: PersonalMemoryItem) {
-        if incognitoMode || !hasUnsavedChanges {
-            performDelete(id: item.id)
-            return
-        }
         pendingDeleteID = item.id
         warnDiscard = true
     }
@@ -635,15 +656,6 @@ struct PersonalUnderstandingView: View {
             return
         }
         pendingDeleteID = nil
-        cancelEditing()
-        reloadFromDisk(reason: "已删除，未保存草稿不会保留")
-    }
-
-    private func performDelete(id: String) {
-        guard PersonalUnderstandingStore.deleteItem(id: id) else {
-            toast = "删除失败，本机资料已保留"
-            return
-        }
         cancelEditing()
         reloadFromDisk(reason: "已删除，未保存草稿不会保留")
     }

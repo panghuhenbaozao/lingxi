@@ -241,7 +241,7 @@ struct AIHistoryAndUsageView: View {
         .lxToast($feedback)
         .refreshable {
             recentHistory = AIRecentHistoryStore.load()
-            appState.refreshAll()
+            appState.reloadAIUsage()
         }
         .onAppear {
             recentHistory = AIRecentHistoryStore.load()

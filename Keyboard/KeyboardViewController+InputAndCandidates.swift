@@ -184,6 +184,9 @@ extension KeyboardViewController {
             return
         }
 
+        // 普通空格或双空格标点会改变宿主正文，使先前空闲候选的“撤销插入”后缀校验失效；
+        // 先隐藏过期撤销入口，组合态候选提交仍由 commitCandidate 保留其专属撤销记录。
+        clearUndoBuffer()
         let now = CACurrentMediaTime()
         if settings.doubleSpacePeriod,
            now - lastSpaceTapTime < 0.55,
@@ -209,6 +212,9 @@ extension KeyboardViewController {
         lastUserKeystrokeTime = now
         lastSpaceTapTime = 0
         lastSelectionUndo = nil
+        // 回车会改变宿主正文或触发发送，先使空闲候选/上一轮插入的撤销入口失效。
+        // 组合态提交若产生新上屏内容，会由 commitCandidate / insertFinalText 重新建立对应记录。
+        clearUndoBuffer()
 
         if aiPromptDraft != nil && rawComposing.isEmpty {
             handleToolbarAction(.sendAIPrompt)
@@ -334,6 +340,7 @@ extension KeyboardViewController {
             return
         }
 
+        clearUndoBuffer()
         if !englishComposing.isEmpty {
             englishComposing.removeLast()
             recomputeEnglishSuggestions()
@@ -423,6 +430,7 @@ extension KeyboardViewController {
                 self.textDocumentProxy.deleteBackward()
             }
         }
+        invalidateHostContextSnapshot()
         refreshToolbar()
     }
 
@@ -499,6 +507,7 @@ extension KeyboardViewController {
         candidateComputeTask?.cancel()
         candidateComputeTask = nil
         candidateGeneration &+= 1
+        glideCandidatePriority = nil
 
         // 每次输入或退格重算候选时，必须退出音节局部回改态，避免旧句缓存污染新候选选词
         editingSyllableIndex = nil
@@ -691,7 +700,13 @@ extension KeyboardViewController {
                             settings: settingsSnap,
                             engine: engine
                         )
-                        self.applyCandidateResult(asyncMerged, settings: settingsSnap)
+                        let publishedCandidates: [PinyinCandidate]
+                        if let priority = self.glideCandidatePriority, priority.generation == expectedGen {
+                            publishedCandidates = CandidateOrdering.prioritize(asyncMerged, with: priority.candidates)
+                        } else {
+                            publishedCandidates = asyncMerged
+                        }
+                        self.applyCandidateResult(publishedCandidates, settings: settingsSnap)
                     }
                 }
                 syncInlineMarkedTextIfEnabled()
@@ -852,17 +867,35 @@ extension KeyboardViewController {
     }
 
     func selectCandidate(at index: Int) {
-        if candidateComputeTask != nil && !rawComposing.isEmpty {
-            ensureCandidatesFreshBeforeCommit()
-        }
         guard currentCandidates.indices.contains(index) else { return }
+        let tappedCandidate = currentCandidates[index]
+        let tappedRank = index
+        if candidateComputeTask != nil && !rawComposing.isEmpty {
+            let glidePriority = glideCandidatePriority.flatMap {
+                $0.generation == candidateGeneration ? $0.candidates : nil
+            }
+            recomputeCandidates(allowWubiAutoCommit: false, forceSynchronous: true)
+            let selectableCandidates = currentCandidates + (glidePriority ?? [])
+            guard let refreshedCandidate = CandidateSelection.resolve(tappedCandidate, in: selectableCandidates) else {
+                refreshUI()
+                return
+            }
+            let refreshedRank = currentCandidates.firstIndex {
+                $0.word == refreshedCandidate.word && $0.py == refreshedCandidate.py && $0.source == refreshedCandidate.source
+            } ?? tappedRank
+            selectCandidate(refreshedCandidate, candidateRank: refreshedRank)
+            return
+        }
+        selectCandidate(tappedCandidate, candidateRank: tappedRank)
+    }
+
+    private func selectCandidate(_ cand: PinyinCandidate, candidateRank index: Int) {
         markUserKeystroke()
         lastSpaceTapTime = 0
         // 选词反馈：一次按键级震动 + 一声音效即可，不再叠加 triggerCursorTick（双震会粘连）。
         feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
         feedback.triggerCursorSound(settings: settings)
         clearUndoBuffer()
-        let cand = currentCandidates[index]
         if rawComposing.count >= 2 && VModeToolEngine.isPasswordQuery(String(rawComposing.dropFirst())) {
             skipNextDraftCapture = true
         }
@@ -1092,7 +1125,12 @@ extension KeyboardViewController {
                     )
                 }
             } else {
+                // 空闲态（rawComposing 为空）点选预测/建议候选：没有可回退的拼音串，不建立 lastSelectionUndo，
+                // 但文本确实已插入宿主，必须补一条插入撤销，否则「撤销」无从回退这次上屏。
                 lastSelectionUndo = nil
+                if prevRaw.isEmpty && !actualInserted.isEmpty && aiPromptDraft == nil && !wasInTranslate {
+                    setInsertionUndo(actualInserted, title: "撤销插入", selectionUndo: nil)
+                }
             }
             updateIdleSuggestions()
         }
@@ -1112,6 +1150,8 @@ extension KeyboardViewController {
 
     func updateIdleSuggestions() {
         guard rawComposing.isEmpty && englishComposing.isEmpty else { return }
+        let perfToken = Perf.begin("candidate.idle")
+        defer { Perf.end(perfToken) }
         var suggestions: [PinyinCandidate] = []
         let kbType = cachedKeyboardType
         let contextBefore = activeContextBeforeCursor

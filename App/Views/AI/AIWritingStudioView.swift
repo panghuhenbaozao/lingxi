@@ -503,7 +503,7 @@ struct AIWritingStudioView: View {
             defer {
                 Task { @MainActor in
                     isDigesting = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             do {
@@ -732,7 +732,7 @@ struct WritingTemplateRunnerSheet: View {
             defer {
                 Task { @MainActor in
                     isRunning = false
-                    appState.refreshAll()
+                    appState.refreshAfterAIRequest()
                 }
             }
             do {

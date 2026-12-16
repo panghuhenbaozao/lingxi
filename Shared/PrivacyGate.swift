@@ -35,6 +35,7 @@ enum PrivacyAction: String, CaseIterable, Codable {
     case recordTypingStats
     case persistDraft
     case readClipboard
+    case readClipboardHistory
     case writeClipboard
     case recordClipboardHistory
     case callAI
@@ -48,6 +49,7 @@ enum PrivacyAction: String, CaseIterable, Codable {
         case .recordTypingStats: return "打字统计"
         case .persistDraft: return "草稿防丢"
         case .readClipboard: return "读取剪贴板"
+        case .readClipboardHistory: return "读取剪贴板历史"
         case .writeClipboard: return "写入剪贴板"
         case .recordClipboardHistory: return "剪贴板历史"
         case .callAI: return "发起 AI 请求"
@@ -116,6 +118,9 @@ enum PrivacyGate {
         case .learnWord, .persistDraft, .readClipboard, .writeClipboard, .recordClipboardHistory:
             if context.isIncognito { return .denied(.incognito) }
             return context.isFullAccess ? .allowed : .denied(.noFullAccess)
+        case .readClipboardHistory:
+            if context.isIncognito { return .denied(.incognito) }
+            return .allowed
         case .recordTypingStats:
             if context.isIncognito { return .denied(.incognito) }
             guard context.isFullAccess else { return .denied(.noFullAccess) }
@@ -172,5 +177,70 @@ enum PrivacyGate {
         case .aiNotConfigured: return "还没有配置可用的 AI 服务。"
         case .cloudSyncDisabled: return "加密同步未开启。"
         }
+    }
+}
+
+enum ClipboardHistoryPastePolicy {
+    static func text(
+        context: PrivacyContext,
+        systemText: () -> String?,
+        historyText: () -> String?
+    ) -> String? {
+        guard PrivacyGate.enforce(.readClipboardHistory, in: context) else { return nil }
+
+        if context.isFullAccess,
+           let system = systemText()?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !system.isEmpty,
+           !ClipboardClassifier.isSensitiveContent(system) {
+            return system
+        }
+
+        guard let history = historyText()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !history.isEmpty,
+              !ClipboardClassifier.isSensitiveContent(history) else { return nil }
+        return history
+    }
+}
+
+struct ClipboardAwareDraft {
+    private(set) var text = ""
+    private(set) var containsClipboardText = false
+
+    mutating func set(_ text: String, fromClipboard: Bool = false) {
+        self.text = text
+        containsClipboardText = fromClipboard && !text.isEmpty
+    }
+
+    mutating func update(_ text: String) {
+        set(text, fromClipboard: containsClipboardText)
+    }
+
+    @discardableResult
+    mutating func discardClipboardText(in context: PrivacyContext) -> Bool {
+        guard containsClipboardText, !PrivacyGate.allows(.readClipboardHistory, in: context) else { return false }
+        set("")
+        return true
+    }
+}
+
+enum ClipboardWriteCoordinator {
+    @discardableResult
+    static func perform(
+        isCut: Bool,
+        context: PrivacyContext,
+        writeClipboard: () -> Void,
+        recordHistory: () -> Void,
+        deleteSelection: () -> Void
+    ) -> PrivacyDecision {
+        let decision = PrivacyGate.evaluate(.writeClipboard, in: context)
+        guard decision.isAllowed else {
+            _ = PrivacyGate.enforce(.writeClipboard, in: context)
+            return decision
+        }
+
+        writeClipboard()
+        recordHistory()
+        if isCut { deleteSelection() }
+        return .allowed
     }
 }

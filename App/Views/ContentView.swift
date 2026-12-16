@@ -60,7 +60,9 @@ struct ContentView: View {
                 appState.requestedTab = nil
             }
         }
-        .sheet(item: $appState.activeModalSheet) { sheet in
+        .sheet(item: $appState.activeModalSheet, onDismiss: {
+            appState.notifyRootModalDidDismiss()
+        }) { sheet in
             switch sheet {
             case .permissionsCenter:
                 PermissionsCenterSheet()

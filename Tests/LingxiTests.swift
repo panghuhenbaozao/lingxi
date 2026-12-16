@@ -259,6 +259,21 @@ final class LingxiTests: XCTestCase {
         XCTAssertTrue(SmartCandidateHelper.isUToolQuery("Ushuishui", scheme: .xiaohe))
     }
 
+    func testUModeStrokeAliasesDoNotTruncateUniqueCandidates() throws {
+        let dbURL = try XCTUnwrap(findTestDBURL())
+        let engine = PinyinEngine(databaseURL: dbURL)
+
+        for raw in ["uhnz", "uhnzs"] {
+            let result = engine.queryUMode(raw: raw, limit: 36)
+            let words = result.candidates.map(\.word)
+            XCTAssertEqual(words.count, 36, raw)
+            XCTAssertEqual(Set(words).count, 36, raw)
+            XCTAssertTrue(words.contains("霉"), raw)
+            XCTAssertTrue(words.contains("霄"), raw)
+            XCTAssertTrue(result.candidates.allSatisfy { $0.consumed == raw.count }, raw)
+        }
+    }
+
     func testGlideTypingDecoderChineseAndEnglish() throws {
         let dbURL = try XCTUnwrap(findTestDBURL())
         let engine = PinyinEngine(databaseURL: dbURL)
@@ -665,6 +680,18 @@ final class LingxiTests: XCTestCase {
         // 个人词库领域偏好分析测试
         let dom = TypingHabitTracker.analyzeLexiconDomains(words: ["微服务架构", "数据库索引", "后端接口部署"])
         XCTAssertEqual(dom.primaryDomain, "科技与研发")
+    }
+
+    func testStrokeLookupDoesNotTeachPinyinConfusions() {
+        for raw in ["uhs", "Uhs", "u'h's"] {
+            XCTAssertTrue(TypingHabitTracker.detectPinyinConfusions(rawInput: raw, resolvedPinyin: "shi").isEmpty, raw)
+        }
+    }
+
+    func testPinyinConfusionsStillLearnFromPhoneticInput() {
+        XCTAssertEqual(TypingHabitTracker.detectPinyinConfusions(rawInput: "si", resolvedPinyin: "shi"), ["sh_s": 1])
+        XCTAssertEqual(TypingHabitTracker.detectPinyinConfusions(rawInput: "zongguo", resolvedPinyin: "zhong'guo"), ["zh_z": 1])
+        XCTAssertTrue(TypingHabitTracker.detectPinyinConfusions(rawInput: "shu", resolvedPinyin: "shu").isEmpty)
     }
 
     func testL1SensitiveClipboardShieldingAndL2L3CryptoAndM2M4Compliance() throws {

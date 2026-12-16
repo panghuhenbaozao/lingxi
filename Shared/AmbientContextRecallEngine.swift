@@ -1,5 +1,55 @@
 import Foundation
 
+struct AmbientVaultBriefRefreshState {
+    private(set) var generation: UInt64 = 0
+    private var activeGeneration: UInt64?
+
+    mutating func invalidate() {
+        generation &+= 1
+    }
+
+    mutating func beginRefresh() -> UInt64? {
+        guard activeGeneration == nil else { return nil }
+        activeGeneration = generation
+        return generation
+    }
+
+    mutating func finishRefresh(_ generation: UInt64) -> Bool {
+        guard activeGeneration == generation else { return false }
+        activeGeneration = nil
+        return self.generation == generation
+    }
+}
+
+struct AmbientVaultBriefCache<Value> {
+    private let ttl: TimeInterval
+    private var cachedValue: [Value]?
+    private var cachedAt: TimeInterval?
+
+    init(ttl: TimeInterval) {
+        self.ttl = ttl
+    }
+
+    func value(now: TimeInterval) -> [Value]? {
+        guard let cachedValue, let cachedAt, now - cachedAt < ttl else { return nil }
+        return cachedValue
+    }
+
+    func staleValue() -> [Value]? {
+        cachedValue
+    }
+
+    mutating func store(_ value: [Value], now: TimeInterval) {
+        cachedValue = value
+        cachedAt = now
+    }
+
+    mutating func invalidate() {
+        cachedValue = nil
+        cachedAt = nil
+    }
+}
+
 /// 灵犀 8.0 · 0ms 离线光标内「第二大脑」幽灵上下文召回引擎：
 /// - 无需背诵 `vdz`/`vkp`，也无需点开任何面板；
 /// - 依据光标前自然中文表达（如「我地址是」「开票信息」「发你邮箱」「上次那个…」）或正在敲击的关键词，
@@ -21,59 +71,84 @@ enum AmbientContextRecallEngine {
         let isPinned: Bool
     }
 
+    static let vaultBriefsDidRefresh = Notification.Name("com.lingxi.keyboard.ambient-vault-briefs-refreshed")
     private static let cacheLock = NSLock()
-    private static var cachedNotes: [VaultNoteBrief] = []
-    private static var lastNotesLoadedAt: TimeInterval = 0
-    private static let notesCacheTTL: TimeInterval = 10.0
+    private static var refreshState = AmbientVaultBriefRefreshState()
+    private static var vaultBriefCache = AmbientVaultBriefCache<VaultNoteBrief>(ttl: 10.0)
+    private static let addressHints = ["地址", "寄到", "送到", "收货", "收件", "快递发"]
+    private static let phoneHints = ["手机", "电话", "联系我", "打我"]
+    private static let emailHints = ["邮箱", "邮件", "发我mail", "发到mail"]
+    private static let invoiceHints = ["开票", "发票", "抬头"]
+    private static let taxHints = ["税号", "纳税人", "识别号"]
+    private static let plateHints = ["车牌", "车号"]
 
     /// 主动失效内存缓存（新写入闪念或更新笔记后调用，确保下一秒即可在光标处召回）。
     static func invalidateCache() {
         cacheLock.lock()
-        lastNotesLoadedAt = 0
-        cachedNotes = []
+        refreshState.invalidate()
+        vaultBriefCache.invalidate()
         cacheLock.unlock()
     }
 
     private static func loadVaultBriefs(now: TimeInterval = Date().timeIntervalSince1970) -> [VaultNoteBrief] {
         cacheLock.lock()
-        if now - lastNotesLoadedAt < notesCacheTTL && !cachedNotes.isEmpty {
-            let snap = cachedNotes
+        if let cached = vaultBriefCache.value(now: now) {
             cacheLock.unlock()
-            return snap
+            return cached
+        }
+        let stale = vaultBriefCache.staleValue()
+        guard let loadGeneration = refreshState.beginRefresh() else {
+            cacheLock.unlock()
+            return stale ?? []
         }
         cacheLock.unlock()
 
-        let notes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 80)
-        let mapped: [VaultNoteBrief] = notes.compactMap { note in
-            let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard title.count >= 2 else { return nil }
-            let cleanSummary = note.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            let bodyFirstLine = note.bodyMarkdown
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("---") } ?? ""
-            let preview = cleanSummary.isEmpty ? String(bodyFirstLine.prefix(64)) : String(cleanSummary.prefix(64))
-            guard !preview.isEmpty else { return nil }
-            return VaultNoteBrief(
-                title: title,
-                lowerTitle: title.lowercased(),
-                summary: preview,
-                tags: note.tags.map { $0.lowercased() },
-                strength: note.strength,
-                isPinned: note.isPinned
-            )
+        DispatchQueue.global(qos: .utility).async {
+            let perfToken = Perf.begin("ambientVault.fetch")
+            let notes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 80)
+            let mapped: [VaultNoteBrief] = notes.compactMap { note in
+                let title = note.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard title.count >= 2 else { return nil }
+                let cleanSummary = note.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let bodyFirstLine = note.bodyMarkdown
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("---") } ?? ""
+                let preview = cleanSummary.isEmpty ? String(bodyFirstLine.prefix(64)) : String(cleanSummary.prefix(64))
+                guard !preview.isEmpty else { return nil }
+                return VaultNoteBrief(
+                    title: title,
+                    lowerTitle: title.lowercased(),
+                    summary: preview,
+                    tags: note.tags.map { $0.lowercased() },
+                    strength: note.strength,
+                    isPinned: note.isPinned
+                )
+            }
+            Perf.end(perfToken)
+
+            cacheLock.lock()
+            let shouldPublish = refreshState.finishRefresh(loadGeneration)
+            if shouldPublish {
+                vaultBriefCache.store(mapped, now: Date().timeIntervalSince1970)
+            }
+            cacheLock.unlock()
+
+            if shouldPublish {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Self.vaultBriefsDidRefresh, object: nil)
+                }
+            } else {
+                _ = loadVaultBriefs()
+            }
         }
-        cacheLock.lock()
-        cachedNotes = mapped
-        lastNotesLoadedAt = now
-        cacheLock.unlock()
-        return mapped
+        return stale ?? []
     }
 
     /// 1) 闲置态光标前自然语言触发（如刚打完「我地址是」「公司税号是」「手机号发你」），0ms 返回可直接点击上屏的速填值。
     static func recallForBeforeCursor(
         _ beforeCursor: String,
-        cards: [PersonalFillCard]? = nil,
+        cards: @autoclosure () -> [PersonalFillCard]? = nil,
         isIncognito: Bool,
         isSecureField: Bool,
         limit: Int = 3
@@ -82,7 +157,6 @@ enum AmbientContextRecallEngine {
         let tail = String(beforeCursor.suffix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
         guard tail.count >= 2 else { return [] }
 
-        let wallet = cards ?? PersonalFillCardStore.load()
         var results: [RecallSuggestion] = []
         var seen = Set<String>()
 
@@ -93,19 +167,15 @@ enum AmbientContextRecallEngine {
         }
 
         // 自然意图关键词 -> 个人速填名片字段（无需背 vdz / vkp 指令）
-        let addressHints = ["地址", "寄到", "送到", "收货", "收件", "快递发"]
-        let phoneHints = ["手机", "电话", "联系我", "打我"]
-        let emailHints = ["邮箱", "邮件", "发我mail", "发到mail"]
-        let invoiceHints = ["开票", "发票", "抬头"]
-        let taxHints = ["税号", "纳税人", "识别号"]
-        let plateHints = ["车牌", "车号"]
-
-        let wantsAddress = addressHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
-        let wantsPhone = phoneHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
-        let wantsEmail = emailHints.contains { tail.lowercased().hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
-        let wantsInvoice = invoiceHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
-        let wantsTax = taxHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
-        let wantsPlate = plateHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let lowerTail = tail.lowercased()
+        let wantsAddress = Self.addressHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let wantsPhone = Self.phoneHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let wantsEmail = Self.emailHints.contains { lowerTail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let wantsInvoice = Self.invoiceHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let wantsTax = Self.taxHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let wantsPlate = Self.plateHints.contains { tail.hasSuffix($0) || tail.hasSuffix("\($0)是") || tail.hasSuffix("\($0)：") || tail.hasSuffix("\($0):") }
+        let needsCards = wantsAddress || wantsPhone || wantsEmail || wantsInvoice || wantsTax || wantsPlate
+        let wallet = needsCards ? (cards() ?? PersonalFillCardStore.load()) : []
 
         for card in wallet {
             let fields = card.nonEmptyFields
@@ -151,7 +221,6 @@ enum AmbientContextRecallEngine {
 
         // 2) Obsidian 本地双链笔记 0ms 标题/标签命中召回（仅在卡片不足时补充）
         if results.count < limit {
-            let lowerTail = tail.lowercased()
             let briefs = loadVaultBriefs()
             let matched = briefs.filter { brief in
                 brief.lowerTitle.count >= 2 && (lowerTail.hasSuffix(brief.lowerTitle) || lowerTail.contains(brief.lowerTitle))
@@ -226,7 +295,6 @@ enum AmbientContextRecallEngine {
         )
         let extraEdges = links.map { (toTitle: $0, relation: "stealth_capture") }
         db.upsertVaultNote(note, extraLinks: extraEdges, isIncognito: isIncognito)
-        invalidateCache()
         return note
     }
 }

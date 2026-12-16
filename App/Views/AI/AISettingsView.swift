@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 /// 连接与切换常驻首屏；全部 AI 功能按用途分组，避免入口藏在多层折叠里。
 struct AISettingsView: View {
@@ -11,7 +12,7 @@ struct AISettingsView: View {
     private enum Sheet: Identifiable {
         case editor(AIProviderProfile?), switcher, workbench(Int, String?), action(AIPresetAction), benchmark
         case flagship(AssistantIntent), understanding, quality
-        case incomingFlagship
+        case incomingFlagship(FlagshipLaunch.Request)
         var id: String {
             switch self {
             case .editor(let service): return "editor-" + (service?.id ?? "new")
@@ -22,28 +23,31 @@ struct AISettingsView: View {
             case .flagship(let intent): return "flagship-" + intent.rawValue
             case .understanding: return "personal-understanding"
             case .quality: return "flagship-quality"
-            case .incomingFlagship: return "incoming-flagship"
+            case .incomingFlagship(let request): return "incoming-flagship-\(request.id.uuidString)"
             }
         }
     }
 
     @EnvironmentObject private var appState: AppState
     @State private var sheet: Sheet?
+    @State private var sheetAwaitingDismissal = false
     @State private var destination: Destination?
     @State private var deletingService: AIProviderProfile?
     @State private var message: String?
     @State private var exportDocument: PromptsJSONDocument?
     @State private var showExporter = false
     @State private var showImporter = false
+    @State private var systemPresentationActive = false
+    @State private var systemPresentationTransitionPending = false
     @ObservedObject private var balances = AIServiceBalanceStore.shared
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        flagshipSection
+                    LazyVStack(alignment: .leading, spacing: 24) {
                         currentAICard
+                        flagshipSection
                         servicesSection.id("ai-services")
                         ConfigurationDeliveryCard()
                         LXGroupCard {
@@ -63,14 +67,43 @@ struct AISettingsView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 32)
                 }
+                .background {
+                    PresentationTransitionProbe(
+                        isWaitingForDismissal: systemPresentationTransitionPending,
+                        onPresentationStateChanged: { isPresented in
+                            systemPresentationActive = isPresented
+                        },
+                        onDismissalCompleted: {
+                            systemPresentationTransitionPending = false
+                            presentPendingFlagshipIfPossible()
+                        }
+                    )
+                    .frame(width: 0, height: 0)
+                }
                 .onChange(of: appState.revealAIServices) { reveal in
                     if reveal { proxy.scrollTo("ai-services", anchor: .top); appState.revealAIServices = false }
                 }
+                .onChange(of: appState.flagshipLaunch) { _ in
+                    presentPendingFlagshipIfPossible()
+                }
+                .onChange(of: appState.flagshipLaunchRetryToken) { _ in
+                    presentPendingFlagshipIfPossible()
+                }
+                .onChange(of: appState.aiConfig.activeService) { _ in
+                    refreshActiveBalance()
+                }
+                .onChange(of: destination) { value in
+                    if value == nil { markPresentationTransitionPending() }
+                    else { presentPendingFlagshipIfPossible() }
+                }
+                .onChange(of: deletingService?.id) { id in
+                    if id == nil { presentPendingFlagshipIfPossible() }
+                }
                 .onAppear {
                     appState.reloadAIConfigFromDisk()
-                    if appState.flagshipLaunch != nil, sheet == nil { sheet = .incomingFlagship }
+                    presentPendingFlagshipIfPossible()
                     appState.reloadAIUsage()
-                    balances.refreshAll(appState.aiConfig)
+                    refreshActiveBalance()
                     if appState.revealAIServices {
                         proxy.scrollTo("ai-services", anchor: .top)
                         appState.revealAIServices = false
@@ -90,8 +123,14 @@ struct AISettingsView: View {
             .navigationDestination(isPresented: Binding(get: { destination != nil }, set: { if !$0 { destination = nil } })) {
                 destinationContent
             }
+            .onChange(of: sheet?.id) { id in
+                if id != nil { sheetAwaitingDismissal = true }
+                else { markPresentationTransitionPending() }
+            }
             .sheet(item: $sheet, onDismiss: {
+                sheetAwaitingDismissal = false
                 appState.reloadAIUsage()
+                systemPresentationTransitionPending = true
             }) { item in
                 switch item {
                 case .editor(let service): AIServiceEditorView(initial: service)
@@ -102,26 +141,38 @@ struct AISettingsView: View {
                 case .flagship(let intent): FlagshipAssistantView(initialIntent: intent)
                 case .understanding: PersonalUnderstandingView()
                 case .quality: FlagshipQualityView()
-                case .incomingFlagship:
-                    if let request = appState.flagshipLaunch {
-                        FlagshipAssistantView(initialIntent: AssistantIntent(rawValue: request.intentRaw) ?? .reply,
-                                              initialText: request.text)
-                            .onDisappear { appState.flagshipLaunch = nil }
-                    }
+                case .incomingFlagship(let request):
+                    FlagshipAssistantView(initialIntent: AssistantIntent(rawValue: request.intentRaw) ?? .reply,
+                                          initialText: request.text)
+                        .onAppear { appState.clearFlagshipLaunch(ifID: request.id) }
                 }
             }
             .confirmationDialog("删除「\(deletingService?.name ?? "")」？", isPresented: Binding(
-                get: { deletingService != nil }, set: { if !$0 { deletingService = nil } }
+                get: { deletingService != nil }, set: {
+                    if !$0 {
+                        deletingService = nil
+                        systemPresentationTransitionPending = true
+                    }
+                }
             ), titleVisibility: .visible) {
                 Button("删除服务", role: .destructive) {
                     if let service = deletingService { _ = appState.deleteAIService(id: service.id) }
                     deletingService = nil
+                    systemPresentationTransitionPending = true
+                }
+                Button("取消", role: .cancel) {
+                    deletingService = nil
+                    systemPresentationTransitionPending = true
                 }
             } message: {
                 Text("需要重新填写 Key 才能恢复。个人签名隔离时，重新交接后键盘的服务列表才会更新。")
             }
             .fileExporter(isPresented: $showExporter, document: exportDocument, contentType: .json,
                           defaultFilename: "lingxi-ai-brain-nokey") { result in
+                defer {
+                    showExporter = false
+                    systemPresentationTransitionPending = true
+                }
                 switch result {
                 case .success: message = "已导出无密钥配置包"
                 case .failure(let error):
@@ -131,6 +182,10 @@ struct AISettingsView: View {
                 }
             }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
+                defer {
+                    showImporter = false
+                    systemPresentationTransitionPending = true
+                }
                 switch result {
                 case .failure(let error):
                     let ns = error as NSError
@@ -152,6 +207,36 @@ struct AISettingsView: View {
         }
     }
 
+    private func presentPendingFlagshipIfPossible() {
+        var blockers = Set<FlagshipLaunchPresentationPolicy.Blocker>()
+        if sheet != nil { blockers.insert(.assistantSheet) }
+        if sheetAwaitingDismissal { blockers.insert(.assistantSheetTransition) }
+        if appState.activeModalSheet != nil { blockers.insert(.rootModal) }
+        if appState.flagshipLaunchBlockedByRootModal { blockers.insert(.rootModalTransition) }
+        if showImporter { blockers.insert(.importer) }
+        if showExporter { blockers.insert(.exporter) }
+        if deletingService != nil { blockers.insert(.deletingService) }
+        if destination != nil { blockers.insert(.destination) }
+        if systemPresentationActive || systemPresentationTransitionPending { blockers.insert(.presentationTransition) }
+
+        guard let request = FlagshipLaunchPresentationPolicy.requestToPresent(
+            pending: appState.flagshipLaunch,
+            blockers: blockers
+        ) else { return }
+        sheetAwaitingDismissal = true
+        sheet = .incomingFlagship(request)
+    }
+
+    private func markPresentationTransitionPending() {
+        systemPresentationTransitionPending = true
+    }
+
+    private func refreshActiveBalance() {
+        guard let service = appState.aiConfig.activeService,
+              let key = service.apiKeys.first else { return }
+        balances.refresh(service, key: key)
+    }
+
     private var flagshipSection: some View {
         VStack(alignment: .leading, spacing: Design.Spacing.md) {
             VStack(alignment: .leading, spacing: 8) {
@@ -168,22 +253,27 @@ struct AISettingsView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
-                Button { sheet = .quality } label: {
-                    Label("对比模型结果质量", systemImage: "square.2.split.3x2")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
-                LXGroupCard {
+            LXGroupCard {
                 ForEach(AssistantIntent.allCases) { intent in
                     Button { sheet = .flagship(intent) } label: {
-                        LXCleanRow(icon: intent.symbol, title: intent.title, value: nil)
+                        LXCleanRow(icon: intent.symbol, title: intent.title)
                     }
+                    .accessibilityHint(intent.subtitle)
                     .buttonStyle(.plain)
+                    Divider().padding(.leading, 58)
                 }
             }
-            Button { sheet = .understanding } label: {
-                LXCleanRow(icon: "person.crop.circle.badge.checkmark", title: "让灵犀更懂我",
-                           value: "偏好 · 事实 · 项目")
+            LXGroupCard {
+                Button { sheet = .quality } label: {
+                    LXCleanRow(icon: "square.2.split.3x2", title: "对比模型结果质量")
+                }
+                .buttonStyle(.plain)
+                Divider().padding(.leading, 58)
+                Button { sheet = .understanding } label: {
+                    LXCleanRow(icon: "person.crop.circle.badge.checkmark", title: "让灵犀更懂我",
+                               value: "偏好 · 事实 · 项目")
+                }
+                .buttonStyle(.plain)
             }
             .buttonStyle(.plain)
             Text("只在你点击生成时请求 AI。个人背景由你选择；分析不会自动替你发送消息或执行外部操作。")
@@ -452,6 +542,102 @@ struct AISettingsView: View {
         case .history: AIHistoryAndUsageView { sheet = .workbench(0, $0) }
         case .usage: AIUsageDashboardView()
         case nil: EmptyView()
+        }
+    }
+}
+
+private struct PresentationTransitionProbe: UIViewControllerRepresentable {
+    let isWaitingForDismissal: Bool
+    let onPresentationStateChanged: (Bool) -> Void
+    let onDismissalCompleted: () -> Void
+
+    func makeUIViewController(context: Context) -> ProbeViewController {
+        let controller = ProbeViewController()
+        controller.update(
+            isWaitingForDismissal: isWaitingForDismissal,
+            onPresentationStateChanged: onPresentationStateChanged,
+            onDismissalCompleted: onDismissalCompleted
+        )
+        return controller
+    }
+
+    func updateUIViewController(_ controller: ProbeViewController, context: Context) {
+        controller.update(
+            isWaitingForDismissal: isWaitingForDismissal,
+            onPresentationStateChanged: onPresentationStateChanged,
+            onDismissalCompleted: onDismissalCompleted
+        )
+    }
+
+    final class ProbeViewController: UIViewController {
+        private var isWaitingForDismissal = false
+        private var onPresentationStateChanged: ((Bool) -> Void)?
+        private var onDismissalCompleted: (() -> Void)?
+        private var isObservingTransition = false
+
+        func update(
+            isWaitingForDismissal: Bool,
+            onPresentationStateChanged: @escaping (Bool) -> Void,
+            onDismissalCompleted: @escaping () -> Void
+        ) {
+            self.isWaitingForDismissal = isWaitingForDismissal
+            self.onPresentationStateChanged = onPresentationStateChanged
+            self.onDismissalCompleted = onDismissalCompleted
+            inspectPresentationState()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            inspectPresentationState()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            inspectPresentationState()
+        }
+
+        private func inspectPresentationState() {
+            guard isViewLoaded, view.window != nil else { return }
+            var presenter = view.window?.rootViewController
+            var presented: UIViewController?
+            while let current = presenter?.presentedViewController {
+                presented = current
+                presenter = current
+            }
+            onPresentationStateChanged?(presented != nil)
+
+            if let coordinator = transitionCoordinatorForActivePresentation(presented: presented, presenter: presenter) {
+                guard !isObservingTransition else { return }
+                isObservingTransition = true
+                coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                    guard let self else { return }
+                    self.isObservingTransition = false
+                    self.inspectPresentationState()
+                }
+                return
+            }
+
+            if isWaitingForDismissal && presented == nil {
+                isWaitingForDismissal = false
+                onDismissalCompleted?()
+            }
+        }
+
+        private func transitionCoordinatorForActivePresentation(
+            presented: UIViewController?,
+            presenter: UIViewController?
+        ) -> UIViewControllerTransitionCoordinator? {
+            var current: UIViewController? = presented ?? presenter
+            while let controller = current {
+                if let coordinator = controller.transitionCoordinator { return coordinator }
+                current = controller.parent
+            }
+            current = self
+            while let controller = current {
+                if let coordinator = controller.transitionCoordinator { return coordinator }
+                current = controller.parent
+            }
+            return nil
         }
     }
 }
