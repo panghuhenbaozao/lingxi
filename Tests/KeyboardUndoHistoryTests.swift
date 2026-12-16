@@ -24,7 +24,7 @@ final class KeyboardUndoHistoryTests: XCTestCase {
         var history = KeyboardUndoHistory()
         history.record(entry(.removeInserted, current: "相同后缀"))
 
-        history.clearForHostFieldChange()
+        history.clearForExternalDocumentChange()
 
         XCTAssertNil(history.current)
         XCTAssertNil(history.popValid(documentBeforeInput: "新输入框相同后缀", now: 1001))
