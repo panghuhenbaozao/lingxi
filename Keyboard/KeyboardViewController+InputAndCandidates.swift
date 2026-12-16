@@ -454,7 +454,7 @@ extension KeyboardViewController {
         }
     }
 
-    private func recomputeEnglishSuggestions() {
+    func recomputeEnglishSuggestions() {
         guard !englishComposing.isEmpty else {
             updateIdleSuggestions()
             return
