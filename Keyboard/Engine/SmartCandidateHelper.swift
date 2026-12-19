@@ -166,10 +166,10 @@ enum SmartCandidateHelper {
                 }
             }
             if settings.inputScheme == .quanpin {
-                for face in (emojiAndKaomojiTriggers[lower] ?? []) where !suggested.contains(face) {
+                for face in RecentEmojiStore.prioritize(emojiAndKaomojiTriggers[lower] ?? []) where !suggested.contains(face) {
                     suggested.append(face)
                 }
-                for sym in EmojiCatalog.suggestionsForExactPinyin(lower) where !suggested.contains(sym) {
+                for sym in RecentEmojiStore.prioritize(EmojiCatalog.suggestionsForExactPinyin(lower)) where !suggested.contains(sym) {
                     suggested.append(sym)
                 }
             }

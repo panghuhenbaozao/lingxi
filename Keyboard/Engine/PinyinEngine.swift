@@ -842,14 +842,10 @@ final class PinyinEngine {
         var merged = ContextualReranker.bonusMap(forContextBeforeCursor: context)
 
         // 2. 系统 Bigram + 个人习惯 Bigram
-        let hanChars = context.suffix(8).filter { ch in
-            guard let s = ch.unicodeScalars.first?.value else { return false }
-            return (0x4E00...0x9FFF).contains(s)
-        }
+        let hanChars = trailingHanCharacters(from: context, maxLength: 8)
         guard !hanChars.isEmpty else { return merged }
-        let arr = Array(hanChars)
-        for len in stride(from: min(4, arr.count), through: 1, by: -1) {
-            let sub = String(arr[(arr.count - len)..<arr.count])
+        for len in stride(from: min(4, hanChars.count), through: 1, by: -1) {
+            let sub = String(hanChars[(hanChars.count - len)..<hanChars.count])
             let scale = 1.0 + 0.15 * Double(len - 1)
             for (nextW, bonus) in combinedBigramMap(after: sub, userLearning: userLearning) {
                 let weighted = bonus * scale
@@ -866,14 +862,10 @@ final class PinyinEngine {
         guard let context, !context.isEmpty, !word.isEmpty, word.count <= 3, let stmt = wordExactStmt else {
             return 0.0
         }
-        let hanChars = context.suffix(4).filter { ch in
-            guard let s = ch.unicodeScalars.first?.value else { return false }
-            return (0x4E00...0x9FFF).contains(s)
-        }
+        let hanChars = trailingHanCharacters(from: context, maxLength: 4)
         guard !hanChars.isEmpty else { return 0.0 }
-        let arr = Array(hanChars)
-        for len in stride(from: min(2, arr.count), through: 1, by: -1) {
-            let combined = String(arr[(arr.count - len)..<arr.count]) + word
+        for len in stride(from: min(2, hanChars.count), through: 1, by: -1) {
+            let combined = String(hanChars[(hanChars.count - len)..<hanChars.count]) + word
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
             combined.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
@@ -887,8 +879,20 @@ final class PinyinEngine {
         return 0.0
     }
 
+    private func trailingHanCharacters(from context: String, maxLength: Int) -> [Character] {
+        var trailing: [Character] = []
+        for ch in context.suffix(maxLength).reversed() {
+            guard let scalar = ch.unicodeScalars.first,
+                  (0x4E00...0x9FFF).contains(scalar.value) else { break }
+            trailing.append(ch)
+        }
+        return Array(trailing.reversed())
+    }
+
     private func sysBigrams(after prevWord: String) -> [(next: String, bonus: Double)] {
         if let hit = sysBigramCache[prevWord] {
+            // LRU：命中提升至队尾，避免高频前驱词按 FIFO 被误淘汰
+            if sysBigramOrder.last != prevWord { sysBigramOrder.removeAll { $0 == prevWord }; sysBigramOrder.append(prevWord) }
             return hit
         }
         guard let stmt = sysBigramStmt else { return [] }
@@ -1623,6 +1627,8 @@ final class PinyinEngine {
 
         let cachedRows: [CachedRow]
         if let hit = cache[key] {
+            // LRU：命中提升至队尾，避免高频音节桶按 FIFO 被误淘汰
+            if cacheOrder.last != key { cacheOrder.removeAll { $0 == key }; cacheOrder.append(key) }
             cachedRows = hit
         } else {
             cachedRows = fetchRows(span: span, openEnd: openEnd, isT9: isT9, settings: settings)

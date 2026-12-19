@@ -424,7 +424,10 @@ final class PinyinSegmenter {
     }
 
     func candidateSyllablesForT9Prefix(_ digits: String, lockedCount: Int, tokens: [PinyinToken]) -> [String] {
-        let offset = tokens.prefix(lockedCount).last?.end ?? 0
+        // `digits` is normalized below by removing apostrophes, so derive the
+        // consumed offset from token raw digits rather than `end`, whose
+        // source offset includes apostrophe separators.
+        let offset = tokens.prefix(lockedCount).reduce(0) { $0 + $1.raw.count }
         let clean = digits.replacingOccurrences(of: "'", with: "")
         guard offset < clean.count else { return [] }
         let rem = String(clean.dropFirst(offset))

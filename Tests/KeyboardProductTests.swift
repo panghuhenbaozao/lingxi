@@ -3,6 +3,36 @@ import XCTest
 import UIKit
 
 final class KeyboardProductTests: XCTestCase {
+    func testCollapsedCandidateLimitAvoidsWideSingleSyllableExpansion() {
+        XCTAssertEqual(CandidateQueryPolicy.limit(isExpanded: false), 40)
+        XCTAssertEqual(CandidateQueryPolicy.limit(isExpanded: true), 128)
+    }
+
+    func testCandidateQueryPolicyRecomputesOnEitherModeTransitionWhenComposing() {
+        XCTAssertTrue(CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(
+            fromExpanded: false, toExpanded: true, hasComposition: true, isEditingSyllable: false
+        ))
+        XCTAssertTrue(CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(
+            fromExpanded: true, toExpanded: false, hasComposition: true, isEditingSyllable: false
+        ))
+        XCTAssertFalse(CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(
+            fromExpanded: true, toExpanded: true, hasComposition: true, isEditingSyllable: false
+        ))
+        XCTAssertFalse(CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(
+            fromExpanded: true, toExpanded: false, hasComposition: false, isEditingSyllable: false
+        ))
+        XCTAssertFalse(CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(
+            fromExpanded: true, toExpanded: false, hasComposition: true, isEditingSyllable: true
+        ), "Presentation changes must not destroy a local syllable edit")
+    }
+
+    func testAsyncCandidateResultsAreRejectedWhenExpansionModeChanged() {
+        XCTAssertTrue(CandidateQueryPolicy.shouldPublishAsyncResult(requestedExpanded: false, currentExpanded: false))
+        XCTAssertTrue(CandidateQueryPolicy.shouldPublishAsyncResult(requestedExpanded: true, currentExpanded: true))
+        XCTAssertFalse(CandidateQueryPolicy.shouldPublishAsyncResult(requestedExpanded: true, currentExpanded: false))
+        XCTAssertFalse(CandidateQueryPolicy.shouldPublishAsyncResult(requestedExpanded: false, currentExpanded: true))
+    }
+
     func testToolbarNeverLetsPassiveSuggestionsCoverCompositionOrSelection() {
         var context = KeyboardToolbarPresentation.Context(
             hasComposing: true, hasActiveAssistant: true, hasSelection: true,
