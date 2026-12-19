@@ -7,6 +7,7 @@ final class Debouncer {
     private let lock = NSLock()
     private var workItem: DispatchWorkItem?
     private var pendingAction: (() -> Void)?
+    private var generation: UInt64 = 0
 
     init(delay: TimeInterval, queue: DispatchQueue = .main) {
         self.delay = max(0, delay)
@@ -31,8 +32,10 @@ final class Debouncer {
         lock.lock()
         workItem?.cancel()
         pendingAction = action
+        generation &+= 1
+        let scheduledGeneration = generation
         let item = DispatchWorkItem { [weak self] in
-            self?.executePending()
+            self?.executePending(ifGeneration: scheduledGeneration)
         }
         workItem = item
         lock.unlock()
@@ -45,14 +48,20 @@ final class Debouncer {
 
     func cancel() {
         lock.lock()
+        generation &+= 1
         workItem?.cancel()
         workItem = nil
         pendingAction = nil
         lock.unlock()
     }
 
-    private func executePending() {
+    private func executePending(ifGeneration expectedGeneration: UInt64? = nil) {
         lock.lock()
+        if let expectedGeneration, generation != expectedGeneration {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
         workItem?.cancel()
         workItem = nil
         let action = pendingAction

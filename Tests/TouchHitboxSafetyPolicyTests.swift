@@ -131,6 +131,21 @@ final class TouchHitboxSafetyPolicyTests: XCTestCase {
         XCTAssertLessThan(TouchHitboxSafetyPolicy.coreHitInset, 6, "缩进过大会让核心区过小、忠实命中的范围被侵蚀")
     }
 
+    func testProtectedKeyCannotBeClaimedByNearestFallbackOutsideItsVisibleRect() {
+        XCTAssertFalse(TouchHitboxSafetyPolicy.shouldAllowNearestFallback(
+            isProtectedKey: true,
+            pointInsideVisibleRect: false
+        ))
+        XCTAssertTrue(TouchHitboxSafetyPolicy.shouldAllowNearestFallback(
+            isProtectedKey: true,
+            pointInsideVisibleRect: true
+        ))
+        XCTAssertTrue(TouchHitboxSafetyPolicy.shouldAllowNearestFallback(
+            isProtectedKey: false,
+            pointInsideVisibleRect: false
+        ))
+    }
+
     // MARK: - 连打期间冻结快照
 
     func testSnapshotIsFrozenDuringRolloverWindow() {

@@ -866,7 +866,8 @@ final class TopToolbarView: UIView {
         isIdlePredictionMode: Bool = false,
         screenshotDetectedLabel: String? = nil,
         isIncognito: Bool = false,
-        impulseDraft: String? = nil
+        impulseDraft: String? = nil,
+        candidateGeneration: UInt64 = 0
     ) {
         self.toolbarLayout = toolbarLayout
         self.showComposingStrip = showComposingStrip
@@ -938,7 +939,12 @@ final class TopToolbarView: UIView {
         }
 
         if hasCandidates {
-            candidateBar.updateCandidates(candidates, expanded: expanded, isIdlePredictionMode: isIdlePredictionMode)
+            candidateBar.updateCandidates(
+                candidates,
+                expanded: expanded,
+                isIdlePredictionMode: isIdlePredictionMode,
+                candidateGeneration: candidateGeneration
+            )
         }
         rebuildBanner()
         updateIdleOverlayVisibility()

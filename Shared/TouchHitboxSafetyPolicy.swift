@@ -56,6 +56,14 @@ enum TouchHitboxSafetyPolicy {
             && !longPressTriggered && !flicked && !glideActive && !wasRolloverCommit
     }
 
+    /// 危险按键（如系统键盘切换键）不应在视觉键框外参与最近邻补全，避免键缝误触触发不可逆动作。
+    static func shouldAllowNearestFallback(
+        isProtectedKey: Bool,
+        pointInsideVisibleRect: Bool
+    ) -> Bool {
+        !isProtectedKey || pointInsideVisibleRect
+    }
+
     // MARK: - 键缝归属仲裁
 
     struct Contender<T> {

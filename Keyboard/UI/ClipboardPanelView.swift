@@ -171,10 +171,16 @@ final class ClipboardPanelView: UIView {
         readClipboardButton.frame = CGRect(x: 0, y: 2, width: 108, height: 30)
         if isMergeMode {
             mergeToggleButton.frame = CGRect(x: 0, y: 2, width: 56, height: 30)
-            mergeCommitButton.frame = CGRect(x: 62, y: 2, width: min(140, max(92, backButton.frame.minX - 68)), height: 30)
+            mergeCommitButton.frame = CGRect(x: 62, y: 2, width: min(140, max(0, backButton.frame.minX - 68)), height: 30)
         } else {
-            mergeToggleButton.frame = CGRect(x: 114, y: 2, width: 50, height: 30)
-            clearUnpinnedButton.frame = CGRect(x: 170, y: 2, width: 68, height: 30)
+            let compactScale = min(1, max(0, (backButton.frame.minX - 6) / 238))
+            let readWidth = 108 * compactScale
+            let mergeWidth = 50 * compactScale
+            let clearWidth = 68 * compactScale
+            let gap = 6 * compactScale
+            readClipboardButton.frame = CGRect(x: 0, y: 2, width: readWidth, height: 30)
+            mergeToggleButton.frame = CGRect(x: readWidth + gap, y: 2, width: mergeWidth, height: 30)
+            clearUnpinnedButton.frame = CGRect(x: readWidth + gap + mergeWidth + gap, y: 2, width: clearWidth, height: 30)
         }
         clearDraftsButton.frame = CGRect(x: 0, y: 2, width: 76, height: 30)
 

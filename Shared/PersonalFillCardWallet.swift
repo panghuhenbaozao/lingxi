@@ -201,7 +201,10 @@ public enum PersonalFillCardStore {
             filtered = allCards
         }
 
-        let targetCards = filtered.isEmpty ? allCards : filtered
+        // Specific lookup modes must not fall back to unrelated cards: for example,
+        // asking for a phone number when none is stored should not offer addresses.
+        if filtered.isEmpty { return [] }
+        let targetCards = filtered
         var out: [String] = []
         var seen = Set<String>()
 

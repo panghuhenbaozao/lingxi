@@ -38,12 +38,13 @@ extension KeyboardViewController {
         // 没有情境（用户还没完成任何可识别的事）时不出提示，也不消耗冷却与已看记录。
         guard trigger != .none else { return nil }
 
-        var store = FeatureHintSeenStore.load()
+        var store = featureHintSeenStoreCache.load { FeatureHintSeenStore.load() }
         guard store.cooldownElapsed(FeatureHintCatalog.globalCooldown),
               let hint = FeatureHintCatalog.hint(for: trigger, seen: store.seen) else { return nil }
 
         store.markSeen(hint.id)
         store.save()
+        featureHintSeenStoreCache.update(store)
         return hint
     }
 

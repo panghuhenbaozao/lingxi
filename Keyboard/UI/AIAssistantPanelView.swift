@@ -29,6 +29,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private let client = AIClient()
     private var streamTask: Task<Void, Never>?
+    private var cognitiveMemoryObserver: AppGroupNotifications.Observer?
     private var generationGate = AIGenerationGate()
 
     var theme: ResolvedTheme?
@@ -98,7 +99,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     private var choosingModelFor: String?
     private var cachedVaultNotes: [ObsidianVaultNote] = []
     private var vaultNotesLoaded = false
-    private var isRefreshingVaultNotes = false
+    private var vaultNotesRefreshState = AmbientVaultBriefRefreshState()
 
 
     // 一键精调追问条（AI 完稿后自动显现：更短 / 更礼貌 / 更口语 / 更犀利 / 扩写 / 译英 / 💬 追问）
@@ -123,6 +124,9 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        cognitiveMemoryObserver = AppGroupNotifications.Observer(name: AppGroupNotifications.cognitiveMemoryChanged) { [weak self] in
+            self?.invalidateVaultNotesCache()
+        }
         setupViews()
     }
 
@@ -846,10 +850,19 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         outputTextView.isHidden = false
         inputDraft.set(pasted, fromClipboard: true)
         hostReplaceCount = 0
+        followUpAnchorText = nil
+        generatedText = ""
+        thinkingText = ""
+        isThinkingExpanded = false
+        thoughtToggleButton.isHidden = true
+        thoughtTextView.isHidden = true
+        thoughtTextView.text = ""
+        resetSessionDrafts()
         reloadPinnedPrompts()
         if let theme { rebuildActionButtons(theme: theme) }
         refreshInputBoxDisplay()
         outputTextView.text = "✓ 已粘贴（\(pasted.count) 字）。点「发送」直接问 AI，或点上方智能推荐技能一键处理。"
+        updateActionButtonsEnabled()
     }
 
     private func handleClearInputBox() {
@@ -873,13 +886,15 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func refreshVaultNotesCacheAsync() {
-        guard !isRefreshingVaultNotes else { return }
-        isRefreshingVaultNotes = true
+        guard let generation = vaultNotesRefreshState.beginRefresh() else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let notes = AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 12)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.isRefreshingVaultNotes = false
+                guard self.vaultNotesRefreshState.finishRefresh(generation) else {
+                    self.refreshVaultNotesCacheAsync()
+                    return
+                }
                 let changed = !self.vaultNotesLoaded || self.cachedVaultNotes.count != notes.count
                 self.cachedVaultNotes = notes
                 self.vaultNotesLoaded = true
@@ -887,6 +902,16 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     self.rebuildActionButtons(theme: theme)
                 }
             }
+        }
+    }
+
+    private func invalidateVaultNotesCache() {
+        vaultNotesRefreshState.invalidate()
+        cachedVaultNotes = []
+        vaultNotesLoaded = false
+        if let theme {
+            rebuildActionButtons(theme: theme)
+            refreshVaultNotesCacheAsync()
         }
     }
 

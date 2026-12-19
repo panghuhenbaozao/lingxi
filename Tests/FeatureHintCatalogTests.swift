@@ -119,6 +119,30 @@ final class FeatureHintCatalogTests: XCTestCase {
         XCTAssertEqual(store.seenIDs.filter { $0 == "a" }.count, 1)
     }
 
+    func testSeenStoreCacheLoadsOnlyOnceUntilInvalidated() {
+        var cache = FeatureHintSeenStoreCache()
+        var loadCount = 0
+
+        let first = cache.load {
+            loadCount += 1
+            return FeatureHintSeenStore()
+        }
+        let second = cache.load {
+            loadCount += 1
+            return FeatureHintSeenStore(seenIDs: ["unexpected"], lastShownAt: nil)
+        }
+
+        XCTAssertEqual(loadCount, 1)
+        XCTAssertEqual(first, second)
+
+        cache.invalidate()
+        _ = cache.load {
+            loadCount += 1
+            return FeatureHintSeenStore()
+        }
+        XCTAssertEqual(loadCount, 2)
+    }
+
     func testSeenStoreCapKeepsTheMostRecentIDs() {
         var store = FeatureHintSeenStore()
         for i in 0..<(FeatureHintSeenStore.maxStoredIDs + 5) {

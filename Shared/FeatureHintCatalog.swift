@@ -102,6 +102,25 @@ enum FeatureHintCatalog {
     static let globalCooldown: TimeInterval = 45
 }
 
+struct FeatureHintSeenStoreCache {
+    private var cachedStore: FeatureHintSeenStore?
+
+    mutating func load(_ loader: () -> FeatureHintSeenStore) -> FeatureHintSeenStore {
+        if let cachedStore { return cachedStore }
+        let loaded = loader()
+        cachedStore = loaded
+        return loaded
+    }
+
+    mutating func update(_ store: FeatureHintSeenStore) {
+        cachedStore = store
+    }
+
+    mutating func invalidate() {
+        cachedStore = nil
+    }
+}
+
 /// 已看过提示的持久化记录。独立文件，不进 `LingxiSettings`（见 `FeatureHintCatalog` 的说明）。
 struct FeatureHintSeenStore: Codable, Equatable {
     var seenIDs: [String] = []

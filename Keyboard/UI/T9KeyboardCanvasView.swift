@@ -753,6 +753,13 @@ final class T9KeyboardCanvasView: UIView {
         var best: T9KeyModel?
         var bestDist = CGFloat.infinity
         for m in keyModels {
+            if case .globe = m.kind,
+               !TouchHitboxSafetyPolicy.shouldAllowNearestFallback(
+                    isProtectedKey: true,
+                    pointInsideVisibleRect: m.rect.contains(point)
+               ) {
+                continue
+            }
             let clampedX = min(max(point.x, m.rect.minX), m.rect.maxX)
             let clampedY = min(max(point.y, m.rect.minY), m.rect.maxY)
             let dx = point.x - clampedX

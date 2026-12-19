@@ -1240,6 +1240,13 @@ final class KeyboardCanvasView: UIView {
         var contenders: [TouchHitboxSafetyPolicy.Contender<KeyModel>] = []
         contenders.reserveCapacity(keys.count)
         for key in keys {
+            if case .globe = key.kind,
+               !TouchHitboxSafetyPolicy.shouldAllowNearestFallback(
+                    isProtectedKey: true,
+                    pointInsideVisibleRect: key.rect.contains(point)
+               ) {
+                continue
+            }
             var effRect = key.rect
             var letterChar: Character?
             if case .character(let primary, _, _, _) = key.kind,

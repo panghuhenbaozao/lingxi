@@ -435,9 +435,7 @@ extension KeyboardViewController {
     }
 
     func clearAllComposing(clearMarkedInHost: Bool = true) {
-        candidateComputeTask?.cancel()
-        candidateComputeTask = nil
-        candidateGeneration &+= 1
+        invalidateCandidateComputation(preservingCandidatePriority: false)
         if clearMarkedInHost {
             clearMarkedTextIfNeeded()
         }
@@ -501,13 +499,26 @@ extension KeyboardViewController {
         }
     }
 
-    func recomputeCandidates(allowWubiAutoCommit: Bool = false, forceSynchronous: Bool = false) {
-        let perfToken = Perf.begin("candidate.compute")
-        defer { Perf.end(perfToken) }
+    func invalidateCandidateComputation(preservingCandidatePriority: Bool) {
+        let previousGeneration = candidateGeneration
         candidateComputeTask?.cancel()
         candidateComputeTask = nil
         candidateGeneration &+= 1
-        glideCandidatePriority = nil
+        candidatePriorityState.advance(
+            from: previousGeneration,
+            to: candidateGeneration,
+            preserving: preservingCandidatePriority
+        )
+    }
+
+    func recomputeCandidates(
+        allowWubiAutoCommit: Bool = false,
+        forceSynchronous: Bool = false,
+        preserveCandidatePriority: Bool = false
+    ) {
+        let perfToken = Perf.begin("candidate.compute")
+        defer { Perf.end(perfToken) }
+        invalidateCandidateComputation(preservingCandidatePriority: preserveCandidatePriority)
 
         // 每次输入或退格重算候选时，必须退出音节局部回改态，避免旧句缓存污染新候选选词
         editingSyllableIndex = nil
@@ -578,6 +589,7 @@ extension KeyboardViewController {
                 let rawSnap = rawComposing
                 let settingsSnap = settings
                 let lockedSnap = lockedT9Syllables
+                let requestedExpanded = isCandidatesExpanded
                 let req = CandidateRequest(
                     raw: rawSnap,
                     scheme: settingsSnap.inputScheme,
@@ -585,7 +597,7 @@ extension KeyboardViewController {
                     lockedT9Syllables: lockedSnap,
                     contextBeforeCursor: contextBefore,
                     settings: settingsSnap,
-                    limit: 128
+                    limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded)
                 )
                 candidateComputeTask = Task { [weak self] in
                     let res = await service.compute(req, generation: expectedGen)
@@ -596,7 +608,11 @@ extension KeyboardViewController {
                               self.rawComposing == rawSnap,
                               self.isUsingT9Layout,
                               self.lockedT9Syllables == lockedSnap,
-                              self.settings.inputScheme == settingsSnap.inputScheme else {
+                              self.settings.inputScheme == settingsSnap.inputScheme,
+                              CandidateQueryPolicy.shouldPublishAsyncResult(
+                                  requestedExpanded: requestedExpanded,
+                                  currentExpanded: self.isCandidatesExpanded
+                              ) else {
                             return
                         }
                         self.candidateComputeTask = nil
@@ -605,7 +621,10 @@ extension KeyboardViewController {
                         self.t9LeftSyllables = res.leftSyllables
                         self.currentCorrectedHint = nil
                         let asyncMerged = self.mergeT9EmojiExtras(into: res.candidates, raw: rawSnap, settings: settingsSnap)
-                        self.applyCandidateResult(asyncMerged, settings: settingsSnap)
+                        self.applyCandidateResult(
+                            self.candidatePriorityState.applying(to: asyncMerged, generation: expectedGen),
+                            settings: settingsSnap
+                        )
                     }
                 }
                 syncInlineMarkedTextIfEnabled()
@@ -617,7 +636,8 @@ extension KeyboardViewController {
                 digits: rawComposing,
                 lockedSyllables: lockedT9Syllables,
                 settings: settings,
-                contextBeforeCursor: contextBefore
+                contextBeforeCursor: contextBefore,
+                limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded)
             )
             currentTokens = res.tokens
             t9LeftSyllables = res.leftSyllables
@@ -669,6 +689,7 @@ extension KeyboardViewController {
                 let expectedGen = candidateGeneration
                 let rawSnap = rawComposing
                 let settingsSnap = settings
+                let requestedExpanded = isCandidatesExpanded
                 let req = CandidateRequest(
                     raw: rawSnap,
                     scheme: settingsSnap.inputScheme,
@@ -676,7 +697,7 @@ extension KeyboardViewController {
                     lockedT9Syllables: [],
                     contextBeforeCursor: contextBefore,
                     settings: settingsSnap,
-                    limit: 40
+                    limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded)
                 )
                 candidateComputeTask = Task { [weak self] in
                     let res = await service.compute(req, generation: expectedGen)
@@ -686,7 +707,11 @@ extension KeyboardViewController {
                               self.candidateGeneration == expectedGen,
                               self.rawComposing == rawSnap,
                               !self.isUsingT9Layout,
-                              self.settings.inputScheme == settingsSnap.inputScheme else {
+                              self.settings.inputScheme == settingsSnap.inputScheme,
+                              CandidateQueryPolicy.shouldPublishAsyncResult(
+                                  requestedExpanded: requestedExpanded,
+                                  currentExpanded: self.isCandidatesExpanded
+                              ) else {
                             return
                         }
                         self.candidateComputeTask = nil
@@ -700,12 +725,10 @@ extension KeyboardViewController {
                             settings: settingsSnap,
                             engine: engine
                         )
-                        let publishedCandidates: [PinyinCandidate]
-                        if let priority = self.glideCandidatePriority, priority.generation == expectedGen {
-                            publishedCandidates = CandidateOrdering.prioritize(asyncMerged, with: priority.candidates)
-                        } else {
-                            publishedCandidates = asyncMerged
-                        }
+                        let publishedCandidates = self.candidatePriorityState.applying(
+                            to: asyncMerged,
+                            generation: expectedGen
+                        )
                         self.applyCandidateResult(publishedCandidates, settings: settingsSnap)
                     }
                 }
@@ -720,7 +743,7 @@ extension KeyboardViewController {
                 currentCorrectedHint = nil
                 baseCandidates = []
             } else {
-                let res = engine.query(raw: rawComposing, settings: settings, contextBeforeCursor: contextBefore)
+                let res = engine.query(raw: rawComposing, settings: settings, contextBeforeCursor: contextBefore, limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded))
                 currentTokens = res.tokens
                 currentCorrectedHint = res.correctedHint
                 baseCandidates = res.candidates
@@ -733,8 +756,8 @@ extension KeyboardViewController {
                 engine: engine
             )
         }
-
-        applyCandidateResult(merged, settings: settings)
+        let prioritized = candidatePriorityState.applying(to: merged, generation: candidateGeneration)
+        applyCandidateResult(prioritized, settings: settings)
     }
 
     private func mergeT9EmojiExtras(into candidates: [PinyinCandidate], raw: String, settings: LingxiSettings) -> [PinyinCandidate] {
@@ -871,11 +894,15 @@ extension KeyboardViewController {
         let tappedCandidate = currentCandidates[index]
         let tappedRank = index
         if candidateComputeTask != nil && !rawComposing.isEmpty {
-            let glidePriority = glideCandidatePriority.flatMap {
-                $0.generation == candidateGeneration ? $0.candidates : nil
-            }
-            recomputeCandidates(allowWubiAutoCommit: false, forceSynchronous: true)
-            let selectableCandidates = currentCandidates + (glidePriority ?? [])
+            let glidePriority = candidatePriorityState.generation == candidateGeneration
+                ? candidatePriorityState.candidates
+                : []
+            recomputeCandidates(
+                allowWubiAutoCommit: false,
+                forceSynchronous: true,
+                preserveCandidatePriority: true
+            )
+            let selectableCandidates = currentCandidates + glidePriority
             guard let refreshedCandidate = CandidateSelection.resolve(tappedCandidate, in: selectableCandidates) else {
                 refreshUI()
                 return
@@ -921,6 +948,7 @@ extension KeyboardViewController {
                     )
                     var merged = [patchedCand] + baseList.filter { $0.word != patchedWord }
                     if merged.isEmpty { merged = [patchedCand] }
+                    candidatePriorityState.replace(with: merged, generation: candidateGeneration)
                     currentCandidates = merged
                     isCandidatesExpanded = false
                     refreshUI()
@@ -1042,9 +1070,9 @@ extension KeyboardViewController {
             if isBareVTool || rawComposing.lowercased().hasPrefix("v") {
                 habitBuffer.vModeCount += 1
             }
-            for scalar in cand.word.unicodeScalars where scalar.properties.isEmojiPresentation {
+            for character in cand.word where character.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }) {
                 if !settings.incognitoModeEnabled && !isSecureField {
-                    RecentEmojiStore.record(String(scalar))
+                    RecentEmojiStore.record(String(character))
                 }
                 habitBuffer.emojiPickCount += 1
                 break

@@ -52,6 +52,9 @@ final class CandidateBarView: UIView {
     /// 每个候选按钮当前生效的显式宽度约束（内容自适应，按标题重算）
     private var candidateWidthConstraints: [UIButton: NSLayoutConstraint] = [:]
     private var layoutCache = CandidateBarLayoutCache()
+    private var pendingScrollAnchor: CandidateScrollAnchor?
+    private var pendingScrollReset = false
+    private var lastCandidateGeneration: UInt64?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -106,7 +109,7 @@ final class CandidateBarView: UIView {
                 reloadButtons()
             }
         }
-        let contentSignature = "\(lastSignature)|\(lastExpanded)"
+        let contentSignature = "\(lastSignature)|\(lastExpanded)|\(lastCandidateGeneration ?? 0)"
         guard layoutCache.shouldLayout(size: bounds.size, contentSignature: contentSignature, fontSize: appliedFontSize) else { return }
 
         var rightEdge = bounds.width - 2
@@ -146,6 +149,30 @@ final class CandidateBarView: UIView {
         stackView.frame = CGRect(x: stackLeading, y: 0, width: max(0, targetWidth), height: scrollView.bounds.height)
         stackView.layoutIfNeeded()
         scrollView.contentSize = CGSize(width: max(scrollView.bounds.width, stackView.frame.maxX + 10), height: scrollView.bounds.height)
+
+        let itemFrames = visibleButtons.map { button in
+            CGRect(
+                x: stackView.frame.minX + button.frame.minX,
+                y: stackView.frame.minY + button.frame.minY,
+                width: button.bounds.width,
+                height: button.bounds.height
+            )
+        }
+        if pendingScrollReset {
+            scrollView.setContentOffset(.zero, animated: false)
+            pendingScrollReset = false
+            pendingScrollAnchor = nil
+        } else if let anchor = pendingScrollAnchor {
+            let offset = CandidateScrollAnchorPolicy.restoredOffset(
+                candidates: Array(candidates.prefix(visibleButtons.count)),
+                itemFrames: itemFrames,
+                anchor: anchor,
+                viewportWidth: scrollView.bounds.width,
+                contentWidth: scrollView.contentSize.width
+            )
+            scrollView.setContentOffset(CGPoint(x: offset, y: 0), animated: false)
+            pendingScrollAnchor = nil
+        }
     }
 
     /// 候选按钮宽度：标题测量宽度 + 左右内容边距，最短 36pt，最长不超过由可用滚动区推导的 maxWidth
@@ -204,10 +231,42 @@ final class CandidateBarView: UIView {
         setNeedsLayout()
     }
 
-    func updateCandidates(_ newList: [PinyinCandidate], expanded: Bool, isIdlePredictionMode: Bool = false) {
-        // 防闪烁：refreshUI 在打字链路中高频触发，候选与状态均未变化时整体跳过
+    func updateCandidates(
+        _ newList: [PinyinCandidate],
+        expanded: Bool,
+        isIdlePredictionMode: Bool = false,
+        candidateGeneration: UInt64 = 0
+    ) {
+        // 防闪烁：refreshUI 在打字链路中高频触发，候选与状态均未变化时整体跳过。
         let signature = "\(isIdlePredictionMode)|" + newList.map { "\($0.word)\u{1}\($0.codeHint)\u{1}\($0.source)" }.joined(separator: "\u{2}")
-        if signature == lastSignature && expanded == lastExpanded { return }
+        let sameGeneration = lastCandidateGeneration == candidateGeneration && lastExpanded == expanded
+        if signature == lastSignature && expanded == lastExpanded && sameGeneration {
+            return
+        }
+
+        // 同一输入代际内的异步重排保留用户当前浏览位置；新输入或展开状态变化从头开始。
+        if sameGeneration && !candidates.isEmpty && !newList.isEmpty {
+            let visibleOldCount = min(candidates.count, min(buttonPool.count, 64))
+            let oldButtons = Array(buttonPool.prefix(visibleOldCount))
+            let oldFrames = oldButtons.map { button in
+                CGRect(
+                    x: stackView.frame.minX + button.frame.minX,
+                    y: stackView.frame.minY + button.frame.minY,
+                    width: button.bounds.width,
+                    height: button.bounds.height
+                )
+            }
+            pendingScrollAnchor = CandidateScrollAnchorPolicy.capture(
+                candidates: Array(candidates.prefix(oldButtons.count)),
+                itemFrames: oldFrames,
+                contentOffsetX: scrollView.contentOffset.x
+            )
+            pendingScrollReset = pendingScrollAnchor == nil
+        } else {
+            pendingScrollAnchor = nil
+            pendingScrollReset = true
+        }
+        lastCandidateGeneration = candidateGeneration
         lastSignature = signature
         lastExpanded = expanded
         self.candidates = newList
@@ -227,7 +286,6 @@ final class CandidateBarView: UIView {
             expandButton.isHidden = !showExpand
             dismissKeyboardButton.isHidden = showExpand
         }
-        scrollView.setContentOffset(.zero, animated: false)
         reloadButtons()
         setNeedsLayout()
     }

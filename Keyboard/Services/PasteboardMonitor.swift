@@ -42,13 +42,9 @@ final class PasteboardMonitor {
         let currentCount = pb.changeCount
 
         // 快速通路：changeCount 未变动且已有明确状态时，跳过重复的跨进程 hasStrings 与磁盘 JSON 解码
-        if !force && currentCount == lastObservedChangeCount {
-            if currentCount == dismissedChangeCount && bannerState == .hidden {
-                return
-            }
-            if currentCount == activeChangeCount && bannerState != .hidden {
-                return
-            }
+        if !force && currentCount == lastObservedChangeCount,
+           currentCount == activeChangeCount && bannerState != .hidden {
+            return
         }
         lastObservedChangeCount = currentCount
 

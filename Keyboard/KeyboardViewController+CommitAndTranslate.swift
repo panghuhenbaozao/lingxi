@@ -351,10 +351,12 @@ extension KeyboardViewController {
         translateDebounceWorkItem = nil
         translateTask?.cancel()
         translateTask = nil
+        translateRunGate.invalidate()
+        translateIsStreaming = false
     }
 
     func scheduleLiveTranslation(for source: String) {
-        translateDebounceWorkItem?.cancel()
+        cancelLiveTranslation()
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             cancelLiveTranslation()
@@ -392,6 +394,7 @@ extension KeyboardViewController {
         let sourceSnapshot = translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         let langSnapshot = settings.translateTargetLang
         let formalSnapshot = settings.translateFormalTone
+        cancelLiveTranslation()
         guard !sourceSnapshot.isEmpty else {
             cancelLiveTranslation()
             translatePreviewText = ""
@@ -403,7 +406,6 @@ extension KeyboardViewController {
 
         let cacheKey = "\(langSnapshot)|\(formalSnapshot)|\(sourceSnapshot)"
         if let cached = translateCache[cacheKey] {
-            translateTask?.cancel()
             translatePreviewText = cached
             translateIsStreaming = false
             translateErrorText = nil
@@ -426,7 +428,7 @@ extension KeyboardViewController {
             return
         }
 
-        translateTask?.cancel()
+        let expectedRunID = translateRunGate.begin()
         translatePreviewText = ""
         translateIsStreaming = true
         translateErrorText = nil
@@ -449,6 +451,7 @@ extension KeyboardViewController {
                     await MainActor.run { [weak self] in
                         guard let self,
                               self.isTranslateMode,
+                              self.translateRunGate.accepts(expectedRunID),
                               self.settings.translateTargetLang == langSnapshot,
                               self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
                             return
@@ -464,6 +467,7 @@ extension KeyboardViewController {
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.isTranslateMode,
+                          self.translateRunGate.accepts(expectedRunID),
                           self.settings.translateTargetLang == langSnapshot,
                           self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
                         return
@@ -481,6 +485,7 @@ extension KeyboardViewController {
                 await MainActor.run { [weak self] in
                     guard let self,
                           self.isTranslateMode,
+                          self.translateRunGate.accepts(expectedRunID),
                           self.settings.translateTargetLang == langSnapshot,
                           self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
                         return

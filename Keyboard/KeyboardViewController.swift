@@ -29,7 +29,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     var candidateService: CandidateService?
     var candidateComputeTask: Task<Void, Never>?
     var candidateGeneration: UInt64 = 0
-    var glideCandidatePriority: (generation: UInt64, candidates: [PinyinCandidate])?
+    var candidatePriorityState = CandidatePriorityState()
     let feedback = FeedbackManager()
     let pasteMonitor = PasteboardMonitor()
     /// 懒加载选词轻声播报器（仅在用户开启「长辈选词播报」时实例化，零常驻内存）
@@ -46,6 +46,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     var cachedAIContextCharLimit: Int = 240
     var cachedCustomPrompts: [CustomAIPromptTemplate] = []
     var cachedAIPipelines: [AIPromptPipeline] = []
+    /// 功能发现的已看记录：refreshToolbar 位于每键热路径，命中情境后复用本次键盘会话的内存快照，避免反复读 App Group 小文件。
+    var featureHintSeenStoreCache = FeatureHintSeenStoreCache()
     var resolvedTheme = ResolvedTheme.resolve(
         customization: ThemeCustomization(),
         isDarkAppearance: false,
@@ -124,7 +126,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         }
         v.onClose = { [weak self] in
             guard let self else { return }
-            self.isCandidatesExpanded = false
+            self.setCandidatesExpanded(false)
             self.updateVisiblePanel()
             self.refreshToolbar()
         }
@@ -303,6 +305,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     var translateSourceBuffer = ""
     var translatePreviewText = ""
     var translateIsStreaming = false
+    var translateRunGate = AIGenerationGate()
     var translateErrorText: String?
     var translateDebounceWorkItem: DispatchWorkItem?
     var translateTask: Task<Void, Never>?
@@ -470,6 +473,12 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         }
 
         adaptToHostTraits()
+        if hasDisappearedOnce && activePanel == .letters && !rawComposing.isEmpty {
+            // viewWillDisappear cancels the prior generation; rebuild retained composition before showing it again.
+            if editingSyllableIndex == nil {
+                recomputeCandidates(preserveCandidatePriority: true)
+            }
+        }
         updatePreferredHeight()
         updateReturnKeyAppearance()
         autoCapitalizeIfNeeded()
@@ -514,13 +523,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         hasDisappearedOnce = true
         postAppearWorkItem?.cancel()
         postAppearWorkItem = nil
-        translateDebounceWorkItem?.cancel()
-        translateDebounceWorkItem = nil
-        translateTask?.cancel()
-        translateTask = nil
-        candidateComputeTask?.cancel()
-        candidateComputeTask = nil
-        candidateGeneration &+= 1
+        cancelLiveTranslation()
+        invalidateCandidateComputation(preservingCandidatePriority: true)
         clearUndoBuffer()
         undoHideTimer?.invalidate()
         undoHideTimer = nil
@@ -1280,6 +1284,35 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
     // MARK: - 事件绑定
 
+    func setCandidatesExpanded(_ expanded: Bool) {
+        setCandidatesExpanded(expanded, requery: true)
+    }
+
+    func setCandidatesExpanded(_ expanded: Bool, requery: Bool) {
+        let wasExpanded = isCandidatesExpanded
+        guard wasExpanded != expanded else { return }
+        isCandidatesExpanded = expanded
+        if expanded {
+            syncExpandedCandidatesIfVisible()
+        } else if !rawComposing.isEmpty {
+            // Keep the collapsed bar within its candidate budget while the smaller async query runs.
+            currentCandidates = Array(currentCandidates.prefix(CandidateQueryPolicy.collapsedLimit))
+        }
+        let isEditingSyllable = editingSyllableIndex != nil
+        if !requery || isEditingSyllable {
+            invalidateCandidateComputation(preservingCandidatePriority: !isEditingSyllable)
+        }
+        if requery, CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(
+            fromExpanded: wasExpanded,
+            toExpanded: expanded,
+            hasComposition: !rawComposing.isEmpty,
+            isEditingSyllable: isEditingSyllable
+        ) {
+            // Recomputing also cancels any async result captured with the previous limit.
+            recomputeCandidates(preserveCandidatePriority: true)
+        }
+    }
+
     private func wireCallbacks() {
         toolbarView.onSelectCandidate = { [weak self] idx in
             self?.selectCandidate(at: idx)
@@ -1289,10 +1322,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         }
         toolbarView.onToggleExpandCandidates = { [weak self] in
             guard let self else { return }
-            self.isCandidatesExpanded.toggle()
-            if self.isCandidatesExpanded {
-                self.syncExpandedCandidatesIfVisible()
-            }
+            self.setCandidatesExpanded(!self.isCandidatesExpanded)
             self.updateVisiblePanel()
             self.refreshToolbar()
         }

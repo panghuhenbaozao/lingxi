@@ -185,7 +185,7 @@ extension KeyboardViewController {
             for c in (candidateComputeTask == nil ? currentCandidates : []) where seen.insert(c.word).inserted {
                 reordered.append(c)
             }
-            glideCandidatePriority = (candidateGeneration, reordered)
+            candidatePriorityState.replace(with: reordered, generation: candidateGeneration)
             currentCandidates = reordered
             if isCandidatesExpanded {
                 mountSubpanelIfNeeded(expandedCandidates)
@@ -672,7 +672,9 @@ extension KeyboardViewController {
             recomputeCandidates()
         case .pinWord(let word, let py):
             if !py.isEmpty {
-                engine?.userLexicon.learn(word: word, py: py)
+                if allowsPersonalLearning {
+                    engine?.userLexicon.learn(word: word, py: py)
+                }
                 engine?.userLexicon.togglePin(word: word, py: py)
                 invalidateEngineAndCandidateCaches()
                 recomputeCandidates()

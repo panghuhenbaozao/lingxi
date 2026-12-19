@@ -29,8 +29,12 @@ extension KeyboardViewController {
             screenshotPanel.cancelActiveWork()
         }
         let previousPanel = activePanel
+        if isCandidatesExpanded {
+            setCandidatesExpanded(false, requery: false)
+        } else {
+            invalidateCandidateComputation(preservingCandidatePriority: true)
+        }
         activePanel = target
-        isCandidatesExpanded = false
 
         // 首次切换到对应面板时按需懒创建并挂载 AutoLayout，冷启动不耗分毫内存
         switch target {
@@ -98,6 +102,9 @@ extension KeyboardViewController {
             }
         case .letters, .ai:
             break
+        }
+        if target == .letters, !rawComposing.isEmpty {
+            recomputeCandidates(preserveCandidatePriority: true)
         }
         refreshUI()
     }
@@ -308,7 +315,8 @@ extension KeyboardViewController {
             isIdlePredictionMode: isIdlePredictionMode,
             screenshotDetectedLabel: screenshotPillLabel,
             isIncognito: settings.incognitoModeEnabled,
-            impulseDraft: activeImpulseDraft
+            impulseDraft: activeImpulseDraft,
+            candidateGeneration: candidateGeneration
         )
         // 功能发现提示排在最后：顶栏更新完成后再出，避免被同一帧的布局覆盖。
         if let hint = idleFeatureHint {
@@ -320,6 +328,7 @@ extension KeyboardViewController {
 
     func enterRetroactiveSyllableEdit(at idx: Int) {
         guard currentTokens.indices.contains(idx), let engine else { return }
+        invalidateCandidateComputation(preservingCandidatePriority: false)
         if editingSyllableIndex == idx {
             editingSyllableIndex = nil
             if !savedSentenceCandidatesBeforeEdit.isEmpty {
