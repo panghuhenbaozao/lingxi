@@ -53,7 +53,7 @@ cd CloudflareWorker
 # 首次需要：npm i -D wrangler && npx wrangler login
 # 如使用 pnpm/yarn，命令等价，确保 wrangler 版本支持 D1 migrations。
 
-# 1) 应用 D1 迁移（仓库内 migrations/0001_initial_schema.sql、0002_relay_e2ee.sql、0003_auth_hardening.sql，幂等）
+# 1) 应用 D1 迁移（仓库内 migrations/0001_initial_schema.sql、0002_relay_e2ee.sql、0003_auth_hardening.sql、0004_sync_and_rate_limits.sql，幂等；0002 已改为仅新增 v2 表，不再在部署前删除旧表）
 npx wrangler d1 migrations apply lingxi-cloud-db --remote
 
 # 2) 设置服务端必需密钥/变量（只在 Cloudflare 保存，不写入仓库）
@@ -92,7 +92,8 @@ python Tools/probe_backend.py --admin-token-file ~/.lingxi-secrets/admin-token.t
 
 - **客户端需同步升级**：5.3.0 起通行密钥回调只携带 `code` + `state`，旧版 App 仍按 `payload` 解析会登录失败；Face ID 硬件密钥登录改为一次性挑战签名，旧版 App 直接提交 `hardwareID|timestamp` 会被 401 `INVALID_CHALLENGE` 拒绝。这是封堵回调伪造/重放的必要破坏性变更，请先发布 5.3.0 App 再切后端，或接受旧版客户端暂时无法使用这两种登录方式（邮箱/密码登录与已登录会话不受影响）。
 - **访问令牌**：新令牌带 `sid`；旧版无 `sid` 的访问令牌会立即 401，但旧版 App 的自动刷新会调用 `/api/v1/auth/refresh` 换取带 `sid` 的新令牌，通常无需手动重新登录（刷新令牌已吊销/过期的用户需要重新登录）。
-- **迁移 0003 为增量变更**（新建 `auth_codes`/`device_challenges` + `ALTER TABLE ... ADD COLUMN`），回滚 Worker 代码时无需回滚 schema；仍建议回滚前按 §5 导出/记录 Time Travel 书签。
+- **迁移 0003/0004 为增量变更**（认证加固表/列、lamport 索引与限流窗口），回滚 Worker 代码时无需回滚 schema；仍建议回滚前按 §5 导出/记录 Time Travel 书签。
+- **破坏性迁移 0005 只在部署后执行**：旧明文 `clipboard_relays` 表的删除位于 `migrations_post_deploy/0005_drop_legacy_relay.sql`，由 `deploy-worker.yml` 在新 Worker 通过验收探测后执行；部署前不要手工运行它，否则滚动窗口/回滚期间旧 Worker 会查询已删除的表。
 - **Sign in with Apple** 必须配置 `APPLE_CLIENT_ID`（或 `LINGXI_APPLE_CLIENT_ID` 自托管），否则 Apple 登录 fail-closed 503；部署流水线会直接失败。
 
 `probe_backend.py` 的通过条件：
@@ -139,7 +140,7 @@ curl -s -X POST https://lingxi-cloud.1455952.workers.dev/api/v1/relay/clipboard 
 
 - Worker：Cloudflare Dashboard → Workers → lingxi-cloud → Deployments → 选择上一版回滚。
 - Pages：Cloudflare Dashboard → Workers & Pages → lingxi-ime → Deployments → 选择上一版重新部署；**注意回滚 Pages 会让默认入口回到旧代码**，除非明确要恢复旧行为，否则应保持代理指向已修复 Worker。
-- D1：迁移目前有 `0001`、`0002`、`0003`（0002 删除旧明文 relay 表，0003 为认证加固增量表/列）；回滚前先导出：
+- D1：迁移目前有 `0001`、`0002`、`0003`、`0004`（均为部署前增量迁移；旧明文 relay 表删除为部署后 `migrations_post_deploy/0005_drop_legacy_relay.sql`）；回滚前先导出：
   `npx wrangler d1 export lingxi-cloud-db --remote --output backup.sql`。
 - 不要在未备份时执行破坏性 SQL。
 
