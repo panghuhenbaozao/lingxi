@@ -11,6 +11,8 @@ public enum CloudBackendError: LocalizedError, Equatable {
     case badRequest(String)
     case serverError(String)
     case networkFailure(String)
+    /// 服务端同步响应中的记录/冲突结构损坏或无法解密：必须显式暴露，绝不静默丢弃
+    case malformedSyncRecord(String)
 
     public var errorDescription: String? {
         switch self {
@@ -19,6 +21,7 @@ public enum CloudBackendError: LocalizedError, Equatable {
         case .badRequest(let msg): return msg
         case .serverError(let msg): return msg
         case .networkFailure(let msg): return msg
+        case .malformedSyncRecord(let msg): return msg
         }
     }
 }
@@ -1372,50 +1375,63 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
 
     public func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage {
         try enforceSyncPrivacy()
+        guard namespace.isKnownCloudNamespace else {
+            throw CloudBackendError.badRequest("未知同步命名空间，已拒绝拉取")
+        }
         guard isRealCloudAuthenticated else {
             return SyncPage(changes: [], nextCursor: since, hasMore: false)
         }
         let path = "/api/v1/sync/pull?namespace=\(namespace.rawValue)&since=\(since)&limit=100"
         let dict = try await requestJSON(method: "GET", path: path, body: nil, requireAuth: true)
-        let rawChanges = (dict["changes"] as? [[String: Any]]) ?? []
         let nextCursor = (dict["nextCursor"] as? NSNumber)?.uint64Value ?? since
         let hasMore = (dict["hasMore"] as? Bool) ?? false
 
         var undecryptableCount = 0
-        let changes: [SyncChange] = rawChanges.compactMap { item in
-            guard let ns = item["namespace"] as? String,
-                  let key = item["key"] as? String,
-                  let b64 = item["ciphertext"] as? String,
-                  let rawData = Data(base64Encoded: b64) else {
-                return nil
+        var malformedCount = 0
+        var changes: [SyncChange] = []
+        let rawChangeValues: [Any]
+        if let values = dict["changes"] as? [Any] {
+            rawChangeValues = values
+        } else if dict["changes"] == nil || (dict["changes"] as? NSNull) != nil {
+            rawChangeValues = []
+        } else {
+            rawChangeValues = []
+            malformedCount += 1
+        }
+        for value in rawChangeValues {
+            guard let item = value as? [String: Any],
+                  let parsed = SyncWireRecord.parse(item) else {
+                malformedCount += 1
+                continue
             }
-            let tomb = (item["tombstone"] as? Bool) ?? false
             let openedData: Data
-            if tomb {
-                openedData = rawData
-            } else if let plain = openPayloadIfNeeded(rawData) {
+            if parsed.tombstone {
+                openedData = parsed.rawCiphertext
+            } else if let plain = openPayloadIfNeeded(parsed.rawCiphertext) {
                 openedData = plain
             } else {
                 undecryptableCount += 1
-                return nil
+                continue
             }
-            let ts = (item["lamportTS"] as? NSNumber)?.uint64Value ?? 0
-            let dev = (item["deviceID"] as? String) ?? ""
-            let ver = (item["schemaVersion"] as? NSNumber)?.intValue ?? 1
-            return SyncChange(
-                namespace: SyncNamespace(rawValue: ns),
-                key: key,
+            changes.append(SyncChange(
+                namespace: parsed.namespace,
+                key: parsed.key,
                 ciphertext: openedData,
-                lamportTS: ts,
-                deviceID: dev,
-                tombstone: tomb,
-                schemaVersion: ver
-            )
+                lamportTS: parsed.lamportTS,
+                deviceID: parsed.deviceID,
+                tombstone: parsed.tombstone,
+                schemaVersion: parsed.schemaVersion
+            ))
         }
-        // 若本页存在无法用当前密钥解密的远端记录，禁止静默推进游标跳过服务端独有数据。
-        let safeNextCursor = undecryptableCount > 0 ? since : nextCursor
-        let safeHasMore = undecryptableCount > 0 ? false : hasMore
-        return SyncPage(changes: changes, nextCursor: safeNextCursor, hasMore: safeHasMore, undecryptable: undecryptableCount)
+        // 结构损坏或无法解密都必须冻结游标，绝不静默推进游标跳过服务端记录。
+        let blocked = undecryptableCount > 0 || malformedCount > 0
+        return SyncPage(
+            changes: changes,
+            nextCursor: blocked ? since : nextCursor,
+            hasMore: blocked ? false : hasMore,
+            undecryptable: undecryptableCount,
+            malformed: malformedCount
+        )
     }
 
     public func push(_ changes: [SyncChange]) async throws -> [SyncConflict] {
@@ -1429,6 +1445,9 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     ///   无需也无法被再次封装（再次封装会破坏迁移载荷）；普通 `push` 永远传 false。
     /// - Returns: 已解密的冲突列表，以及服务端返回的原始冲突条数（迁移时用于准确统计未被接受的记录）。
     private func pushChanges(_ changes: [SyncChange], alreadySealed: Bool) async throws -> (conflicts: [SyncConflict], rawConflictCount: Int) {
+        for change in changes where !change.namespace.isKnownCloudNamespace || change.key.isEmpty {
+            throw CloudBackendError.badRequest("同步记录命名空间或键无效，已拒绝上传")
+        }
         if !alreadySealed, changes.contains(where: { !$0.tombstone }) {
             // fail closed 前置检查：缺少客户端主密钥时在发出任何网络请求前直接抛错、不上传任何内容。
             // 纯墓碑推送不含内容载荷，保持原行为（tombstone handling stays as-is）。
@@ -1468,37 +1487,58 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 body: ["changes": serialized],
                 requireAuth: true
             )
-            let rawConflicts = (dict["conflicts"] as? [[String: Any]]) ?? []
-            rawConflictCount += rawConflicts.count
-            let chunkConflicts: [SyncConflict] = rawConflicts.compactMap { item in
-                guard let ns = item["namespace"] as? String,
-                      let key = item["key"] as? String,
-                      let srv = item["serverRecord"] as? [String: Any],
-                      let b64 = srv["ciphertext"] as? String,
-                      let rawData = Data(base64Encoded: b64) else {
-                    return nil
+            let rawConflictItems: [Any]
+            switch dict["conflicts"] {
+            case nil:
+                rawConflictItems = []
+            case let items as [Any]:
+                rawConflictItems = items
+            default:
+                throw CloudBackendError.malformedSyncRecord("同步冲突响应格式无效")
+            }
+            rawConflictCount += rawConflictItems.count
+            for element in rawConflictItems {
+                guard let item = element as? [String: Any],
+                      let nsRaw = item["namespace"] as? String, !nsRaw.isEmpty,
+                      let key = item["key"] as? String, !key.isEmpty,
+                      let srv = item["serverRecord"] as? [String: Any] else {
+                    throw CloudBackendError.malformedSyncRecord("同步冲突记录缺少必要字段")
                 }
-                let tomb = (srv["tombstone"] as? Bool) ?? false
+                let ns = SyncNamespace(rawValue: nsRaw)
+                guard ns.isKnownCloudNamespace else {
+                    throw CloudBackendError.malformedSyncRecord("同步冲突记录命名空间无效")
+                }
+                if let innerNs = srv["namespace"] as? String, innerNs != nsRaw {
+                    throw CloudBackendError.malformedSyncRecord("同步冲突记录命名空间不一致")
+                }
+                if let innerKey = srv["key"] as? String, innerKey != key {
+                    throw CloudBackendError.malformedSyncRecord("同步冲突记录键不一致")
+                }
+                var normalized = srv
+                normalized["namespace"] = nsRaw
+                normalized["key"] = key
+                guard let parsed = SyncWireRecord.parse(normalized) else {
+                    throw CloudBackendError.malformedSyncRecord("同步冲突记录结构或 base64 无效")
+                }
                 let openedData: Data
-                if tomb {
-                    openedData = rawData
-                } else if let plain = openPayloadIfNeeded(rawData) {
+                if parsed.tombstone {
+                    openedData = parsed.rawCiphertext
+                } else if let plain = openPayloadIfNeeded(parsed.rawCiphertext) {
                     openedData = plain
                 } else {
-                    return nil
+                    throw CloudBackendError.malformedSyncRecord("同步冲突记录无法用当前主密钥解密")
                 }
                 let record = SyncChange(
-                    namespace: SyncNamespace(rawValue: ns),
-                    key: key,
+                    namespace: parsed.namespace,
+                    key: parsed.key,
                     ciphertext: openedData,
-                    lamportTS: (srv["lamportTS"] as? NSNumber)?.uint64Value ?? 0,
-                    deviceID: (srv["deviceID"] as? String) ?? "",
-                    tombstone: tomb,
-                    schemaVersion: (srv["schemaVersion"] as? NSNumber)?.intValue ?? 1
+                    lamportTS: parsed.lamportTS,
+                    deviceID: parsed.deviceID,
+                    tombstone: parsed.tombstone,
+                    schemaVersion: parsed.schemaVersion
                 )
-                return SyncConflict(namespace: SyncNamespace(rawValue: ns), key: key, serverRecord: record)
+                allConflicts.append(SyncConflict(namespace: parsed.namespace, key: parsed.key, serverRecord: record))
             }
-            allConflicts.append(contentsOf: chunkConflicts)
             offset = end
         }
         return (allConflicts, rawConflictCount)

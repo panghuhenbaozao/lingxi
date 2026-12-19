@@ -1,0 +1,494 @@
+{
+  "schema": 1,
+  "generated_on": "2026-12-20",
+  "description": "Hash lock for bundled third-party/project data inputs and generated resources. This is a provenance manifest, not a claim of license completeness; see THIRD_PARTY_LICENSES.md for unverified items.",
+  "hash_algorithm": "sha256",
+  "notes": [
+    "bundled_in_ipa reflects project.yml: only Keyboard/Resources/pinyin.sqlite and Keyboard/Resources/supplement_lexicon.tsv are copied into the LingxiKeyboard extension resources; WowType zh-extra.tsv is embedded indirectly via Shared/EmojiCatalog.swift.",
+    "Files under Tools/data/rime_ice, rime_u and rime_wubi are git-ignored raw upstream downloads; tests skip them with a note when absent.",
+    "Upstream comparisons were performed on 2026-12-20 over HTTPS; upstream main may move afterwards."
+  ],
+  "files": [
+    {
+      "path": "Tools/data/rime_ice/8105.dict.yaml",
+      "size": 115728,
+      "sha256": "1f9a42b91dea6982baee2551981780271aeffd78876662b9c9f324e56b37b120",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: rime-ice 8105 single-character table",
+      "license": "GPL-3.0 (rime-ice compilation; contains entries from secondary sources listed in the file header whose separate terms were not independently verified)",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "none; used unchanged as high-frequency single-character seed",
+      "upstream": {
+        "name": "iDvel/rime-ice",
+        "url": "https://github.com/iDvel/rime-ice",
+        "file_url": "https://github.com/iDvel/rime-ice/blob/main/cn_dicts/8105.dict.yaml",
+        "version": "2026-08-16",
+        "checked_on": "2026-12-20",
+        "match": "identical-to-upstream-main",
+        "license_evidence": "https://github.com/iDvel/rime-ice/blob/main/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_ice/base.dict.yaml",
+      "size": 16609062,
+      "sha256": "c1f07daa4680a437a04169211e4a80b19923fd61cff322753d3ee98a7e1bffc8",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: rime-ice base phrase lexicon (weight threshold applied in build_dict.py)",
+      "license": "GPL-3.0 (rime-ice compilation; contains entries from secondary sources listed in the file header whose separate terms were not independently verified)",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "unmodified local snapshot; upstream main has moved since download (2026-11-18)",
+      "upstream": {
+        "name": "iDvel/rime-ice",
+        "url": "https://github.com/iDvel/rime-ice",
+        "file_url": "https://github.com/iDvel/rime-ice/blob/main/cn_dicts/base.dict.yaml",
+        "version": "2026-11-01",
+        "checked_on": "2026-12-20",
+        "match": "differs-from-upstream-main",
+        "license_evidence": "https://github.com/iDvel/rime-ice/blob/main/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_ice/ext.dict.yaml",
+      "size": 11923503,
+      "sha256": "f713d82f5a3c38bf955fef631353c6bd08c3e1ae6674d7db0c4f286480d760a1",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: rime-ice extended lexicon (3-character entries and weight >= 240 four-character entries selected)",
+      "license": "GPL-3.0 (rime-ice compilation; contains entries from secondary sources listed in the file header whose separate terms were not independently verified)",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "unmodified local snapshot; upstream main has moved since download (2026-11-18)",
+      "upstream": {
+        "name": "iDvel/rime-ice",
+        "url": "https://github.com/iDvel/rime-ice",
+        "file_url": "https://github.com/iDvel/rime-ice/blob/main/cn_dicts/ext.dict.yaml",
+        "version": "2026-11-01",
+        "checked_on": "2026-12-20",
+        "match": "differs-from-upstream-main",
+        "license_evidence": "https://github.com/iDvel/rime-ice/blob/main/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_ice/others.dict.yaml",
+      "size": 17454,
+      "sha256": "c7475d773e619f61b88d47fa8ec789aba02aa0d1c98edaed309e53487b048b32",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: rime-ice miscellaneous entries",
+      "license": "GPL-3.0 (rime-ice compilation; contains entries from secondary sources listed in the file header whose separate terms were not independently verified)",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "none",
+      "upstream": {
+        "name": "iDvel/rime-ice",
+        "url": "https://github.com/iDvel/rime-ice",
+        "file_url": "https://github.com/iDvel/rime-ice/blob/main/cn_dicts/others.dict.yaml",
+        "version": "2026-08-08",
+        "checked_on": "2026-12-20",
+        "match": "identical-to-upstream-main",
+        "license_evidence": "https://github.com/iDvel/rime-ice/blob/main/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_ice/en.dict.yaml",
+      "size": 371066,
+      "sha256": "1049164da983c1c5a933d6401df9a8e5f8a378b0c67b102e0f75f0a65226ec44",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: rime-ice English lexicon",
+      "license": "GPL-3.0 (rime-ice compilation; contains entries from secondary sources listed in the file header whose separate terms were not independently verified)",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "none",
+      "upstream": {
+        "name": "iDvel/rime-ice",
+        "url": "https://github.com/iDvel/rime-ice",
+        "file_url": "https://github.com/iDvel/rime-ice/blob/main/en_dicts/en.dict.yaml",
+        "version": "2026-10-01",
+        "checked_on": "2026-12-20",
+        "match": "identical-to-upstream-main",
+        "license_evidence": "https://github.com/iDvel/rime-ice/blob/main/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_ice/en_ext.dict.yaml",
+      "size": 52724,
+      "sha256": "c8648c1dc1ad691c77ef29525244d42482b2e8bcabe08355baec241f563306a2",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: rime-ice English abbreviations / internet terms",
+      "license": "GPL-3.0 (rime-ice compilation; contains entries from secondary sources listed in the file header whose separate terms were not independently verified)",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "unmodified local snapshot; upstream main has moved since download (2026-11-18)",
+      "upstream": {
+        "name": "iDvel/rime-ice",
+        "url": "https://github.com/iDvel/rime-ice",
+        "file_url": "https://github.com/iDvel/rime-ice/blob/main/en_dicts/en_ext.dict.yaml",
+        "version": "2026-10-29",
+        "checked_on": "2026-12-20",
+        "match": "differs-from-upstream-main",
+        "license_evidence": "https://github.com/iDvel/rime-ice/blob/main/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_u/radical_pinyin.dict.yaml",
+      "size": 2167717,
+      "sha256": "298bb907aff1d17fdc34e097f35dcfd3547e8a28d2640fa2c87340ce7e2ce058",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: radical decomposition (U-mode) table",
+      "license": "GPL-3.0",
+      "license_status": "verified-upstream-license-file",
+      "modification": "none upstream; filtered/derived into chaizi table by Tools/build_dict.py",
+      "upstream": {
+        "name": "mirtlecn/rime-radical-pinyin",
+        "url": "https://github.com/mirtlecn/rime-radical-pinyin",
+        "file_url": "https://github.com/mirtlecn/rime-radical-pinyin/blob/master/radical_pinyin.dict.yaml",
+        "version": "2026.06.18",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-master",
+        "license_evidence": "https://github.com/mirtlecn/rime-radical-pinyin/blob/master/LICENSE (GPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_u/stroke.dict.yaml",
+      "size": 3396330,
+      "sha256": "b3e93dce89c185f45c3d6e189b86b3a8626913352cc85e1094c786579a665791",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: five-stroke reverse lookup (U-mode) table",
+      "license": "LGPL-3.0 (rime-stroke); file header also credits CNS11643 (Taiwan NDC) and forum-contributed strokes with no separate license text in the file",
+      "license_status": "verified-upstream-license-file; secondary-upstream-terms-unverified",
+      "modification": "none upstream; filtered/derived into strokes table by Tools/build_dict.py",
+      "upstream": {
+        "name": "rime/rime-stroke",
+        "url": "https://github.com/rime/rime-stroke",
+        "file_url": "https://github.com/rime/rime-stroke/blob/master/stroke.dict.yaml",
+        "version": "2.0",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-master",
+        "license_evidence": "https://github.com/rime/rime-stroke/blob/master/LICENSE (LGPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/rime_wubi/wubi86.dict.yaml",
+      "size": 2289545,
+      "sha256": "f833d86b72341fe82e069a425b6625f29ef85f1bc0f34f6fb7975fe514888b5a",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": false,
+      "role": "build input: Wubi 86 code table",
+      "license": "LGPL-3.0",
+      "license_status": "verified-upstream-license-file",
+      "modification": "none upstream; parsed into wubi table by Tools/build_dict.py",
+      "upstream": {
+        "name": "rime/rime-wubi",
+        "url": "https://github.com/rime/rime-wubi",
+        "file_url": "https://github.com/rime/rime-wubi/blob/master/wubi86.dict.yaml",
+        "version": "0.7",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-master",
+        "license_evidence": "https://github.com/rime/rime-wubi/blob/master/LICENSE (LGPL-3.0, verified 2026-12-20)"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/wowtype/hotwords.tsv",
+      "size": 8580,
+      "sha256": "16533917b46a761af1a1c673c1d8b0a20e1d62c4d282ad87c9a38daac8c3352d",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "build input: WowType curated hotwords (boost-only)",
+      "license": "MIT (file header); WowType repository is MIT OR Apache-2.0",
+      "license_status": "declared-in-file-header",
+      "modification": "unmodified local snapshot; upstream main has moved",
+      "upstream": {
+        "name": "Gloridust/WowType",
+        "url": "https://github.com/Gloridust/WowType",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/data/hotwords.tsv",
+        "version": "local snapshot 2026-11-19; upstream main differs as of 2026-12-20",
+        "checked_on": "2026-12-20",
+        "match": "differs-from-upstream-main",
+        "license_evidence": "file header states WowType-authored MIT; repository README states dual MIT / Apache-2.0"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/wowtype/blocklist.tsv",
+      "size": 247,
+      "sha256": "1477f1a7510dbca413863e78a0117f065e2870fbd8613619beab4e1554333aef",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "build input: words removed from merged lexicon",
+      "license": "MIT OR Apache-2.0 (WowType)",
+      "license_status": "verified-upstream-repository-license",
+      "modification": "none",
+      "upstream": {
+        "name": "Gloridust/WowType",
+        "url": "https://github.com/Gloridust/WowType",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/data/blocklist.tsv",
+        "version": "same as upstream main on 2026-12-20",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-main",
+        "license_evidence": "repository README states dual MIT / Apache-2.0"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/wowtype/rime-ice-freq.tsv",
+      "size": 1124,
+      "sha256": "58092ae0577cc3b21fc4aac95e382869cb4a79bf1c4504fd5b946f5591ada868",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "build input: WowType frequency corrections for rime-ice words (boost-only)",
+      "license": "MIT OR Apache-2.0 (WowType)",
+      "license_status": "verified-upstream-repository-license",
+      "modification": "none",
+      "upstream": {
+        "name": "Gloridust/WowType",
+        "url": "https://github.com/Gloridust/WowType",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/data/rime-ice-freq.tsv",
+        "version": "same as upstream main on 2026-12-20",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-main",
+        "license_evidence": "repository README states dual MIT / Apache-2.0"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/wowtype/tatoeba-freq.tsv",
+      "size": 381034,
+      "sha256": "66cb1ac5055cda786531f0ea9ca6125c23cfc50fae18a2d03ded61252dba4132",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "build input: word-frequency counts derived from Tatoeba Chinese sentences",
+      "license": "CC BY 2.0 FR (Tatoeba-derived frequency counts; attribution: Tatoeba contributors) + MIT OR Apache-2.0 (WowType curation)",
+      "license_status": "declared-in-file-header",
+      "modification": "unmodified local copy; only aggregated word counts, no sentences",
+      "upstream": {
+        "name": "Gloridust/WowType / Tatoeba",
+        "url": "https://tatoeba.org",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/data/tatoeba-freq.tsv",
+        "version": "Tatoeba cmn export 2026-11-05; file same as upstream main on 2026-12-20",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-main",
+        "license_evidence": "file header credits Tatoeba contributors under CC BY 2.0 FR; source sentence export sha256 d603c1b9c67fb7a5a68c56fe6df5c935025ca1f36a1f9a912c33ed6dbed91743"
+      },
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/wowtype/zh-extra.tsv",
+      "size": 2358,
+      "sha256": "fdd4ff7c70bd4d3d8bd0c94ef44dfb8308c35e91608df815ed8cc50d64cac026",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "source for emoji word recommendations; not read by the build, mirrored into Shared/EmojiCatalog.swift",
+      "license": "MIT OR Apache-2.0 (WowType)",
+      "license_status": "verified-upstream-repository-license",
+      "modification": "none; subset transcribed into Shared/EmojiCatalog.swift",
+      "upstream": {
+        "name": "Gloridust/WowType",
+        "url": "https://github.com/Gloridust/WowType",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/core/src/emoji/zh-extra.tsv",
+        "version": "same as upstream main on 2026-12-20",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-main",
+        "license_evidence": "repository README states dual MIT / Apache-2.0; file header says hand-curated"
+      }
+    },
+    {
+      "path": "Tools/data/wowtype/regress.tsv",
+      "size": 2392,
+      "sha256": "49c2c53c85994a8d5049cbc07aebe6f3ea8d7b4281548b68374a86e538e70eff",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": true,
+      "required_in_workspace": true,
+      "role": "golden input-method regression suite used by Tools/engine_prototype.py and Tests/EngineGoldenTests.swift",
+      "license": "unverified (attributed to WowType, MIT OR Apache-2.0)",
+      "license_status": "unverified",
+      "modification": "local copy of WowType-style regression fixture; upstream file not found at data/regress.tsv",
+      "upstream": {
+        "name": "Gloridust/WowType (attributed)",
+        "url": "https://github.com/Gloridust/WowType",
+        "version": "local snapshot 2026-11-19",
+        "checked_on": "2026-12-20",
+        "match": "not-found-at-upstream-data-path",
+        "license_evidence": "no per-file license text; attribution to WowType only, upstream location not verified on 2026-12-20"
+      }
+    },
+    {
+      "path": "Tools/data/wowtype/blend-freq.py",
+      "size": 3250,
+      "sha256": "fa6a6d5b61ce995df8dca6b5ed86c0051e0cbc7b23b7fe23f418b88634dd7d3f",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "reference script copied from WowType; not invoked by any Lingxi build or test",
+      "license": "MIT OR Apache-2.0 (WowType)",
+      "license_status": "verified-upstream-repository-license",
+      "modification": "none",
+      "upstream": {
+        "name": "Gloridust/WowType",
+        "url": "https://github.com/Gloridust/WowType",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/tools/blend-freq.py",
+        "version": "same as upstream main on 2026-12-20",
+        "checked_on": "2026-12-20",
+        "match": "byte-identical-to-upstream-main",
+        "license_evidence": "repository README states dual MIT / Apache-2.0"
+      }
+    },
+    {
+      "path": "Tools/data/wowtype/wubi2tsv.py",
+      "size": 5033,
+      "sha256": "6fb2639acf2c1b65446ab5afeaabce3e5da63ead1f55cbc86acf0045c8bac3dd",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "reference script copied from WowType; not invoked by any Lingxi build or test (Tools/build_dict.py reimplements the rules)",
+      "license": "MIT OR Apache-2.0 (WowType)",
+      "license_status": "verified-upstream-repository-license",
+      "modification": "locally modified copy of WowType script; exact diff not audited",
+      "upstream": {
+        "name": "Gloridust/WowType",
+        "url": "https://github.com/Gloridust/WowType",
+        "file_url": "https://github.com/Gloridust/WowType/blob/main/tools/wubi2tsv.py",
+        "version": "upstream main on 2026-12-20 is 4751 bytes; local is 5033 bytes",
+        "checked_on": "2026-12-20",
+        "match": "differs-from-upstream-main",
+        "license_evidence": "repository README states dual MIT / Apache-2.0"
+      }
+    },
+    {
+      "path": "Tools/data/extra_words.txt",
+      "size": 2530,
+      "sha256": "f4b00af44eb567264448393cae64555b0fb00d47a3cb8d3c05ceaddb1507a5e2",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "build input: Lingxi curated additional modern words",
+      "license": "MIT (project-authored; underlying sources unverified)",
+      "license_status": "project-authored",
+      "modification": "Lingxi-authored",
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/china_geo.tsv",
+      "size": 182773,
+      "sha256": "cf094a303dccbd1942743295d1ffd0b4776c1958eff78cf6b7301c8dddda14a1",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "build input: China administrative divisions and landmark lexicon",
+      "license": "MIT (project-authored generator output; underlying official-division dataset unverified)",
+      "license_status": "project-authored; underlying-source-unverified",
+      "modification": "auto-generated; generation script not committed in this repository",
+      "feeds": [
+        "Keyboard/Resources/pinyin.sqlite"
+      ]
+    },
+    {
+      "path": "Tools/data/lingxi_challenge_v1.json",
+      "size": 26793,
+      "sha256": "ad31237474b67e1a519f7563de88643005568c3a5204924ff6f893d728637d4f",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "synthetic input-challenge evaluation dataset (docs/features/input-challenge.md)",
+      "license": "MIT (project-authored synthetic data)",
+      "license_status": "project-authored",
+      "modification": "Lingxi-authored synthetic data"
+    },
+    {
+      "path": "Tools/data/lingxi_input_eval.json",
+      "size": 88712,
+      "sha256": "17a31a6a338267d41712b62eead8cdea77ce961e11a828698d16fed2795efde9",
+      "bundled_in_ipa": false,
+      "bundled_in_tests": false,
+      "required_in_workspace": true,
+      "role": "synthetic input-quality evaluation dataset (docs/INPUT_QUALITY_EVALUATION.md)",
+      "license": "MIT (project-authored synthetic data)",
+      "license_status": "project-authored",
+      "modification": "Lingxi-authored synthetic data"
+    }
+  ],
+  "generated_resources": [
+    {
+      "path": "Keyboard/Resources/pinyin.sqlite",
+      "role": "compiled offline dictionary database",
+      "generator": "Tools/build_dict.py",
+      "notes": "SQLite meta: version=5, entries=408728, en_entries=22370, bigrams=206144, wubi_entries=93515, chaizi_entries=38460, stroke_entries=35907, glide_entries=20000; bundled copy in Lingxi-unsigned.ipa matches this hash (checked 2026-12-20).",
+      "required_in_workspace": false,
+      "size": 53559296,
+      "sha256": "b30e4cee0d05cd2f4ff655c0003fa85fcdfd63a36310c6639983b07c5d3b1b6a",
+      "bundled_in_ipa": true
+    },
+    {
+      "path": "Keyboard/Resources/supplement_lexicon.tsv",
+      "role": "supplementary rare-character readings and curated phrases",
+      "generator": "Tools/build_supplement_lexicon.py",
+      "notes": "Existing Lingxi-unsigned.ipa carries an older 137666-byte copy (sha256 bbd72a19c622013182633f355204560ad7e5b639a565b78dc36f38c75e2feee3), so the checked-in .ipa is stale relative to this file.",
+      "required_in_workspace": false,
+      "size": 140331,
+      "sha256": "32048716a719be9eb60f73a188fbe4687080b9387f3e47865c225a29dabeb586",
+      "bundled_in_ipa": true
+    },
+    {
+      "path": "Shared/EmojiCatalog.swift",
+      "role": "Swift source embedding emoji word recommendations adapted from Tools/data/wowtype/zh-extra.tsv and emoji/CLDR-style keyword tables",
+      "generator": "hand-maintained Swift source (not generated by a script)",
+      "notes": "Contains a transcription of WowType zh-extra.tsv (MIT OR Apache-2.0); emoji keyword tables may derive from Unicode CLDR (Unicode License v3) but that derivation is unverified for this file.",
+      "required_in_workspace": true,
+      "size": 31356,
+      "sha256": "be058c2b411d838c7def5ed60a03591d63e97f59a40da2979bcecb7e6c1c8db3",
+      "bundled_in_ipa": true
+    }
+  ]
+}

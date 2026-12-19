@@ -60,6 +60,43 @@ public struct SyncNamespace: RawRepresentable, Equatable, Hashable, Codable {
     public static let aiUsage = SyncNamespace(rawValue: "ai_usage")
     public static let writingLibrary = SyncNamespace(rawValue: "writing_library")
     public static let fillCards = SyncNamespace(rawValue: "fill_cards")
+
+    /// 是否属于已知云同步命名空间；拒绝任意字符串作为命名空间写入/请求路径。
+    public var isKnownCloudNamespace: Bool {
+        SyncNamespace.allCloudSyncNamespaces.contains(self)
+    }
+}
+
+/// 服务端同步记录线格式（JSON 字典）的严格解析结果。
+struct SyncWireRecord: Equatable {
+    let namespace: SyncNamespace
+    let key: String
+    let rawCiphertext: Data
+    let lamportTS: UInt64
+    let deviceID: String
+    let tombstone: Bool
+    let schemaVersion: Int
+
+    /// 缺少必填字段、非法 base64、空键或未知命名空间一律返回 nil，由调用方计入 malformed 或抛错，绝不静默丢弃。
+    static func parse(_ item: [String: Any], requireKnownNamespace: Bool = true) -> SyncWireRecord? {
+        guard let nsRaw = item["namespace"] as? String, !nsRaw.isEmpty,
+              let key = item["key"] as? String, !key.isEmpty,
+              let b64 = item["ciphertext"] as? String,
+              let rawData = Data(base64Encoded: b64) else {
+            return nil
+        }
+        let namespace = SyncNamespace(rawValue: nsRaw)
+        if requireKnownNamespace, !namespace.isKnownCloudNamespace { return nil }
+        return SyncWireRecord(
+            namespace: namespace,
+            key: key,
+            rawCiphertext: rawData,
+            lamportTS: (item["lamportTS"] as? NSNumber)?.uint64Value ?? 0,
+            deviceID: (item["deviceID"] as? String) ?? "",
+            tombstone: (item["tombstone"] as? Bool) ?? false,
+            schemaVersion: (item["schemaVersion"] as? NSNumber)?.intValue ?? 1
+        )
+    }
 }
 
 /// 单条同步变更。value 由调用方加密（E2EE 层负责），协议层不感知加密细节。
@@ -104,12 +141,20 @@ public struct SyncPage: Equatable, Codable {
     public let hasMore: Bool
     /// 本页无法用当前密钥解密的记录数；> 0 时客户端禁止推进游标
     public let undecryptable: Int
+    /// 本页结构损坏（缺字段 / 非法 base64 / 未知命名空间）的记录数；> 0 时同样禁止推进游标
+    public let malformed: Int
 
-    public init(changes: [SyncChange], nextCursor: UInt64, hasMore: Bool, undecryptable: Int = 0) {
+    public init(changes: [SyncChange], nextCursor: UInt64, hasMore: Bool, undecryptable: Int = 0, malformed: Int = 0) {
         self.changes = changes
         self.nextCursor = nextCursor
         self.hasMore = hasMore
         self.undecryptable = max(0, undecryptable)
+        self.malformed = max(0, malformed)
+    }
+
+    /// 存在任何无法安全处理的记录时必须冻结游标并停止翻页。
+    public var requiresCursorFreeze: Bool {
+        undecryptable > 0 || malformed > 0
     }
 
     public init(from decoder: Decoder) throws {
@@ -118,6 +163,7 @@ public struct SyncPage: Equatable, Codable {
         nextCursor = try c.decode(UInt64.self, forKey: .nextCursor)
         hasMore = try c.decode(Bool.self, forKey: .hasMore)
         undecryptable = max(0, try c.decodeIfPresent(Int.self, forKey: .undecryptable) ?? 0)
+        malformed = max(0, try c.decodeIfPresent(Int.self, forKey: .malformed) ?? 0)
     }
 }
 

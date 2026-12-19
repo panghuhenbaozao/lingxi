@@ -40,6 +40,10 @@ class ConsentRequiredError(Exception):
     """Raised when a user has not explicitly opted into typing analytics."""
 
 
+class UnauthorizedServiceKeyError(Exception):
+    """Raised when a B2B X-Service-Key is missing or invalid (401, parity with Worker)."""
+
+
 class PayloadTooLargeError(ValueError):
     """Raised when the HTTP request body exceeds the configured byte cap."""
 
@@ -96,6 +100,22 @@ class BatchTooLargeError(ValueError):
     """Raised when a batch array exceeds the endpoint maximum."""
 
 
+class BadRequestError(ValueError):
+    """Raised when a request payload fails validation and maps to 400 BAD_REQUEST."""
+
+    def __init__(self, message: str, extra_fields: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.extra_fields = extra_fields or {}
+
+
+class RateLimitedError(Exception):
+    """Raised when a DB-backed rate limit is exceeded; maps to 429 RATE_LIMITED + Retry-After."""
+
+    def __init__(self, message: str, retry_after: int = 60) -> None:
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after))
+
+
 SERVER_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = SERVER_DIR / "schema.sql"
 DASHBOARD_HTML_PATH = SERVER_DIR / "dashboard.html"
@@ -118,8 +138,20 @@ REPLAY_WINDOW_SECONDS = 300  # L3: 5 分钟防重放时间窗
 MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 MAX_AUTH_BODY_BYTES = 256 * 1024
 MAX_SYNC_PUSH_CHANGES = 200
+MAX_SYNC_NAMESPACE_CHARS = 64
+MAX_SYNC_KEY_CHARS = 256
+MAX_SYNC_DEVICE_ID_CHARS = 128
+MAX_SYNC_CIPHERTEXT_CHARS = 2 * 1024 * 1024
+MAX_SYNC_LAMPORT_TS = (1 << 53) - 1
+MAX_SYNC_SCHEMA_VERSION = 2147483647
 MAX_TYPING_EVENTS_BATCH = 100
 MAX_API_USAGE_BATCH = 100
+MAX_LEXICON_HABITS_WORDS = 200
+MAX_LEXICON_HABITS_WORD_CHARS = 64
+MAX_LEXICON_HABITS_DOMAIN_KEYS = 50
+ANALYTICS_RATE_WINDOW_SECONDS = 3600
+B2B_RATE_WINDOW_SECONDS = 60
+RATE_LIMIT_MAX_WINDOW_SECONDS = 3600
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _RSA_SHA256_DIGESTINFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 _APPLE_JWKS_LOCK = threading.Lock()
@@ -231,6 +263,145 @@ def _b64url_decode(text: str) -> bytes:
 
 def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def clamp_rate_limit(value: Any, fallback: int = 120) -> int:
+    """Clamp a B2B per-minute rate limit into 1..1000, falling back for missing/invalid input (Worker parity)."""
+    if value is None or value == "" or isinstance(value, bool):
+        return fallback
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if num != num or num in (float("inf"), float("-inf")):
+        return fallback
+    return min(1000, max(1, int(num)))
+
+
+def _is_js_integer(value: Any) -> bool:
+    """True when JSON value would satisfy JS Number.isInteger (accepts int and integral float, rejects bool/NaN)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return value == value and value not in (float("inf"), float("-inf")) and value.is_integer()
+    return False
+
+
+def normalize_sync_change(item: Any, default_device_id: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, str]]]:
+    """Validate one sync push change exactly like the Cloudflare Worker (P1-1).
+
+    Returns (normalized_change, rejected_fields). Does not enforce an LXE prefix so legacy LXE1 records
+    and existing fixtures such as "AA==" remain acceptable; ciphertext must be a string.
+    """
+    rejected: List[Dict[str, str]] = []
+
+    def reject(field: str, reason: str) -> None:
+        rejected.append({"field": field, "reason": reason})
+
+    if not isinstance(item, dict):
+        reject("change", "must be an object")
+        return None, rejected
+    raw_ns = item.get("namespace")
+    ns = raw_ns.strip() if isinstance(raw_ns, str) else ""
+    if not ns:
+        reject("namespace", "must be a non-empty string")
+    elif len(ns) > MAX_SYNC_NAMESPACE_CHARS:
+        reject("namespace", f"must be at most {MAX_SYNC_NAMESPACE_CHARS} characters")
+
+    raw_key = item.get("key")
+    key = raw_key.strip() if isinstance(raw_key, str) else ""
+    if not key:
+        reject("key", "must be a non-empty string")
+    elif len(key) > MAX_SYNC_KEY_CHARS:
+        reject("key", f"must be at most {MAX_SYNC_KEY_CHARS} characters")
+
+    ct = item.get("ciphertext")
+    if not isinstance(ct, str):
+        reject("ciphertext", "must be a string")
+    elif len(ct) > MAX_SYNC_CIPHERTEXT_CHARS:
+        reject("ciphertext", f"must be at most {MAX_SYNC_CIPHERTEXT_CHARS} characters")
+
+    raw_lt = item.get("lamportTS")
+    if not _is_js_integer(raw_lt) or raw_lt < 0 or raw_lt > MAX_SYNC_LAMPORT_TS:
+        reject("lamportTS", "must be a non-negative integer")
+
+    raw_sv = item.get("schemaVersion", 1)
+    if raw_sv is None:
+        raw_sv = 1
+    if not _is_js_integer(raw_sv) or raw_sv < 1 or raw_sv > MAX_SYNC_SCHEMA_VERSION:
+        reject("schemaVersion", "must be a positive integer")
+
+    raw_dev = item.get("deviceID")
+    if raw_dev is None or raw_dev == "":
+        dev = default_device_id
+    elif not isinstance(raw_dev, str):
+        reject("deviceID", "must be a string")
+        dev = default_device_id
+    else:
+        dev = raw_dev.strip() or default_device_id
+        if len(dev) > MAX_SYNC_DEVICE_ID_CHARS:
+            reject("deviceID", f"must be at most {MAX_SYNC_DEVICE_ID_CHARS} characters")
+
+    raw_nonce = item.get("nonce")
+    nonce = raw_nonce[:256] if isinstance(raw_nonce, str) else ""
+
+    if rejected:
+        return None, rejected
+    return {
+        "namespace": ns,
+        "key": key,
+        "ciphertext": ct,
+        "nonce": nonce,
+        "lamport_ts": int(raw_lt),
+        "device_id": dev,
+        "tombstone": 1 if item.get("tombstone") else 0,
+        "schema_version": int(raw_sv),
+    }, rejected
+
+
+def normalize_sync_changes(changes: Any, default_device_id: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Validate every change in a push batch; invalid entries are reported with their batch index."""
+    if not isinstance(changes, list):
+        raise BadRequestError("changes 必须为数组")
+    if len(changes) > MAX_SYNC_PUSH_CHANGES:
+        raise BatchTooLargeError(f"单次同步变更条数不能超过 {MAX_SYNC_PUSH_CHANGES} 条")
+    normalized: List[Dict[str, Any]] = []
+    invalid: List[Dict[str, Any]] = []
+    for index, item in enumerate(changes):
+        value, rejected = normalize_sync_change(item, default_device_id)
+        if rejected:
+            invalid.append({"index": index, "fields": rejected})
+        else:
+            assert value is not None
+            normalized.append(value)
+    if invalid:
+        raise BadRequestError("同步变更条目无效", {"rejected": invalid})
+    return normalized, invalid
+
+
+def validate_lexicon_habits_payload(payload: Any) -> None:
+    """Enforce Worker-parity caps for POST /api/v1/analytics/lexicon-habits (P1-8)."""
+    if not isinstance(payload, dict):
+        raise BadRequestError("请求体必须为对象")
+    raw_scores = payload.get("domainScores")
+    if raw_scores is not None:
+        if not isinstance(raw_scores, dict):
+            raise BadRequestError("domainScores 必须为对象")
+        if len(raw_scores) > MAX_LEXICON_HABITS_DOMAIN_KEYS:
+            raise BatchTooLargeError(f"domainScores 领域数量不能超过 {MAX_LEXICON_HABITS_DOMAIN_KEYS} 个")
+    raw_words = payload.get("words")
+    if raw_words is not None:
+        if not isinstance(raw_words, list):
+            raise BadRequestError("words 必须为数组")
+        if len(raw_words) > MAX_LEXICON_HABITS_WORDS:
+            raise BatchTooLargeError(f"words 词条数量不能超过 {MAX_LEXICON_HABITS_WORDS} 个")
+        for w in raw_words:
+            if not isinstance(w, str):
+                raise BadRequestError("words 词条必须为字符串")
+            if len(w.strip()) > MAX_LEXICON_HABITS_WORD_CHARS:
+                raise BadRequestError(f"单个词条长度不能超过 {MAX_LEXICON_HABITS_WORD_CHARS} 个字符")
 
 
 def _normalize_jwt_token(raw_token: str) -> Optional[str]:
@@ -862,6 +1033,7 @@ class LingxiDatabase:
         self._lock = threading.RLock()
         self._init_schema()
         self.purge_expired_clipboard_relays()
+        self.purge_expired_rate_limit_windows()
         secret = self._resolve_or_init_jwt_secret(jwt_secret)
         self.jwt_secret = secret
         self.jwt = JWTCodec(secret)
@@ -888,6 +1060,9 @@ class LingxiDatabase:
                 conn.close()
 
     def _connect(self) -> sqlite3.Connection:
+        # isolation_level stays at sqlite3's legacy default (""): DML implicitly opens a transaction and
+        # callers commit explicitly. Atomic multi-statement writers (sync_push / consume_rate_limit) issue
+        # an explicit BEGIN IMMEDIATE so cross-process writers serialize and roll back on error.
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -904,6 +1079,69 @@ class LingxiDatabase:
             raise ConsentRequiredError(
                 "未开启打字分析授权（typing_analytics），服务端已拒绝接收；请先在设置中显式授权"
             )
+
+    def has_analytics_consent(self, user_id: str) -> bool:
+        conn = self._connect()
+        try:
+            return self._has_analytics_consent(conn, user_id)
+        finally:
+            conn.close()
+
+    # -------------------------------------------------------------------------
+    # P1-8: DB-backed fixed-window rate limits (shared across threads/processes)
+    # -------------------------------------------------------------------------
+
+    def consume_rate_limit(self, bucket: str, limit: int, window_seconds: int, now: Optional[int] = None) -> Tuple[bool, int]:
+        """Atomically increment a fixed-window counter; returns (allowed, retry_after_seconds).
+
+        Uses BEGIN IMMEDIATE so concurrent processes/threads serialize on the write lock, mirroring the
+        Worker's single conditional UPSERT statement.
+        """
+        max_calls = min(1000, max(1, int(limit or 0) or 1))
+        now_ts = int(time.time()) if now is None else int(now)
+        window_start = (now_ts // window_seconds) * window_seconds
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            # Opportunistic cleanup of windows older than any supported window (indexed on window_start).
+            conn.execute(
+                "DELETE FROM rate_limit_windows WHERE window_start < ?",
+                (now_ts - 2 * RATE_LIMIT_MAX_WINDOW_SECONDS,),
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO rate_limit_windows (bucket, window_start, count)
+                VALUES (?, ?, 1)
+                ON CONFLICT(bucket, window_start) DO UPDATE SET
+                    count = rate_limit_windows.count + 1
+                WHERE rate_limit_windows.count < ?
+                RETURNING count
+                """,
+                (bucket, window_start, max_calls),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            if row is not None:
+                return True, 0
+            return False, max(1, window_start + window_seconds - now_ts)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def purge_expired_rate_limit_windows(self, now: Optional[int] = None) -> int:
+        now_ts = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM rate_limit_windows WHERE window_start < ?",
+                (now_ts - 2 * RATE_LIMIT_MAX_WINDOW_SECONDS,),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
@@ -931,6 +1169,12 @@ class LingxiDatabase:
                     "CREATE INDEX IF NOT EXISTS idx_auth_codes_expires ON auth_codes(expires_at)",
                     "CREATE TABLE IF NOT EXISTS device_challenges (id TEXT PRIMARY KEY, hardware_id TEXT NOT NULL, nonce TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS idx_device_challenges_expires ON device_challenges(expires_at)",
+                    # P1-1 / P1-8 (migration 0004): per-user server_seq index + DB-backed rate limit windows.
+                    "CREATE INDEX IF NOT EXISTS idx_sync_records_user_seq ON sync_records(user_id, server_seq)",
+                    "CREATE TABLE IF NOT EXISTS rate_limit_windows (bucket TEXT NOT NULL, window_start INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bucket, window_start))",
+                    "CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_start ON rate_limit_windows(window_start)",
+                    "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')))",
+                    "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (4, '0004_sync_and_rate_limits')",
                 ]:
                     try:
                         conn.execute(alter_sql)
@@ -1916,66 +2160,31 @@ class LingxiDatabase:
         return in_dev >= db_dev
 
     def sync_push(self, user_id: str, changes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Validate and apply LWW sync changes inside one BEGIN IMMEDIATE transaction.
+
+        Each change is a single atomic conditional UPSERT that allocates server_seq inline and only
+        updates when the incoming (lamport_ts, device_id) wins, so concurrent processes cannot
+        interleave or allocate duplicate server_seq values. Invalid entries reject the whole batch.
+        """
+        normalized, _invalid = normalize_sync_changes(changes, "ios-default")
         now = int(time.time())
         conflicts: List[Dict[str, Any]] = []
         with self._lock:
             conn = self._connect()
             try:
-                seq_row = conn.execute(
-                    "SELECT COALESCE(MAX(server_seq), 0) AS max_seq FROM sync_records WHERE user_id = ?",
-                    (user_id,),
-                ).fetchone()
-                next_seq = int(seq_row["max_seq"]) + 1
-
-                for item in changes:
-                    ns = str(item.get("namespace", "")).strip()
-                    key = str(item.get("key", "")).strip()
-                    if not ns or not key:
-                        continue
-                    ciphertext_b64 = str(item.get("ciphertext", ""))
-                    nonce = str(item.get("nonce", ""))
-                    lamport_ts = int(item.get("lamportTS", 0))
-                    device_id = str(item.get("deviceID", "ios-default"))
-                    tombstone = 1 if item.get("tombstone", False) else 0
-                    schema_version = int(item.get("schemaVersion", 1))
-
-                    self._touch_device(conn, user_id, device_id)
-
-                    existing = conn.execute(
-                        """
-                        SELECT ciphertext_b64, lamport_ts, device_id, tombstone, schema_version
-                        FROM sync_records
-                        WHERE user_id = ? AND namespace = ? AND record_key = ?
-                        """,
-                        (user_id, ns, key),
-                    ).fetchone()
-
-                    if existing:
-                        db_ts = int(existing["lamport_ts"])
-                        db_dev = str(existing["device_id"])
-                        if not self._wins(lamport_ts, device_id, db_ts, db_dev):
-                            conflicts.append(
-                                {
-                                    "namespace": ns,
-                                    "key": key,
-                                    "serverRecord": {
-                                        "namespace": ns,
-                                        "key": key,
-                                        "ciphertext": existing["ciphertext_b64"],
-                                        "lamportTS": db_ts,
-                                        "deviceID": db_dev,
-                                        "tombstone": bool(existing["tombstone"]),
-                                        "schemaVersion": int(existing["schema_version"]),
-                                    },
-                                }
-                            )
-                            continue
-
-                    conn.execute(
+                conn.execute("BEGIN IMMEDIATE")
+                for c in normalized:
+                    ns = c["namespace"]
+                    key = c["key"]
+                    lamport_ts = c["lamport_ts"]
+                    device_id = c["device_id"]
+                    cur = conn.execute(
                         """
                         INSERT INTO sync_records
-                            (user_id, namespace, record_key, ciphertext_b64, nonce, lamport_ts, device_id, tombstone, schema_version, server_seq, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            (user_id, namespace, record_key, ciphertext_b64, nonce, lamport_ts, device_id,
+                             tombstone, schema_version, server_seq, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
+                                (SELECT COALESCE(MAX(server_seq), 0) + 1 FROM sync_records WHERE user_id = ?), ?)
                         ON CONFLICT(user_id, namespace, record_key) DO UPDATE SET
                             ciphertext_b64 = excluded.ciphertext_b64,
                             nonce = excluded.nonce,
@@ -1985,9 +2194,51 @@ class LingxiDatabase:
                             schema_version = excluded.schema_version,
                             server_seq = excluded.server_seq,
                             updated_at = excluded.updated_at
+                        WHERE excluded.lamport_ts > sync_records.lamport_ts
+                           OR (excluded.lamport_ts = sync_records.lamport_ts
+                               AND excluded.device_id >= sync_records.device_id)
                         """,
-                        (user_id, ns, key, ciphertext_b64, nonce, lamport_ts, device_id, tombstone, schema_version, next_seq, now),
+                        (
+                            user_id,
+                            ns,
+                            key,
+                            c["ciphertext"],
+                            c["nonce"],
+                            lamport_ts,
+                            device_id,
+                            c["tombstone"],
+                            c["schema_version"],
+                            user_id,
+                            now,
+                        ),
                     )
+                    if (cur.rowcount or 0) < 1:
+                        existing = conn.execute(
+                            """
+                            SELECT ciphertext_b64, lamport_ts, device_id, tombstone, schema_version
+                            FROM sync_records
+                            WHERE user_id = ? AND namespace = ? AND record_key = ?
+                            """,
+                            (user_id, ns, key),
+                        ).fetchone()
+                        if existing:
+                            conflicts.append(
+                                {
+                                    "namespace": ns,
+                                    "key": key,
+                                    "serverRecord": {
+                                        "namespace": ns,
+                                        "key": key,
+                                        "ciphertext": existing["ciphertext_b64"],
+                                        "lamportTS": int(existing["lamport_ts"]),
+                                        "deviceID": str(existing["device_id"]),
+                                        "tombstone": bool(existing["tombstone"]),
+                                        "schemaVersion": int(existing["schema_version"]),
+                                    },
+                                }
+                            )
+                        continue
+                    self._touch_device(conn, user_id, device_id)
                     conn.execute(
                         """
                         INSERT INTO sync_state (user_id, device_id, namespace, last_seen_lamport, updated_at)
@@ -1998,10 +2249,11 @@ class LingxiDatabase:
                         """,
                         (user_id, device_id, ns, lamport_ts, now),
                     )
-                    next_seq += 1
-
                 conn.commit()
                 return conflicts
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
 
@@ -2543,6 +2795,7 @@ class LingxiDatabase:
         return self.get_typing_habit_profile(user_id, _conn=conn)
 
     def analyze_lexicon_habits(self, user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        validate_lexicon_habits_payload(payload)
         now = int(time.time())
         preferred_tone = str(payload.get("preferredTone", "自然流畅")).strip()
         raw_scores = payload.get("domainScores")
@@ -2765,6 +3018,7 @@ class LingxiDatabase:
     def create_b2b_client(self, org: str, scopes: str = "profile:read,aggregate:read", rate_limit: int = 120) -> Dict[str, Any]:
         now = int(time.time())
         client_id = str(uuid.uuid4())
+        rate_limit = clamp_rate_limit(rate_limit, 120)
         raw_key, key_hash, key_prefix = self._generate_api_key("lxb_live_")
         with self._lock:
             conn = self._connect()
@@ -2808,7 +3062,7 @@ class LingxiDatabase:
                     row = None
 
                 if not row:
-                    raise PermissionError("无效的 B 端企业 Service Key")
+                    raise UnauthorizedServiceKeyError("无效或缺失的 B 端企业 Service Key")
 
                 scopes = [s.strip() for s in str(row["scopes"]).split(",")]
                 if required_scope not in scopes:
@@ -2821,6 +3075,22 @@ class LingxiDatabase:
                     )
                     conn.commit()
                     raise PermissionError(f"企业密钥缺少所需 Scope: {required_scope}")
+
+                # P1-8: honor api_clients.rate_limit (calls per 60s). On 429 record audit row without billing.
+                client_limit = clamp_rate_limit(row["rate_limit"] if "rate_limit" in row.keys() else 120, 120)
+                allowed, retry_after = self.consume_rate_limit(
+                    f"b2b:aggregate:{row['id']}", client_limit, B2B_RATE_WINDOW_SECONDS, now
+                )
+                if not allowed:
+                    conn.execute(
+                        """
+                        INSERT INTO b2b_audit_logs (client_id, org, endpoint, target_user_id, scope_used, ip, status_code, created_at)
+                        VALUES (?, ?, '/api/v1/b2b/aggregate-profiles', 'aggregate', ?, ?, 429, ?)
+                        """,
+                        (row["id"], row["org"], required_scope, ip, now),
+                    )
+                    conn.commit()
+                    raise RateLimitedError("B 端接口调用过于频繁，请稍后再试", retry_after)
 
                 # 清理超过 180 天的旧审计日志，写入本次审计与计费
                 conn.execute("DELETE FROM b2b_audit_logs WHERE created_at < ?", (now - 180 * 86400,))
@@ -3553,6 +3823,15 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知接口: {path}")
+        except RateLimitedError as exc:
+            self._send_error_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                str(exc),
+                extra_headers={"Retry-After": str(exc.retry_after)},
+            )
+        except UnauthorizedServiceKeyError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", str(exc))
         except PermissionError as exc:
             self._send_error_json(HTTPStatus.FORBIDDEN, "FORBIDDEN", str(exc))
         except ValueError as exc:
@@ -3656,6 +3935,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 res = self.db.create_b2b_client(
                     org=str(body.get("org", "Enterprise Partner")),
                     scopes=str(body.get("scopes", "profile:read,aggregate:read")),
+                    rate_limit=clamp_rate_limit(body.get("rateLimit"), 120),
                 )
                 self._send_json(HTTPStatus.CREATED, res)
                 return
@@ -3850,22 +4130,31 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 user_id = self._require_auth()
                 if not user_id:
                     return
-                changes = body.get("changes", [])
+                changes = body.get("changes", []) if isinstance(body, dict) else []
                 if not isinstance(changes, list):
-                    raise ValueError("changes 必须为数组")
+                    raise BadRequestError("changes 必须为数组")
                 if len(changes) > MAX_SYNC_PUSH_CHANGES:
                     raise BatchTooLargeError(f"单次同步变更条数不能超过 {MAX_SYNC_PUSH_CHANGES} 条")
                 conflicts = self.db.sync_push(user_id, changes)
-                self._send_json(HTTPStatus.OK, {"conflicts": conflicts, "accepted": len(changes) - len(conflicts)})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"conflicts": conflicts, "accepted": len(changes) - len(conflicts)},
+                )
                 return
 
             if path == "/api/v1/analytics/typing-events":
                 user_id = self._require_auth()
                 if not user_id:
                     return
-                if not self.db.limiter.allow(f"telemetry:{user_id}", max_calls=120, window_seconds=3600):
-                    self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "上报频率超限 (60~120次/时)")
-                    return
+                if not self.db.has_analytics_consent(user_id):
+                    raise ConsentRequiredError(
+                        "未开启打字分析授权（typing_analytics），服务端已拒绝接收；请先在设置中显式授权"
+                    )
+                allowed, retry_after = self.db.consume_rate_limit(
+                    f"analytics:typing-events:{user_id}", 120, ANALYTICS_RATE_WINDOW_SECONDS
+                )
+                if not allowed:
+                    raise RateLimitedError("上报频率超限 (120次/时)", retry_after)
                 raw_events = body.get("events", body.get("digests", [body] if "committedChars" in body else []))
                 if not isinstance(raw_events, list):
                     raise ValueError("digests 必须为数组")
@@ -3879,6 +4168,15 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 user_id = self._require_auth()
                 if not user_id:
                     return
+                if not self.db.has_analytics_consent(user_id):
+                    raise ConsentRequiredError(
+                        "未开启打字分析授权（typing_analytics），服务端已拒绝接收；请先在设置中显式授权"
+                    )
+                allowed, retry_after = self.db.consume_rate_limit(
+                    f"analytics:api-usage:{user_id}", 120, ANALYTICS_RATE_WINDOW_SECONDS
+                )
+                if not allowed:
+                    raise RateLimitedError("上报频率超限 (120次/时)", retry_after)
                 raw_logs = body.get("logs")
                 if raw_logs is not None:
                     if not isinstance(raw_logs, list):
@@ -3900,6 +4198,16 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 user_id = self._require_auth()
                 if not user_id:
                     return
+                if not self.db.has_analytics_consent(user_id):
+                    raise ConsentRequiredError(
+                        "未开启打字分析授权（typing_analytics），服务端已拒绝接收；请先在设置中显式授权"
+                    )
+                allowed, retry_after = self.db.consume_rate_limit(
+                    f"analytics:lexicon-habits:{user_id}", 30, ANALYTICS_RATE_WINDOW_SECONDS
+                )
+                if not allowed:
+                    raise RateLimitedError("上报频率超限 (30次/时)", retry_after)
+                validate_lexicon_habits_payload(body)
                 profile = self.db.analyze_lexicon_habits(user_id, body)
                 self._send_json(HTTPStatus.OK, {"analyzed": True, "profile": profile})
                 return
@@ -3933,8 +4241,19 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "INVALID_JSON", str(exc))
         except BatchTooLargeError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "BATCH_TOO_LARGE", str(exc))
+        except BadRequestError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", str(exc), extra_fields=exc.extra_fields)
+        except RateLimitedError as exc:
+            self._send_error_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                str(exc),
+                extra_headers={"Retry-After": str(exc.retry_after)},
+            )
         except ConsentRequiredError as exc:
             self._send_error_json(HTTPStatus.FORBIDDEN, "CONSENT_REQUIRED", str(exc))
+        except UnauthorizedServiceKeyError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", str(exc))
         except PermissionError as exc:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "AUTH_FAILED", str(exc))
         except ValueError as exc:

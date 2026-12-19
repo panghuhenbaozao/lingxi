@@ -1542,6 +1542,490 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("subHash", worker_src)
         self.assertNotIn("apple_${sub.slice(0, 8)}", worker_src)
 
+    # ------------------------------------------------------------ P1-1 / P1-8 backend fixes
+
+    def _register_user_with_consent(self, tag: str, consent: bool = False):
+        c_reg, reg = self.request_json(
+            "POST",
+            "/api/v1/auth/register",
+            {
+                "email": f"{tag}-{self._run_id}-{uuid.uuid4().hex[:6]}@lingxi.im",
+                "username": f"{tag}_{self._run_id}_{uuid.uuid4().hex[:4]}",
+                "password": "password123",
+            },
+        )
+        self.assertEqual(c_reg, 201, f"register failed: {c_reg} {reg}")
+        bearer = {"Authorization": f"Bearer {reg['accessToken']}"}
+        if consent:
+            c_consent, consent_body = self.request_json(
+                "POST",
+                "/api/v1/compliance/consent",
+                {"scope": "typing_analytics", "granted": True, "policyVersion": "2026.11-v1"},
+                headers=bearer,
+            )
+            self.assertEqual(c_consent, 200, f"consent failed: {c_consent} {consent_body}")
+        return reg, bearer
+
+    def test_sync_push_atomic_lww_unique_server_seq_and_pagination(self):
+        reg, bearer = self._register_user_with_consent("sync-lww")
+        user_id = reg["userID"]
+
+        # Concurrent HTTP pushes: many distinct keys + a contended key with varying (lamportTS, deviceID).
+        thread_count = 8
+        errors = []
+        results = []
+
+        def http_worker(i: int) -> None:
+            dev = f"dev-{i:02d}"
+            changes = [
+                {
+                    "namespace": "settings",
+                    "key": "hot",
+                    "ciphertext": base64.b64encode(f"hot-{i}".encode("ascii")).decode("ascii"),
+                    "lamportTS": 100 + i,
+                    "deviceID": dev,
+                    "schemaVersion": 1,
+                },
+                {
+                    "namespace": "settings",
+                    "key": f"u-{i}-a",
+                    "ciphertext": "AA==",
+                    "lamportTS": 5,
+                    "deviceID": dev,
+                },
+                {
+                    "namespace": "settings",
+                    "key": f"u-{i}-b",
+                    "ciphertext": "LXE1" + base64.b64encode(f"legacy-{i}".encode("ascii")).decode("ascii"),
+                    "lamportTS": 5,
+                    "deviceID": dev,
+                },
+            ]
+            try:
+                code, body = self.request_json(
+                    "POST", "/api/v1/sync/push", {"changes": changes}, headers=bearer
+                )
+                results.append((i, code, body))
+            except Exception as exc:  # pragma: no cover - surfaced via assertion below
+                errors.append((i, exc))
+
+        threads = [threading.Thread(target=http_worker, args=(i,)) for i in range(thread_count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+
+        self.assertEqual(errors, [], f"concurrent HTTP push errors: {errors}")
+        self.assertEqual(len(results), thread_count)
+        for i, code, body in results:
+            self.assertEqual(code, 200, f"thread {i} push failed: {code} {body}")
+            self.assertEqual(
+                body.get("accepted", 0) + len(body.get("conflicts", [])),
+                3,
+                f"thread {i} response must account for all 3 changes: {body}",
+            )
+
+        # Pagination over all settings records must visit each key exactly once and advance cursor.
+        seen_keys = []
+        cursor = 0
+        pages = 0
+        while True:
+            c_page, page = self.request_json(
+                "GET", f"/api/v1/sync/pull?namespace=settings&since={cursor}&limit=2", headers=bearer
+            )
+            self.assertEqual(c_page, 200, f"pull failed: {c_page} {page}")
+            pages += 1
+            self.assertLess(pages, 50, "pagination did not terminate")
+            for ch in page.get("changes", []):
+                seen_keys.append(ch["key"])
+            if not page.get("hasMore"):
+                break
+            next_cursor = page.get("nextCursor", 0)
+            self.assertGreater(next_cursor, cursor, "nextCursor must advance")
+            cursor = next_cursor
+
+        expected_keys = {"hot"} | {f"u-{i}-{s}" for i in range(thread_count) for s in ("a", "b")}
+        self.assertEqual(len(seen_keys), len(set(seen_keys)), f"pagination returned duplicates: {seen_keys}")
+        self.assertEqual(set(seen_keys), expected_keys)
+
+        # LWW winner for the contended key: max (lamportTS, deviceID) across concurrent writers.
+        c_all, all_page = self.request_json(
+            "GET", "/api/v1/sync/pull?namespace=settings&since=0&limit=200", headers=bearer
+        )
+        self.assertEqual(c_all, 200)
+        hot = next(ch for ch in all_page["changes"] if ch["key"] == "hot")
+        winner = max((100 + i, f"dev-{i:02d}", i) for i in range(thread_count))
+        self.assertEqual(hot["lamportTS"], winner[0])
+        self.assertEqual(hot["deviceID"], winner[1])
+        self.assertEqual(hot["ciphertext"], base64.b64encode(f"hot-{winner[2]}".encode("ascii")).decode("ascii"))
+
+        if self.server is None:
+            return
+
+        # Local: server_seq is unique per user and dense (1..N) after concurrent pushes.
+        db = sqlite3.connect(str(self.db_path))
+        try:
+            count, distinct, min_seq, max_seq = db.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT server_seq), MIN(server_seq), MAX(server_seq) "
+                "FROM sync_records WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        finally:
+            db.close()
+        accepted_total = sum(body.get("accepted", 0) for _i, _code, body in results)
+        self.assertEqual(count, len(expected_keys))
+        self.assertEqual(distinct, count, "server_seq must be unique per user under concurrent pushes")
+        # Every accepted insert or LWW update allocates exactly one fresh server_seq starting from 1.
+        # (min_seq can exceed 1 only when the row that received seq 1 was later superseded by LWW.)
+        self.assertEqual(
+            max_seq,
+            accepted_total,
+            "accepted changes must map 1:1 to unique server_seq values with no gaps or restarts",
+        )
+        self.assertGreaterEqual(min_seq, 1)
+        self.assertGreaterEqual(accepted_total, len(expected_keys))
+
+        # Local: simulate concurrent processes (independent LingxiDatabase instances/connections)
+        # pushing the same key; BEGIN IMMEDIATE must serialize them without duplicate server_seq.
+        instances = [lingxi_server.LingxiDatabase(self.db_path, jwt_secret="s" * 32) for _ in range(4)]
+        proc_errors = []
+        proc_conflicts = []
+
+        def db_worker(idx: int, inst) -> None:
+            try:
+                conflicts = inst.sync_push(
+                    user_id,
+                    [
+                        {
+                            "namespace": "settings",
+                            "key": "proc-hot",
+                            "ciphertext": base64.b64encode(f"proc-{idx}".encode("ascii")).decode("ascii"),
+                            "lamportTS": 500 + idx,
+                            "deviceID": f"proc-dev-{idx}",
+                        },
+                        {
+                            "namespace": "settings",
+                            "key": f"proc-{idx}",
+                            "ciphertext": "AA==",
+                            "lamportTS": 1,
+                            "deviceID": f"proc-dev-{idx}",
+                        },
+                    ],
+                )
+                proc_conflicts.append(len(conflicts))
+            except Exception as exc:  # pragma: no cover
+                proc_errors.append((idx, exc))
+
+        db_threads = [threading.Thread(target=db_worker, args=(i, inst)) for i, inst in enumerate(instances)]
+        for t in db_threads:
+            t.start()
+        for t in db_threads:
+            t.join(timeout=20)
+        self.assertEqual(proc_errors, [], f"cross-connection sync_push errors: {proc_errors}")
+
+        db = sqlite3.connect(str(self.db_path))
+        try:
+            total, distinct_total, max_total = db.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT server_seq), MAX(server_seq) FROM sync_records WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            proc_hot = db.execute(
+                "SELECT ciphertext_b64, lamport_ts, device_id FROM sync_records "
+                "WHERE user_id = ? AND namespace = 'settings' AND record_key = 'proc-hot'",
+                (user_id,),
+            ).fetchone()
+        finally:
+            db.close()
+        self.assertEqual(total, count + 1 + len(instances), "unique proc keys + proc-hot must be stored")
+        self.assertEqual(distinct_total, total, "cross-connection pushes must not duplicate server_seq")
+        proc_hot_accepted = len(instances) - sum(proc_conflicts)
+        self.assertEqual(
+            max_total,
+            max_seq + len(instances) + proc_hot_accepted,
+            "each accepted cross-connection write must allocate exactly one new server_seq",
+        )
+        self.assertEqual(proc_hot[1], 503)
+        self.assertEqual(proc_hot[2], "proc-dev-3")
+        self.assertEqual(proc_hot[0], base64.b64encode(b"proc-3").decode("ascii"))
+
+    def test_sync_push_rejects_invalid_entries_without_partial_apply(self):
+        _reg, bearer = self._register_user_with_consent("sync-invalid")
+        valid_entry = {
+            "namespace": "settings",
+            "key": "must-not-persist",
+            "ciphertext": "AA==",
+            "lamportTS": 3,
+            "deviceID": "dev-valid",
+        }
+        invalid_entries = [
+            {"namespace": "settings", "key": "", "ciphertext": "AA==", "lamportTS": 1},
+            {"namespace": "", "key": "k", "ciphertext": "AA==", "lamportTS": 1},
+            {"namespace": "settings", "key": "k", "ciphertext": 123, "lamportTS": 1},
+            {"namespace": "settings", "key": "k", "ciphertext": "AA==", "lamportTS": -1},
+            {"namespace": "settings", "key": "k", "ciphertext": "AA==", "lamportTS": "5"},
+            {"namespace": "settings", "key": "k", "ciphertext": "AA==", "lamportTS": 1.5},
+            {"namespace": "settings", "key": "k", "ciphertext": "AA==", "lamportTS": 1, "schemaVersion": 0},
+            {"namespace": "n" * 65, "key": "k", "ciphertext": "AA==", "lamportTS": 1},
+            {"namespace": "settings", "key": "k" * 257, "ciphertext": "AA==", "lamportTS": 1},
+            "not-an-object",
+        ]
+        for bad in invalid_entries:
+            code, body = self.request_json(
+                "POST", "/api/v1/sync/push", {"changes": [valid_entry, bad]}, headers=bearer
+            )
+            self.assertEqual(code, 400, f"invalid sync entry must be 400: {bad} -> {code} {body}")
+            self.assertEqual(body.get("error", {}).get("code"), "BAD_REQUEST", f"{bad}: {body}")
+            rejected = body.get("error", {}).get("rejected")
+            self.assertIsInstance(rejected, list, f"error must include rejected list: {body}")
+            self.assertIn(1, [item.get("index") for item in rejected])
+            self.assertNotIn("accepted", body, "invalid batch must not report accepted count")
+
+        c_pull, page = self.request_json(
+            "GET", "/api/v1/sync/pull?namespace=settings&since=0&limit=200", headers=bearer
+        )
+        self.assertEqual(c_pull, 200)
+        self.assertEqual(page.get("changes"), [], "invalid batch must not partially apply valid entries")
+
+        c_type, type_body = self.request_json(
+            "POST", "/api/v1/sync/push", {"changes": {"not": "a-list"}}, headers=bearer
+        )
+        self.assertEqual(c_type, 400)
+        self.assertEqual(type_body.get("error", {}).get("code"), "BAD_REQUEST")
+
+        # Legacy fixture "AA==" and legacy LXE1 ciphertexts remain accepted (no LXE prefix requirement).
+        for key, ct in (("legacy-aa", "AA=="), ("legacy-lxe1", "LXE1" + base64.b64encode(b"legacy").decode("ascii"))):
+            code, body = self.request_json(
+                "POST",
+                "/api/v1/sync/push",
+                {
+                    "changes": [
+                        {
+                            "namespace": "settings",
+                            "key": key,
+                            "ciphertext": ct,
+                            "lamportTS": 4,
+                            "deviceID": "dev-valid",
+                            "schemaVersion": 1,
+                        }
+                    ]
+                },
+                headers=bearer,
+            )
+            self.assertEqual(code, 200, f"legacy ciphertext {key} rejected: {code} {body}")
+            self.assertEqual(body.get("accepted"), 1)
+            self.assertEqual(body.get("conflicts"), [])
+
+    def test_analytics_routes_enforce_db_backed_rate_limits(self):
+        _reg, bearer = self._register_user_with_consent("rate-analytics", consent=True)
+        cases = [
+            ("/api/v1/analytics/typing-events", {"events": []}, 120),
+            ("/api/v1/analytics/api-usage", {"logs": []}, 120),
+            ("/api/v1/analytics/lexicon-habits", {"words": [], "domainScores": {}}, 30),
+        ]
+        for route, payload, limit in cases:
+            for idx in range(limit):
+                code, body = self.request_json("POST", route, payload, headers=bearer)
+                self.assertEqual(
+                    code, 200, f"{route} call {idx + 1}/{limit} should pass before limit: {code} {body}"
+                )
+            code, headers, body = self._raw_request(
+                "POST", route, json.dumps(payload).encode("utf-8"), headers=bearer
+            )
+            self.assertEqual(code, 429, f"{route} call {limit + 1} must be 429 RATE_LIMITED: {code} {body}")
+            self.assertEqual(body.get("error", {}).get("code"), "RATE_LIMITED")
+            retry_after = headers.get("Retry-After") or headers.get("retry-after")
+            self.assertIsNotNone(retry_after, f"{route} 429 must include Retry-After header")
+            self.assertGreaterEqual(int(retry_after), 1)
+            self.assertLessEqual(int(retry_after), 3600)
+
+        if self.server is not None:
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                rows = dict(
+                    db.execute(
+                        "SELECT bucket, count FROM rate_limit_windows WHERE bucket LIKE 'analytics:%'"
+                    ).fetchall()
+                )
+            finally:
+                db.close()
+            self.assertEqual(len(rows), 3, f"expected three analytics buckets, got {rows}")
+            self.assertEqual(sorted(rows.values()), [30, 120, 120])
+
+    def test_b2b_client_rate_limit_is_persisted_and_enforced(self):
+        if self.server is not None:
+            os.environ["LINGXI_ADMIN_TOKEN"] = "b2b-rate-admin-token"
+            admin_headers = {"X-Admin-Token": "b2b-rate-admin-token"}
+        else:
+            ext_admin = os.environ.get("LINGXI_TEST_ADMIN_TOKEN", "").strip()
+            if not ext_admin:
+                self.skipTest("LINGXI_TEST_ADMIN_TOKEN required for remote B2B rate limit test")
+            admin_headers = {"X-Admin-Token": ext_admin}
+
+        code, created = self.request_json(
+            "POST",
+            "/api/v1/b2b/clients",
+            {"org": f"RateOrg-{self._run_id}", "scopes": "profile:read,aggregate:read", "rateLimit": 2},
+            headers=admin_headers,
+        )
+        self.assertEqual(code, 201, f"create b2b client failed: {code} {created}")
+        self.assertEqual(created.get("rateLimit"), 2, f"rateLimit must be echoed: {created}")
+        service_key = created["serviceKey"]
+        client_id = created.get("clientID") or created.get("id")
+
+        code_hi, hi = self.request_json(
+            "POST", "/api/v1/b2b/clients", {"org": "HighLimit", "rateLimit": 5000}, headers=admin_headers
+        )
+        self.assertEqual(code_hi, 201, f"create high-rate client failed: {code_hi} {hi}")
+        self.assertEqual(hi.get("rateLimit"), 1000, "rateLimit must be clamped to 1000")
+        code_lo, lo = self.request_json(
+            "POST", "/api/v1/b2b/clients", {"org": "LowLimit", "rateLimit": 0}, headers=admin_headers
+        )
+        self.assertEqual(code_lo, 201, f"create low-rate client failed: {code_lo} {lo}")
+        self.assertEqual(lo.get("rateLimit"), 1, "rateLimit must be clamped to at least 1")
+
+        if self.server is not None:
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                stored = db.execute("SELECT rate_limit FROM api_clients WHERE id = ?", (client_id,)).fetchone()
+                hi_stored = db.execute(
+                    "SELECT rate_limit FROM api_clients WHERE id = ?", (hi.get("clientID") or hi.get("id"),)
+                ).fetchone()
+                lo_stored = db.execute(
+                    "SELECT rate_limit FROM api_clients WHERE id = ?", (lo.get("clientID") or lo.get("id"),)
+                ).fetchone()
+            finally:
+                db.close()
+            self.assertEqual(stored[0], 2)
+            self.assertEqual(hi_stored[0], 1000)
+            self.assertEqual(lo_stored[0], 1)
+
+        for idx in range(2):
+            c_agg, agg = self.request_json(
+                "GET", "/api/v1/b2b/aggregate-profiles", headers={"X-Service-Key": service_key}
+            )
+            self.assertEqual(c_agg, 200, f"aggregate call {idx + 1} failed: {c_agg} {agg}")
+            self.assertTrue(agg.get("auditLogged"))
+
+        code_lim, lim_headers, lim_body = self._raw_request(
+            "GET", "/api/v1/b2b/aggregate-profiles", headers={"X-Service-Key": service_key}
+        )
+        self.assertEqual(code_lim, 429, f"third aggregate call must be 429: {code_lim} {lim_body}")
+        self.assertEqual(lim_body.get("error", {}).get("code"), "RATE_LIMITED")
+        retry_after = lim_headers.get("Retry-After") or lim_headers.get("retry-after")
+        self.assertIsNotNone(retry_after, "B2B 429 must include Retry-After header")
+        self.assertGreaterEqual(int(retry_after), 1)
+        self.assertLessEqual(int(retry_after), 60)
+
+        if self.server is not None:
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                counts = db.execute(
+                    "SELECT call_count, billable_units FROM api_clients WHERE id = ?", (client_id,)
+                ).fetchone()
+                audit_rows = db.execute(
+                    "SELECT status_code FROM b2b_audit_logs WHERE client_id = ? ORDER BY id", (client_id,)
+                ).fetchall()
+            finally:
+                db.close()
+            self.assertEqual(counts[0], 2, "call_count must not count the 429")
+            self.assertEqual(counts[1], 2, "billable_units must not be charged on 429")
+            statuses = [row[0] for row in audit_rows]
+            self.assertEqual(statuses, [200, 200, 429], f"expected 2x200 + 1x429 audit rows, got {statuses}")
+
+    def test_lexicon_habits_payload_caps_reject_oversize_payloads(self):
+        _reg, bearer = self._register_user_with_consent("lexcaps", consent=True)
+        rejected_cases = [
+            ({"words": ["w"] * 201}, "BATCH_TOO_LARGE"),
+            ({"words": ["a" * 65]}, "BAD_REQUEST"),
+            ({"words": "not-an-array"}, "BAD_REQUEST"),
+            ({"words": [123]}, "BAD_REQUEST"),
+            ({"words": [], "domainScores": {f"领域{i}": i + 1 for i in range(51)}}, "BATCH_TOO_LARGE"),
+            ({"words": [], "domainScores": ["not", "an-object"]}, "BAD_REQUEST"),
+        ]
+        for payload, expected_code in rejected_cases:
+            code, body = self.request_json(
+                "POST", "/api/v1/analytics/lexicon-habits", payload, headers=bearer
+            )
+            self.assertEqual(code, 400, f"oversize lexicon payload must be 400: {payload} -> {code} {body}")
+            self.assertEqual(body.get("error", {}).get("code"), expected_code, f"{payload}: {body}")
+
+        accepted_cases = [
+            {"words": ["a" * 64]},
+            {"words": ["词"] * 200},
+            {"words": [], "domainScores": {f"领域{i}": i + 1 for i in range(50)}},
+        ]
+        for payload in accepted_cases:
+            code, body = self.request_json(
+                "POST", "/api/v1/analytics/lexicon-habits", payload, headers=bearer
+            )
+            self.assertEqual(code, 200, f"boundary lexicon payload should pass: {code} {body}")
+
+    def test_migration_0004_adds_rate_limit_windows_and_user_seq_index(self):
+        migration_dir = ROOT / "CloudflareWorker" / "migrations"
+        migration_path = migration_dir / "0004_sync_and_rate_limits.sql"
+        self.assertTrue(migration_path.exists(), "CloudflareWorker/migrations/0004_sync_and_rate_limits.sql must exist")
+        conn = sqlite3.connect(":memory:")
+        try:
+            for path in sorted(migration_dir.glob("*.sql")):
+                conn.executescript(path.read_text(encoding="utf-8"))
+            # 0004 must be idempotent-ish (safe to re-run).
+            conn.executescript(migration_path.read_text(encoding="utf-8"))
+            applied = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            rl_cols = [row[1] for row in conn.execute("PRAGMA table_info(rate_limit_windows)").fetchall()]
+            rl_pk = [row[1] for row in conn.execute("PRAGMA table_info(rate_limit_windows)").fetchall() if row[5]]
+            sync_indexes = {row[1] for row in conn.execute("PRAGMA index_list(sync_records)").fetchall()}
+            rl_indexes = {row[1] for row in conn.execute("PRAGMA index_list(rate_limit_windows)").fetchall()}
+            seq_index_cols = [row[2] for row in conn.execute("PRAGMA index_info(idx_sync_records_user_seq)").fetchall()]
+            rl_start_cols = [row[2] for row in conn.execute("PRAGMA index_info(idx_rate_limit_windows_start)").fetchall()]
+        finally:
+            conn.close()
+        self.assertIn((4, "0004_sync_and_rate_limits"), applied)
+        self.assertIn("rate_limit_windows", tables)
+        self.assertEqual(rl_cols, ["bucket", "window_start", "count"])
+        self.assertEqual(rl_pk, ["bucket", "window_start"])
+        self.assertIn("idx_sync_records_user_seq", sync_indexes)
+        self.assertEqual(seq_index_cols, ["user_id", "server_seq"])
+        self.assertIn("idx_rate_limit_windows_start", rl_indexes)
+        self.assertEqual(rl_start_cols, ["window_start"])
+
+        # Server/schema.sql fresh schema mirrors migration 0004.
+        fresh = sqlite3.connect(":memory:")
+        try:
+            fresh.executescript((SERVER_DIR / "schema.sql").read_text(encoding="utf-8"))
+            fresh_tables = {row[0] for row in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            fresh_sync_idx = {row[1] for row in fresh.execute("PRAGMA index_list(sync_records)").fetchall()}
+            fresh_rl_idx = {row[1] for row in fresh.execute("PRAGMA index_list(rate_limit_windows)").fetchall()}
+            fresh_applied = fresh.execute("SELECT version, name FROM schema_migrations").fetchall()
+        finally:
+            fresh.close()
+        self.assertIn("rate_limit_windows", fresh_tables)
+        self.assertIn("idx_sync_records_user_seq", fresh_sync_idx)
+        self.assertIn("idx_rate_limit_windows_start", fresh_rl_idx)
+        self.assertIn((4, "0004_sync_and_rate_limits"), fresh_applied)
+
+        if self.server is not None:
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                local_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                local_sync_idx = {row[1] for row in db.execute("PRAGMA index_list(sync_records)").fetchall()}
+                local_applied = db.execute("SELECT version, name FROM schema_migrations").fetchall()
+            finally:
+                db.close()
+            self.assertIn("rate_limit_windows", local_tables)
+            self.assertIn("idx_sync_records_user_seq", local_sync_idx)
+            self.assertIn((4, "0004_sync_and_rate_limits"), local_applied)
+
+        worker_src = WORKER_PATH.read_text(encoding="utf-8")
+        server_src = (SERVER_DIR / "lingxi_server.py").read_text(encoding="utf-8")
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            self.assertIn("rate_limit_windows", src, f"{label} missing DB-backed rate limit table usage")
+            self.assertIn("ON CONFLICT(user_id,namespace,record_key) DO UPDATE", src.replace(" ON CONFLICT(user_id, namespace, record_key) DO UPDATE", " ON CONFLICT(user_id,namespace,record_key) DO UPDATE"))
+        self.assertIn("BEGIN IMMEDIATE", server_src)
+        self.assertIn("excluded.lamport_ts > sync_records.lamport_ts", worker_src)
+        self.assertIn("consumeRateLimit", worker_src)
+        self.assertIn("consume_rate_limit", server_src)
+
 
 if __name__ == "__main__":
     unittest.main()

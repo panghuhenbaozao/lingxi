@@ -121,6 +121,7 @@ extension KeyboardViewController {
         keyPitch: CGFloat
     ) {
         markUserKeystroke()
+        syncInputPrivacyStateIfNeeded()
         lastSpaceTapTime = 0
         guard let engine else { return }
         clearUndoBuffer()
@@ -147,18 +148,22 @@ extension KeyboardViewController {
 
         if isEnglishMode {
             let prevWord = lastCommittedWord
-            TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
+            recordTypingStatsIfAllowed { TypingStatsStore.shared.recordGlideWord(context: $0) }
             let actual = insertFinalText(best.word + " ", checkPairing: false)
             englishComposing = ""
             currentCandidates = Array(glideCands.dropFirst())
-            lastSelectionUndo = SelectionUndoRecord(
-                committedText: actual,
-                rawComposing: "",
-                prevLastCommittedWord: prevWord,
-                inTranslateBuffer: isTranslateMode,
-                learnRecord: nil,
-                extraLearnRecord: nil
-            )
+            if KeyboardInputPrivacyPolicy.allowsSelectionUndoCreation(isPrivateInputContext: isPrivateInputContext) {
+                lastSelectionUndo = SelectionUndoRecord(
+                    committedText: actual,
+                    rawComposing: "",
+                    prevLastCommittedWord: prevWord,
+                    inTranslateBuffer: isTranslateMode,
+                    learnRecord: nil,
+                    extraLearnRecord: nil
+                )
+            } else {
+                lastSelectionUndo = nil
+            }
             refreshUI()
         } else {
             let pyFlat = best.py.replacingOccurrences(of: "'", with: "")
@@ -650,6 +655,7 @@ extension KeyboardViewController {
         case .tapComposingSyllable(let idx):
             enterRetroactiveSyllableEdit(at: idx)
         case .askAIForWord(let word):
+            guard !isPrivateInputContext else { return }
             switchToPanel(.ai)
             aiPanel.runDirectInstruction(
                 title: "换更高级说法",
@@ -660,17 +666,20 @@ extension KeyboardViewController {
                 hasFullAccess: hasFullAccess
             )
         case .saveWordAsPhrase(let word):
+            guard !isPrivateInputContext else { return }
             QuickPhraseStore.add(title: String(word.prefix(6)), content: word, category: "常用")
             refreshToolbar()
         case .dismissClipboardBanner:
             pasteMonitor.dismissCurrent()
             refreshToolbar()
         case .forgetWord(let word, let py):
+            guard !isPrivateInputContext else { return }
             engine?.userLexicon.forget(word: word, py: py.isEmpty ? nil : py)
             learningQueue.async { AICognitiveMemoryDB.shared.forgetVocab(word: word) }
             invalidateEngineAndCandidateCaches()
             recomputeCandidates()
         case .pinWord(let word, let py):
+            guard !isPrivateInputContext else { return }
             if !py.isEmpty {
                 if allowsPersonalLearning {
                     engine?.userLexicon.learn(word: word, py: py, isSecureField: isSecureField)

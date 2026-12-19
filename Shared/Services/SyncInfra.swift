@@ -18,6 +18,7 @@ public enum SyncInfra {
 
     static let deviceFileName = "lingxi_device.json"
     static let lamportFileName = "lingxi_lamport.json"
+    static let lamportLockFileName = "lingxi_lamport.lock"
 
     /// 读取或创建设备身份（App Group 不可用时退回进程私有目录，语义一致）
     public static func deviceIdentity() -> DeviceIdentity {
@@ -36,56 +37,160 @@ public enum SyncInfra {
         AppGroup.readJSON(LamportState.self, from: lamportFileName)?.counter ?? 0
     }
 
-    /// 计数器变化后落盘（时钟只增不减的前提）
-    public static func persistLamportCounter(_ value: UInt64) {
-        _ = AppGroup.writeJSON(LamportState(counter: value), to: lamportFileName)
+    /// 在跨进程文件锁内完成 read-max-write：磁盘值、进程内值与远端观测值取最大后 +1 再落盘，
+    /// 保证主 App / 键盘 / Intents 之间计数器绝不回退或复用旧值。
+    /// - Returns: 成功落盘后的新值；加锁或写盘失败返回 nil（调用方不得推进内存时钟）。
+    static func advanceLamportCounter(localFloor: UInt64, remote: UInt64?) -> UInt64? {
+        do {
+            return try AppGroup.withCrossProcessLock(lamportLockFileName) { () -> UInt64? in
+                let disk = AppGroup.readJSON(LamportState.self, from: lamportFileName)?.counter ?? 0
+                var base = max(disk, localFloor)
+                if let remote { base = max(base, remote) }
+                let next = base == UInt64.max ? base : base + 1
+                guard AppGroup.writeJSON(LamportState(counter: next), to: lamportFileName) else {
+                    Redactor.diagnose("Lamport 计数器写入失败，保持原值以避免时钟回退")
+                    return nil
+                }
+                return next
+            }
+        } catch {
+            Redactor.diagnose("Lamport 计数器加锁失败：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// 计数器变化后落盘（时钟只增不减的前提）：检查写入结果，失败时通过 Redactor.diagnose 记录，
+    /// 且写入值不会低于磁盘已有值。
+    @discardableResult
+    public static func persistLamportCounter(_ value: UInt64) -> Bool {
+        do {
+            return try AppGroup.withCrossProcessLock(lamportLockFileName) {
+                let disk = AppGroup.readJSON(LamportState.self, from: lamportFileName)?.counter ?? 0
+                let monotonic = max(disk, value)
+                let ok = AppGroup.writeJSON(LamportState(counter: monotonic), to: lamportFileName)
+                if !ok {
+                    Redactor.diagnose("Lamport 计数器持久化失败，已拒绝仅推进内存时钟")
+                }
+                return ok
+            }
+        } catch {
+            Redactor.diagnose("Lamport 计数器持久化加锁失败：\(error.localizedDescription)")
+            return false
+        }
     }
 }
 
-/// 单进程 Lamport 逻辑时钟（ADR 0001）。
-/// persist 注入化：生产走 SyncInfra（App Group JSON），测试注入内存闭包。
+/// Lamport 逻辑时钟（ADR 0001）。
+/// persist 注入化：生产走 SyncInfra（App Group JSON + 跨进程文件锁），测试注入内存闭包。
 public final class LamportClock {
 
     private let queue = DispatchQueue(label: "com.lingxi.lamport")
     private var current: UInt64
-    private let persist: ((UInt64) -> Void)?
+    private let persist: ((UInt64) -> Bool)?
+    private let crossProcessLamportFile: Bool
 
     /// - Parameters:
     ///   - initial: 恢复的计数器初值
-    ///   - persist: 每次变化后的落盘回调
+    ///   - persist: 每次变化后的落盘回调（无返回值，保持既有测试/调用兼容）
     public init(initial: UInt64 = 0, persist: ((UInt64) -> Void)? = nil) {
         self.current = initial
-        self.persist = persist
+        self.crossProcessLamportFile = false
+        if let persist {
+            self.persist = { value in
+                persist(value)
+                return true
+            }
+        } else {
+            self.persist = nil
+        }
     }
 
-    /// 生产共享实例（App Group 持久化；时钟值跨启动只增不减）
+    /// 可感知持久化失败的注入式时钟：返回 false 时不推进内存计数器。
+    public init(initial: UInt64 = 0, persistChecked: @escaping (UInt64) -> Bool) {
+        self.current = initial
+        self.crossProcessLamportFile = false
+        self.persist = persistChecked
+    }
+
+    /// 跨进程文件锁时钟（生产 `shared` 使用）：每次 tick/observe 在锁内读取磁盘最大值再写回。
+    public init(initial: UInt64 = 0, crossProcessLamportFile: Bool) {
+        self.current = initial
+        self.crossProcessLamportFile = crossProcessLamportFile
+        self.persist = nil
+    }
+
+    /// 生产共享实例（App Group 持久化 + 跨进程文件锁；时钟值跨启动只增不减）
     public static let shared = LamportClock(
         initial: SyncInfra.restoreLamportCounter(),
-        persist: SyncInfra.persistLamportCounter
+        crossProcessLamportFile: true
     )
 
-    /// 本地写入前调用：counter += 1，返回本次写入携带的 lamport 时间戳
+    /// 本地写入前调用：counter += 1，返回本次写入携带的 lamport 时间戳。
+    /// 持久化失败时 fail closed：不推进内存计数器并返回当前值，等待下一次重试。
     @discardableResult
     public func tick() -> UInt64 {
         queue.sync {
-            current += 1
-            persist?(current)
+            if crossProcessLamportFile {
+                guard let next = SyncInfra.advanceLamportCounter(localFloor: current, remote: nil) else {
+                    Redactor.diagnose("Lamport tick 持久化失败，已拒绝仅推进内存时钟")
+                    return current
+                }
+                current = max(current, next)
+                return current
+            }
+            let next = current == UInt64.max ? current : current + 1
+            if let persist, !persist(next) {
+                Redactor.diagnose("Lamport tick 持久化失败，已拒绝仅推进内存时钟")
+                return current
+            }
+            current = next
             return current
         }
     }
 
-    /// 收到远端记录时调用：counter = max(local, remote) + 1
+    /// 收到远端记录时调用：counter = max(local, remote) + 1。
+    /// 持久化失败时同样 fail closed：不推进内存计数器并返回当前值。
     @discardableResult
     public func observe(remote: UInt64) -> UInt64 {
         queue.sync {
-            current = max(current, remote) + 1
-            persist?(current)
+            if crossProcessLamportFile {
+                guard let next = SyncInfra.advanceLamportCounter(localFloor: current, remote: remote) else {
+                    Redactor.diagnose("Lamport observe 持久化失败，已拒绝仅推进内存时钟")
+                    return current
+                }
+                current = max(current, next)
+                return current
+            }
+            let base = max(current, remote)
+            let next = base == UInt64.max ? base : base + 1
+            if let persist, !persist(next) {
+                Redactor.diagnose("Lamport observe 持久化失败，已拒绝仅推进内存时钟")
+                return current
+            }
+            current = next
             return current
         }
     }
 
-    /// 当前时钟值（只读，不递增）
-    public var value: UInt64 { queue.sync { current } }
+    /// 同步/采集前从磁盘刷新（仅文件锁时钟生效），避免使用其他进程已推进前的旧内存值。
+    public func refreshFromDisk() {
+        queue.sync {
+            guard crossProcessLamportFile else { return }
+            let disk = SyncInfra.restoreLamportCounter()
+            if disk > current { current = disk }
+        }
+    }
+
+    /// 当前时钟值（只读，不递增；文件锁时钟会合并磁盘最新值）
+    public var value: UInt64 {
+        queue.sync {
+            if crossProcessLamportFile {
+                let disk = SyncInfra.restoreLamportCounter()
+                if disk > current { current = disk }
+            }
+            return current
+        }
+    }
 }
 
 // MARK: - LWW 合并引擎

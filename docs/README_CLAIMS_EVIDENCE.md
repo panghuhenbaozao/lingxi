@@ -26,3 +26,9 @@
 - UI、键盘手感、内存上限、横竖屏、侧载签名与真机安装尚无本次运行证据。现有 IPA 不是本次修复的构建产物。
 
 最终运行命令与实际结果见 [本次隐私与后端修复验收](PRIVACY_BACKEND_REPAIR_VALIDATION.md)；未执行项保持为待验证，不提前回填“通过”。
+
+## 词库统计、许可清单与脱敏夹具证据（2026-12-20）
+
+- **词库数字**：`Tools/check_docs_stats.py` 读取 `Keyboard/Resources/pinyin.sqlite` 的 `meta` 表并核对 `dict`/`sys_bigrams` 等实际行数，再校验 README 数字；`Tests/test_docs_stats.py` 覆盖通过/陈旧/缺失/尺寸错误。README 已据 `meta` 把中文词条 `396,225 → 408,728`、二元搭配 `203,060 → 206,144`；其余英文、五笔、拆字、笔画、滑行与约 51 MB 与数据库一致。该 `entries` 是合并后词条总数（rime-ice + WowType 热词/Tatoeba 词频修正 + china_geo + extra_words），不是单一雾凇上游原始条数；这仍是静态数据库检查，不是 Swift 引擎运行结果。
+- **来源与许可**：`Tools/data/SOURCES.lock.json` 为全部 `Tools/data/**` 文件与生成资源（`pinyin.sqlite`、`supplement_lexicon.tsv`、`EmojiCatalog.swift`）记录 SHA-256、大小与 `bundled_in_ipa`；`Tests/test_licenses_manifest.py` 校验清单完整性与哈希。`THIRD_PARTY_LICENSES.md` 已逐文件列出来源/版本/许可，但**不是完整 SBOM 或法律审计**：`regress.tsv` 上游路径未核实、rime-ice 与 rime-stroke 的二级来源条款、`china_geo.tsv` 底层数据集、`extra_words.txt` 词源、`EmojiCatalog.swift` 的 CLDR 派生关系均明确标为 unverified；现有 `Lingxi-unsigned.ipa` 内的 `supplement_lexicon.tsv` 也早于工作区文件。
+- **Redactor 邮箱脱敏**：`Tests/Fixtures/redactor_cases.json` 同时由 Swift XCTest（`Tests/RedactorTests.swift`）和 Python 镜像测试（`Tests/test_redactor_fixtures.py`）评分，夹具内邮箱精确率/召回率均为 100%，并对典型日志文本验证无误报；本环境未编译 Swift，Python 镜像不能替代 XCTest 实跑。

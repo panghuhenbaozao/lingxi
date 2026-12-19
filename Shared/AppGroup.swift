@@ -1,5 +1,8 @@
 import CoreFoundation
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// 跨进程 Darwin 通知（主 App 与键盘扩展毫秒级双向实时同步外观、设置与字数统计，彻底消除不同步）。
 enum AppGroupNotifications {
@@ -124,6 +127,34 @@ enum AppGroup {
         let url = fileURL(fileName)
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
+    }
+
+    enum LockError: Error {
+        case unavailable
+    }
+
+    private static let crossProcessLockGuard = NSLock()
+
+    /// 跨进程独占文件锁（Darwin flock）：主 App、键盘扩展与 App Intents 对同一共享文件的读改写必须串行化。
+    /// 锁文件独立于数据文件（数据文件采用原子替换写入，锁 inode 不会随重命名变化）。
+    /// 加锁失败抛出 `LockError.unavailable`，由调用方按 fail-closed 处理。
+    static func withCrossProcessLock<T>(_ lockFileName: String, _ body: () throws -> T) throws -> T {
+        crossProcessLockGuard.lock()
+        defer { crossProcessLockGuard.unlock() }
+        #if canImport(Darwin)
+        let url = fileURL(lockFileName)
+        let fd = url.path.withCString { open($0, O_CREAT | O_RDWR, 0o600) }
+        guard fd >= 0 else { throw LockError.unavailable }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw LockError.unavailable
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+        #else
+        return try body()
+        #endif
     }
 
     /// L1 安全要求：App Group 文件统一启用 completeUntilFirstUserAuthentication 硬件加密保护级。

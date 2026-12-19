@@ -48,6 +48,14 @@ enum QuickPhraseStore {
     }
 
     static func add(title: String, content: String, category: String) {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty,
+              !trimmedContent.isEmpty,
+              !trimmedContent.hasPrefix(SideloadConfigBridge.tokenPrefix),
+              !trimmedContent.hasPrefix(KeyboardConfigTransfer.receiptPrefix) else {
+            return
+        }
         var list = load()
         list.insert(QuickPhrase(title: title, content: content, category: category), at: 0)
         save(list)

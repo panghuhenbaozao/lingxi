@@ -43,6 +43,14 @@ enum Redactor {
                 validator: nil
             ),
             Rule(
+                pattern: "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}",
+                replacement: "<masked:email>",
+                caseInsensitive: false,
+                validator: { candidate in
+                    Redactor.isLikelyEmail(candidate)
+                }
+            ),
+            Rule(
                 pattern: "(?<!\\d)[1-9]\\d{5}(?:19|20)\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])\\d{3}[\\dXx](?!\\d)",
                 replacement: "<masked:id>",
                 caseInsensitive: false,
@@ -119,6 +127,27 @@ enum Redactor {
         let safe = redact(message)
         guard !safe.isEmpty else { return }
         os_log("%{public}@", log: diagnosticsLog, type: .default, safe as NSString)
+    }
+
+    /// 常见资源/文件扩展名不是电子邮件顶级域，用于避免把 `icon@2x.png` 一类日志资源名误判为邮箱。
+    private static let nonEmailFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "heic", "tif", "tiff",
+        "pdf", "plist", "json", "xml", "yaml", "yml", "swift", "strings", "xib", "nib",
+        "ttf", "otf", "woff", "woff2", "sqlite", "db", "log", "mp3", "mp4", "wav", "aac",
+        "gz", "tar", "exe", "dll", "dylib", "class", "jar",
+    ]
+
+    private static func isLikelyEmail(_ candidate: String) -> Bool {
+        guard let at = candidate.lastIndex(of: "@") else { return false }
+        let domain = candidate[candidate.index(after: at)...].lowercased()
+        let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        guard let tld = labels.last, !nonEmailFileExtensions.contains(String(tld)) else { return false }
+        for label in labels {
+            if label.isEmpty || label.count > 63 { return false }
+            if label.hasPrefix("-") || label.hasSuffix("-") { return false }
+        }
+        return true
     }
 
     private static func passesLuhn(_ digits: String) -> Bool {

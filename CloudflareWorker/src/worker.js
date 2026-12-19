@@ -344,8 +344,20 @@ const CORS = {
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_AUTH_BODY_BYTES = 256 * 1024;
 const MAX_SYNC_PUSH_CHANGES = 200;
+const MAX_SYNC_NAMESPACE_CHARS = 64;
+const MAX_SYNC_KEY_CHARS = 256;
+const MAX_SYNC_DEVICE_ID_CHARS = 128;
+const MAX_SYNC_CIPHERTEXT_CHARS = 2 * 1024 * 1024;
+const MAX_SYNC_LAMPORT_TS = Number.MAX_SAFE_INTEGER;
+const MAX_SYNC_SCHEMA_VERSION = 2147483647;
 const MAX_TYPING_EVENTS_BATCH = 100;
 const MAX_API_USAGE_BATCH = 100;
+const MAX_LEXICON_HABITS_WORDS = 200;
+const MAX_LEXICON_HABITS_WORD_CHARS = 64;
+const MAX_LEXICON_HABITS_DOMAIN_KEYS = 50;
+const ANALYTICS_RATE_WINDOW_SEC = 3600;
+const B2B_RATE_WINDOW_SEC = 60;
+const RATE_LIMIT_MAX_WINDOW_SEC = 3600;
 const HTML_SECURITY_HEADERS_BASE = {
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
@@ -536,6 +548,107 @@ function checkAuthRateLimit(ip, action, maxCalls = 20, windowSec = 60) {
 function rateLimitResponse(message = "认证或请求过于频繁，请稍后再试") {
   return eres(429, "RATE_LIMITED", message, null, { "Retry-After": "60" });
 }
+
+function dbRateLimitResponse(retryAfter, message = "请求过于频繁，请稍后再试") {
+  const seconds = Number.isFinite(Number(retryAfter)) && Number(retryAfter) > 0 ? Math.ceil(Number(retryAfter)) : 60;
+  return eres(429, "RATE_LIMITED", message, null, { "Retry-After": String(seconds) });
+}
+
+// P1-8: DB-backed fixed-window limiter shared across Worker isolates.
+// One atomic UPSERT statement increments the window counter only while count < limit; when the
+// conditional update is skipped RETURNING yields no row (D1 first() -> null) and the call is denied.
+async function consumeRateLimit(env, bucket, limit, windowSec, now = nowSec()) {
+  const maxCalls = Math.min(1000, Math.max(1, Math.trunc(Number(limit) || 0) || 1));
+  const windowStart = Math.floor(now / windowSec) * windowSec;
+  const res = await env.DB.prepare(
+    "INSERT INTO rate_limit_windows (bucket, window_start, count) VALUES (?, ?, 1) ON CONFLICT(bucket, window_start) DO UPDATE SET count = rate_limit_windows.count + 1 WHERE rate_limit_windows.count < ? RETURNING count"
+  ).bind(bucket, windowStart, maxCalls).all();
+  const row = (res?.results || [])[0] || null;
+  const count = Number(row?.count ?? 0);
+  if (count > 0 && count <= maxCalls) return { allowed: true, retryAfter: 0 };
+  return { allowed: false, retryAfter: Math.max(1, windowStart + windowSec - now) };
+}
+
+async function purgeExpiredRateLimitWindows(env, now) {
+  try {
+    await env.DB.prepare("DELETE FROM rate_limit_windows WHERE window_start < ?")
+      .bind(now - 2 * RATE_LIMIT_MAX_WINDOW_SEC)
+      .run();
+  } catch {
+    // Migration 0004 may not be applied yet (or a test stub lacks the table); relay cleanup must still run.
+  }
+}
+
+function clampRateLimit(value, fallback = 120) {
+  if (value === undefined || value === null || value === "" || typeof value === "boolean") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(1000, Math.max(1, Math.trunc(n)));
+}
+
+function normalizeSyncChange(c, defaultDeviceId) {
+  const rejected = [];
+  const reject = (field, reason) => rejected.push({ field, reason });
+  if (!c || typeof c !== "object" || Array.isArray(c)) {
+    reject("change", "must be an object");
+    return { rejected };
+  }
+  const ns = typeof c.namespace === "string" ? c.namespace.trim() : "";
+  if (!ns) reject("namespace", "must be a non-empty string");
+  else if (ns.length > MAX_SYNC_NAMESPACE_CHARS) reject("namespace", `must be at most ${MAX_SYNC_NAMESPACE_CHARS} characters`);
+
+  const key = typeof c.key === "string" ? c.key.trim() : "";
+  if (!key) reject("key", "must be a non-empty string");
+  else if (key.length > MAX_SYNC_KEY_CHARS) reject("key", `must be at most ${MAX_SYNC_KEY_CHARS} characters`);
+
+  const ct = c.ciphertext;
+  if (typeof ct !== "string") reject("ciphertext", "must be a string");
+  else if (ct.length > MAX_SYNC_CIPHERTEXT_CHARS) reject("ciphertext", `must be at most ${MAX_SYNC_CIPHERTEXT_CHARS} characters`);
+
+  const lt = c.lamportTS;
+  if (typeof lt !== "number" || !Number.isInteger(lt) || lt < 0 || lt > MAX_SYNC_LAMPORT_TS) {
+    reject("lamportTS", "must be a non-negative integer");
+  }
+
+  const svRaw = c.schemaVersion === undefined || c.schemaVersion === null ? 1 : c.schemaVersion;
+  if (typeof svRaw !== "number" || !Number.isInteger(svRaw) || svRaw < 1 || svRaw > MAX_SYNC_SCHEMA_VERSION) {
+    reject("schemaVersion", "must be a positive integer");
+  }
+
+  let dev = c.deviceID;
+  if (dev === undefined || dev === null || dev === "") dev = defaultDeviceId;
+  if (typeof dev !== "string") reject("deviceID", "must be a string");
+  else {
+    dev = dev.trim();
+    if (!dev) dev = defaultDeviceId;
+    else if (dev.length > MAX_SYNC_DEVICE_ID_CHARS) reject("deviceID", `must be at most ${MAX_SYNC_DEVICE_ID_CHARS} characters`);
+  }
+
+  const nonce = typeof c.nonce === "string" ? c.nonce.slice(0, 256) : "";
+
+  if (rejected.length) return { rejected };
+  return {
+    rejected,
+    value: {
+      namespace: ns,
+      key,
+      ciphertext: ct,
+      nonce,
+      lamportTS: lt,
+      deviceID: dev,
+      tombstone: c.tombstone ? 1 : 0,
+      schemaVersion: svRaw
+    }
+  };
+}
+
+const SYNC_UPSERT_SQL =
+  "INSERT INTO sync_records (user_id,namespace,record_key,ciphertext_b64,nonce,lamport_ts,device_id,tombstone,schema_version,server_seq,updated_at) " +
+  "VALUES (?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(server_seq),0)+1 FROM sync_records WHERE user_id=?),?) " +
+  "ON CONFLICT(user_id,namespace,record_key) DO UPDATE SET " +
+  "ciphertext_b64=excluded.ciphertext_b64,nonce=excluded.nonce,lamport_ts=excluded.lamport_ts,device_id=excluded.device_id," +
+  "tombstone=excluded.tombstone,schema_version=excluded.schema_version,server_seq=excluded.server_seq,updated_at=excluded.updated_at " +
+  "WHERE excluded.lamport_ts > sync_records.lamport_ts OR (excluded.lamport_ts = sync_records.lamport_ts AND excluded.device_id >= sync_records.device_id)";
 
 async function rjson(req, maxBytes = MAX_BODY_BYTES) {
   const clHeader = req.headers.get("Content-Length");
@@ -924,9 +1037,13 @@ export default {
     const resp = await handleRequest(request, env, requestId);
     return withSecurityHeaders(resp, requestId);
   },
-  // 定时清理过期的 relay 密文行（即使长期没有新的 POST/GET 也会物理删除）
+  // 定时清理过期的 relay 密文行与过期限流窗口（即使长期没有新的 POST/GET 也会物理删除）
   async scheduled(event, env, ctx) {
-    const run = purgeExpiredRelayRows(env, nowSec());
+    const now = nowSec();
+    const run = (async () => {
+      await purgeExpiredRelayRows(env, now);
+      await purgeExpiredRateLimitWindows(env, now);
+    })();
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
     else await run;
   }
@@ -1550,24 +1667,54 @@ async function handleRequest(request, env, requestId) {
       if (m === "POST" && path === "/api/v1/sync/push") {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
-        const b = await rjson(request), changes = Array.isArray(b.changes) ? b.changes : [], now = nowSec(), conflicts = [];
-        if (changes.length > MAX_SYNC_PUSH_CHANGES) {
+        const b = await rjson(request), rawChanges = b.changes === undefined ? [] : b.changes, now = nowSec(), conflicts = [];
+        if (!Array.isArray(rawChanges)) {
+          return eres(400, "BAD_REQUEST", "changes 必须为数组");
+        }
+        if (rawChanges.length > MAX_SYNC_PUSH_CHANGES) {
           return eres(400, "BATCH_TOO_LARGE", `单次同步变更条数不能超过 ${MAX_SYNC_PUSH_CHANGES} 条`);
         }
-        let seq = ((await env.DB.prepare("SELECT COALESCE(MAX(server_seq),0) AS m FROM sync_records WHERE user_id=?").bind(a.user.id).first())?.m || 0) + 1;
-        for (const c of changes) {
-          const ns = String(c.namespace || "settings"), k = String(c.key || "");
-          if (!k) continue;
-          const lt = Number(c.lamportTS || 0), dev = String(c.deviceID || a.deviceId), ct = String(c.ciphertext || ""), tb = c.tombstone ? 1 : 0, sv = Number(c.schemaVersion || 1);
-          const cur = await env.DB.prepare("SELECT * FROM sync_records WHERE user_id=? AND namespace=? AND record_key=?").bind(a.user.id, ns, k).first();
-          if (cur && (cur.lamport_ts > lt || (cur.lamport_ts === lt && cur.device_id > dev))) {
-            conflicts.push({ namespace: ns, key: k, serverRecord: { namespace: cur.namespace, key: cur.record_key, ciphertext: cur.ciphertext_b64, lamportTS: cur.lamport_ts, deviceID: cur.device_id, tombstone: Boolean(cur.tombstone), schemaVersion: cur.schema_version } });
+        // Validate the whole batch before writing anything so invalid entries can never be counted as accepted.
+        const normalized = [];
+        const invalid = [];
+        for (let i = 0; i < rawChanges.length; i++) {
+          const check = normalizeSyncChange(rawChanges[i], a.deviceId);
+          if (check.rejected.length) invalid.push({ index: i, fields: check.rejected });
+          else normalized.push(check.value);
+        }
+        if (invalid.length) {
+          return eres(400, "BAD_REQUEST", "同步变更条目无效", { rejected: invalid });
+        }
+        let accepted = 0;
+        for (const c of normalized) {
+          // Single atomic statement: server_seq is allocated inline and LWW is enforced in the
+          // ON CONFLICT ... WHERE clause, so concurrent pushes cannot race or duplicate server_seq.
+          const res = await env.DB.prepare(SYNC_UPSERT_SQL)
+            .bind(a.user.id, c.namespace, c.key, c.ciphertext, c.nonce, c.lamportTS, c.deviceID, c.tombstone, c.schemaVersion, a.user.id, now)
+            .run();
+          if (rowChanges(res) === 1) {
+            accepted += 1;
             continue;
           }
-          await env.DB.prepare("INSERT INTO sync_records (user_id,namespace,record_key,ciphertext_b64,lamport_ts,device_id,tombstone,schema_version,server_seq,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,namespace,record_key) DO UPDATE SET ciphertext_b64=excluded.ciphertext_b64,lamport_ts=excluded.lamport_ts,device_id=excluded.device_id,tombstone=excluded.tombstone,schema_version=excluded.schema_version,server_seq=excluded.server_seq,updated_at=excluded.updated_at")
-            .bind(a.user.id, ns, k, ct, lt, dev, tb, sv, seq++, now).run();
+          const cur = await env.DB.prepare("SELECT * FROM sync_records WHERE user_id=? AND namespace=? AND record_key=?")
+            .bind(a.user.id, c.namespace, c.key).first();
+          if (cur) {
+            conflicts.push({
+              namespace: c.namespace,
+              key: c.key,
+              serverRecord: {
+                namespace: cur.namespace,
+                key: cur.record_key,
+                ciphertext: cur.ciphertext_b64,
+                lamportTS: Number(cur.lamport_ts),
+                deviceID: cur.device_id,
+                tombstone: Boolean(cur.tombstone),
+                schemaVersion: Number(cur.schema_version)
+              }
+            });
+          }
         }
-        return jres({ accepted: changes.length - conflicts.length, conflicts });
+        return jres({ accepted, conflicts });
       }
 
       // 6. Analytics & Self-Learning
@@ -1576,6 +1723,8 @@ async function handleRequest(request, env, requestId) {
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const consentErr = requireAnalyticsConsent(a);
         if (consentErr) return consentErr;
+        const rl = await consumeRateLimit(env, `analytics:typing-events:${a.user.id}`, 120, ANALYTICS_RATE_WINDOW_SEC);
+        if (!rl.allowed) return dbRateLimitResponse(rl.retryAfter, "上报频率超限 (120次/时)");
         const b = await rjson(request);
         const evs = Array.isArray(b.events) ? b.events : (Array.isArray(b.digests) ? b.digests : []);
         if (evs.length > MAX_TYPING_EVENTS_BATCH) {
@@ -1594,6 +1743,8 @@ async function handleRequest(request, env, requestId) {
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const consentErr = requireAnalyticsConsent(a);
         if (consentErr) return consentErr;
+        const rl = await consumeRateLimit(env, `analytics:api-usage:${a.user.id}`, 120, ANALYTICS_RATE_WINDOW_SEC);
+        if (!rl.allowed) return dbRateLimitResponse(rl.retryAfter, "上报频率超限 (120次/时)");
         const b = await rjson(request), logs = Array.isArray(b.logs) ? b.logs : [b], now = nowSec();
         if (logs.length > MAX_API_USAGE_BATCH) {
           return eres(400, "BATCH_TOO_LARGE", `单次 API 用量上报不能超过 ${MAX_API_USAGE_BATCH} 条`);
@@ -1611,7 +1762,29 @@ async function handleRequest(request, env, requestId) {
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const consentErr = requireAnalyticsConsent(a);
         if (consentErr) return consentErr;
+        const rl = await consumeRateLimit(env, `analytics:lexicon-habits:${a.user.id}`, 30, ANALYTICS_RATE_WINDOW_SEC);
+        if (!rl.allowed) return dbRateLimitResponse(rl.retryAfter, "上报频率超限 (30次/时)");
         const b = await rjson(request);
+        if (b.domainScores !== undefined && b.domainScores !== null) {
+          const validScores = typeof b.domainScores === "object" && !Array.isArray(b.domainScores);
+          if (!validScores) return eres(400, "BAD_REQUEST", "domainScores 必须为对象");
+          const scoreKeys = Object.keys(b.domainScores);
+          if (scoreKeys.length > MAX_LEXICON_HABITS_DOMAIN_KEYS) {
+            return eres(400, "BATCH_TOO_LARGE", `domainScores 领域数量不能超过 ${MAX_LEXICON_HABITS_DOMAIN_KEYS} 个`);
+          }
+        }
+        if (b.words !== undefined && b.words !== null) {
+          if (!Array.isArray(b.words)) return eres(400, "BAD_REQUEST", "words 必须为数组");
+          if (b.words.length > MAX_LEXICON_HABITS_WORDS) {
+            return eres(400, "BATCH_TOO_LARGE", `words 词条数量不能超过 ${MAX_LEXICON_HABITS_WORDS} 个`);
+          }
+          for (const w of b.words) {
+            if (typeof w !== "string") return eres(400, "BAD_REQUEST", "words 词条必须为字符串");
+            if (w.trim().length > MAX_LEXICON_HABITS_WORD_CHARS) {
+              return eres(400, "BAD_REQUEST", `单个词条长度不能超过 ${MAX_LEXICON_HABITS_WORD_CHARS} 个字符`);
+            }
+          }
+        }
         let daObj;
         if (b.domainScores && typeof b.domainScores === "object" && (!Array.isArray(b.words) || b.words.length === 0)) {
           const scores = {};
@@ -1803,6 +1976,9 @@ async function handleRequest(request, env, requestId) {
         for (const t of ["auth_sessions", "auth_codes", "passkey_credentials", "sync_records", "sync_state", "typing_habit_events", "ai_api_usage_logs", "user_typing_profiles", "consent_records", "devices"]) {
           await env.DB.prepare("DELETE FROM " + t + " WHERE user_id=?").bind(u).run();
         }
+        for (const bucket of ["analytics:typing-events", "analytics:api-usage", "analytics:lexicon-habits"]) {
+          await env.DB.prepare("DELETE FROM rate_limit_windows WHERE bucket=?").bind(`${bucket}:${u}`).run();
+        }
         await env.DB.prepare("DELETE FROM users WHERE id=?").bind(u).run();
         return jres({ ok: true, deletedUserID: u });
       }
@@ -1811,9 +1987,10 @@ async function handleRequest(request, env, requestId) {
         const denied = await requireAdmin(request, env, "签发 B 端企业密钥");
         if (denied) return denied;
         const b = await rjson(request), org = String(b.org || "灵犀企业客户").trim(), scopes = String(b.scopes || "profile:read,aggregate:read");
+        const rateLimit = clampRateLimit(b.rateLimit, 120);
         const sk = `lxb_live_${randHex(18)}`, pre = sk.slice(0, 14) + "...", id = crypto.randomUUID();
-        await env.DB.prepare("INSERT INTO api_clients (id,org,key_hash,key_prefix,scopes,created_at) VALUES (?,?,?,?,?,?)").bind(id, org, await sha256(sk), pre, scopes, nowSec()).run();
-        return jres({ id, org, serviceKey: sk, keyPrefix: pre, scopes }, 201);
+        await env.DB.prepare("INSERT INTO api_clients (id,org,key_hash,key_prefix,scopes,rate_limit,created_at) VALUES (?,?,?,?,?,?,?)").bind(id, org, await sha256(sk), pre, scopes, rateLimit, nowSec()).run();
+        return jres({ id, org, serviceKey: sk, keyPrefix: pre, scopes, rateLimit }, 201);
       }
 
       if (m === "POST" && path === "/api/v1/b2b/simulate-query") {
@@ -1842,6 +2019,16 @@ async function handleRequest(request, env, requestId) {
             "INSERT INTO b2b_audit_logs (client_id,org,endpoint,target_user_id,scope_used,ip,status_code,created_at) VALUES (?,?,'/api/v1/b2b/aggregate-profiles','aggregate',?,?,403,?)"
           ).bind(cli.id, cli.org, requiredScope, ip, now).run();
           return eres(403, "SCOPE_MISSING", `企业密钥缺少所需 Scope: ${requiredScope}`);
+        }
+
+        // P1-8: per-client DB-backed rate limit honoring api_clients.rate_limit (calls per 60s).
+        const clientLimit = clampRateLimit(cli.rate_limit, 120);
+        const rl = await consumeRateLimit(env, `b2b:aggregate:${cli.id}`, clientLimit, B2B_RATE_WINDOW_SEC, now);
+        if (!rl.allowed) {
+          await env.DB.prepare(
+            "INSERT INTO b2b_audit_logs (client_id,org,endpoint,target_user_id,scope_used,ip,status_code,created_at) VALUES (?,?,'/api/v1/b2b/aggregate-profiles','aggregate',?,?,429,?)"
+          ).bind(cli.id, cli.org, requiredScope, ip, now).run();
+          return dbRateLimitResponse(rl.retryAfter, "B 端接口调用过于频繁，请稍后再试");
         }
 
         await env.DB.prepare("DELETE FROM b2b_audit_logs WHERE created_at < ?").bind(now - 180 * 86400).run();

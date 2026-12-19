@@ -305,21 +305,28 @@ extension KeyboardViewController {
 
         // 已上屏后按 ⌫：绝不把旧拼音重新拉回屏幕（避免“打出去的字还在、拼音又回来了”的干扰体验）。
         // 仅在静默后台撤回刚刚误学的词频记录，然后直接执行标准单字符退格删除。
-        if !isRepeat, let selUndo = lastSelectionUndo, !selUndo.isExpired {
+        if !isRepeat, KeyboardInputPrivacyPolicy.allowsQuickUndoExecution(isPrivateInputContext: isPrivateInputContext),
+           let selUndo = lastSelectionUndo, !selUndo.isExpired {
             lastSelectionUndo = nil
-            TypingStatsStore.shared.recordQuickUndo(context: typingStatsContext())
-            if allowsPersonalLearningMutation && !isPrivateInputContext {
-                recordHabitUndoLearn()
-                if let rec = selUndo.learnRecord {
-                    engine?.userLexicon.undoLearn(rec)
-                    learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
-                }
-                if let extra = selUndo.extraLearnRecord {
-                    engine?.userLexicon.undoLearn(extra)
-                    learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
-                }
-                if selUndo.learnRecord != nil || selUndo.extraLearnRecord != nil {
-                    invalidateEngineAndCandidateCaches()
+            // 私密上下文中绝不使用/撤销上一输入框留下的词库学习记录，也不记录快速撤销统计。
+            if !isPrivateInputContext {
+                recordTypingStatsIfAllowed { TypingStatsStore.shared.recordQuickUndo(context: $0) }
+                if KeyboardInputPrivacyPolicy.allowsQuickUndoLearning(
+                    isPrivateInputContext: isPrivateInputContext,
+                    allowsPersonalLearningMutation: allowsPersonalLearningMutation
+                ) {
+                    recordHabitUndoLearn()
+                    if let rec = selUndo.learnRecord {
+                        engine?.userLexicon.undoLearn(rec)
+                        learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
+                    }
+                    if let extra = selUndo.extraLearnRecord {
+                        engine?.userLexicon.undoLearn(extra)
+                        learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
+                    }
+                    if selUndo.learnRecord != nil || selUndo.extraLearnRecord != nil {
+                        invalidateEngineAndCandidateCaches()
+                    }
                 }
             }
         }
@@ -355,7 +362,7 @@ extension KeyboardViewController {
         lastCommittedWord = nil
         clearMarkedTextIfNeeded()
         recordHabitDelete()
-        TypingStatsStore.shared.recordDelete(count: 1, context: typingStatsContext())
+        recordTypingStatsIfAllowed { TypingStatsStore.shared.recordDelete(count: 1, context: $0) }
         performEdit {
             // 成对括号智能退格连删：先用本地快照检查前字是否为左括号/左引号，仅命中时才发 XPC 查右字，
             // 将普通退格的跨进程 XPC 次数降低 95% 以上！
@@ -442,7 +449,7 @@ extension KeyboardViewController {
             count += 1
             if count >= 16 { break }
         }
-        TypingStatsStore.shared.recordDelete(count: count, context: typingStatsContext())
+        recordTypingStatsIfAllowed { TypingStatsStore.shared.recordDelete(count: count, context: $0) }
         if privateContext {
             // 密码框/无痕模式仍按预期删除，但绝不把被删正文写入撤销缓冲。
             clearUndoBuffer()
@@ -609,12 +616,15 @@ extension KeyboardViewController {
                 }
             }
         } else if isUsingT9Layout {
-            if !forceSynchronous, rawComposing.count >= 8, let service = candidateService {
+            if !forceSynchronous, rawComposing.count >= 8, let service = candidateService,
+               KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext) {
                 let expectedGen = candidateGeneration
                 let rawSnap = rawComposing
                 let settingsSnap = settings
                 let lockedSnap = lockedT9Syllables
                 let requestedExpanded = isCandidatesExpanded
+                let hostFieldSnap = currentHostFieldSnapshot
+                let expectedHostFieldGen = syncHostFieldGeneration(snapshot: hostFieldSnap)
                 let req = CandidateRequest(
                     raw: rawSnap,
                     scheme: settingsSnap.inputScheme,
@@ -629,7 +639,11 @@ extension KeyboardViewController {
                     await MainActor.run { [weak self] in
                         guard let self,
                               !Task.isCancelled,
-                              self.candidateGeneration == expectedGen,
+                              self.canPublishAsyncCandidates(
+                                  expectedGeneration: expectedGen,
+                                  expectedHostFieldGeneration: expectedHostFieldGen,
+                                  expectedHostField: hostFieldSnap
+                              ),
                               self.rawComposing == rawSnap,
                               self.isUsingT9Layout,
                               self.lockedT9Syllables == lockedSnap,
@@ -710,11 +724,14 @@ extension KeyboardViewController {
             }
         } else {
             let isVTool = SmartCandidateHelper.isVToolQuery(rawComposing, scheme: settings.inputScheme)
-            if !isVTool, !forceSynchronous, rawComposing.count >= 8, let service = candidateService {
+            if !isVTool, !forceSynchronous, rawComposing.count >= 8, let service = candidateService,
+               KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext) {
                 let expectedGen = candidateGeneration
                 let rawSnap = rawComposing
                 let settingsSnap = settings
                 let requestedExpanded = isCandidatesExpanded
+                let hostFieldSnap = currentHostFieldSnapshot
+                let expectedHostFieldGen = syncHostFieldGeneration(snapshot: hostFieldSnap)
                 let req = CandidateRequest(
                     raw: rawSnap,
                     scheme: settingsSnap.inputScheme,
@@ -729,7 +746,11 @@ extension KeyboardViewController {
                     await MainActor.run { [weak self] in
                         guard let self,
                               !Task.isCancelled,
-                              self.candidateGeneration == expectedGen,
+                              self.canPublishAsyncCandidates(
+                                  expectedGeneration: expectedGen,
+                                  expectedHostFieldGeneration: expectedHostFieldGen,
+                                  expectedHostField: hostFieldSnap
+                              ),
                               self.rawComposing == rawSnap,
                               !self.isUsingT9Layout,
                               self.settings.inputScheme == settingsSnap.inputScheme,
@@ -1025,9 +1046,11 @@ extension KeyboardViewController {
                     invalidateHostContextSnapshot()
                     let netChars = max(0, replacement.count - safeDeleteLen)
                     if netChars > 0 {
-                        TypingStatsStore.shared.recordCommit(text: String(replacement.suffix(netChars)), context: typingStatsContext())
+                        recordTypingStatsIfAllowed {
+                            TypingStatsStore.shared.recordCommit(text: String(replacement.suffix(netChars)), context: $0)
+                        }
                     }
-                    if isPrivateInputContext {
+                    if !KeyboardInputPrivacyPolicy.allowsSelectionUndoCreation(isPrivateInputContext: isPrivateInputContext) {
                         lastSelectionUndo = nil
                     } else {
                         lastSelectionUndo = SelectionUndoRecord(
@@ -1062,7 +1085,7 @@ extension KeyboardViewController {
             return
         }
         if let rank = candidateRank, cand.source != .smartHelper {
-            TypingStatsStore.shared.recordCandidateRank(rank, context: typingStatsContext())
+            recordTypingStatsIfAllowed { TypingStatsStore.shared.recordCandidateRank(rank, context: $0) }
         }
 
         let prevRaw = rawComposing
@@ -1083,11 +1106,11 @@ extension KeyboardViewController {
             clearMarkedTextIfNeeded()
         }
         if isLastInputFromGlide {
-            TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
+            recordTypingStatsIfAllowed { TypingStatsStore.shared.recordGlideWord(context: $0) }
             recordHabitGlideWord()
         }
         if currentCorrectedHint != nil {
-            TypingStatsStore.shared.recordCorrection(context: typingStatsContext())
+            recordTypingStatsIfAllowed { TypingStatsStore.shared.recordCorrection(context: $0) }
             recordHabitTypoCorrection()
         }
         if allowsTypingHabitTracking && settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
@@ -1130,7 +1153,7 @@ extension KeyboardViewController {
             }
             pendingPhraseSegments.append((cand.word, cand.py))
         }
-        lastCommittedWord = cand.word
+        lastCommittedWord = isPrivateInputContext ? nil : cand.word
 
         let consumed = min(cand.consumed, rawComposing.count)
         if consumed > 0 && consumed < rawComposing.count {
@@ -1166,7 +1189,8 @@ extension KeyboardViewController {
                 }
             }
             pendingPhraseSegments.removeAll()
-            if !prevRaw.isEmpty && aiPromptDraft == nil && !isPrivateInputContext {
+            if !prevRaw.isEmpty && aiPromptDraft == nil &&
+                KeyboardInputPrivacyPolicy.allowsSelectionUndoCreation(isPrivateInputContext: isPrivateInputContext) {
                 let selectionRecord = SelectionUndoRecord(
                     committedText: actualInserted,
                     rawComposing: prevRaw,
@@ -1187,7 +1211,8 @@ extension KeyboardViewController {
                 // 空闲态（rawComposing 为空）点选预测/建议候选：没有可回退的拼音串，不建立 lastSelectionUndo，
                 // 但文本确实已插入宿主，必须补一条插入撤销，否则「撤销」无从回退这次上屏。
                 lastSelectionUndo = nil
-                if prevRaw.isEmpty && !actualInserted.isEmpty && aiPromptDraft == nil && !wasInTranslate && !isPrivateInputContext {
+                if prevRaw.isEmpty && !actualInserted.isEmpty && aiPromptDraft == nil && !wasInTranslate &&
+                    KeyboardInputPrivacyPolicy.allowsSelectionUndoCreation(isPrivateInputContext: isPrivateInputContext) {
                     setInsertionUndo(actualInserted, title: "撤销插入", selectionUndo: nil)
                 }
             }

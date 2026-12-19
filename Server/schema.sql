@@ -78,6 +78,9 @@ CREATE INDEX IF NOT EXISTS idx_sync_pull
     ON sync_records(user_id, namespace, lamport_ts, device_id);
 CREATE INDEX IF NOT EXISTS idx_sync_pull_seq
     ON sync_records(user_id, namespace, server_seq);
+-- P1-1: per-user server_seq lookup index used by the atomic inline sequence allocation.
+CREATE INDEX IF NOT EXISTS idx_sync_records_user_seq
+    ON sync_records(user_id, server_seq);
 
 -- 5. 每设备同步水位表 (sync_state)
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -284,3 +287,26 @@ CREATE TABLE IF NOT EXISTS server_meta (
     value       TEXT NOT NULL,
     updated_at  INTEGER NOT NULL
 );
+
+-- 15. P1-8: 数据库持久化固定窗口限流计数（跨进程/跨 Worker isolate 共享；认证内存限流保持不变）
+CREATE TABLE IF NOT EXISTS rate_limit_windows (
+    bucket       TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    count        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_start
+    ON rate_limit_windows(window_start);
+
+-- 16. 迁移版本追踪（与 CloudflareWorker/migrations 对齐）
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    applied_at  INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
+
+INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (1, '0001_initial_schema');
+INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (2, '0002_relay_e2ee');
+INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (3, '0003_auth_hardening');
+INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (4, '0004_sync_and_rate_limits');

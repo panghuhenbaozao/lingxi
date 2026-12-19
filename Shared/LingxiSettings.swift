@@ -555,6 +555,8 @@ struct LingxiSettings: Codable, Equatable {
     private static var cachedValue: LingxiSettings?
     private static var cachedStamp: String?
     private static var lastStampCheckTime: CFAbsoluteTime = 0
+    private static var cacheGeneration: UInt64 = 0
+    private static let lockFileName = "lingxi_settings.lock"
 
     /// 在应用启动读取配置前执行版本化结构迁移；若遇异常格式或更高版本，进入只读安全模式并保留原文件备份。
     @discardableResult
@@ -565,6 +567,7 @@ struct LingxiSettings: Codable, Equatable {
             cachedValue = nil
             cachedStamp = nil
             lastStampCheckTime = 0
+            cacheGeneration &+= 1
             cacheLock.unlock()
         }
         return status
@@ -587,39 +590,48 @@ struct LingxiSettings: Codable, Equatable {
         cachedValue = nil
         cachedStamp = nil
         lastStampCheckTime = 0
+        cacheGeneration &+= 1
         cacheLock.unlock()
     }
 
-    /// 读取最新设置；高频热路径 6.0s 内直接返回内存缓存（跨进程变更已由 Darwin 通知即时推送刷新；加锁防多线程竞争）。
+    /// 读取最新设置：每次返回缓存前都校验文件指纹（不再依赖 6 秒盲信窗口），
+    /// 任何进程/外部写入都会立即使缓存失效并重新读取。
     static func load(force: Bool = false) -> LingxiSettings {
-        let now = CFAbsoluteTimeGetCurrent()
         cacheLock.lock()
-        if !force, let cached = cachedValue, now - lastStampCheckTime < 6.0 {
-            cacheLock.unlock()
-            return cached
+        if !force, let cached = cachedValue {
+            let stamp = AppGroup.fileStamp(of: fileName)
+            if cachedStamp == stamp {
+                lastStampCheckTime = CFAbsoluteTimeGetCurrent()
+                cacheLock.unlock()
+                return cached
+            }
         }
-        let prevStamp = cachedStamp
-        let prevCached = cachedValue
+        let generation = cacheGeneration
         cacheLock.unlock()
 
-        let stamp = AppGroup.fileStamp(of: fileName)
-        if !force, let prevCached, let stamp, prevStamp == stamp {
-            cacheLock.lock()
-            lastStampCheckTime = now
-            cacheLock.unlock()
-            return prevCached
-        }
+        let stampBefore = AppGroup.fileStamp(of: fileName)
         let loaded = load(from: fileName, backupFileName: backupFileName)
+        let stampAfter = AppGroup.fileStamp(of: fileName)
+
         cacheLock.lock()
-        cachedValue = loaded
-        cachedStamp = stamp
-        lastStampCheckTime = now
+        if cacheGeneration != generation, let newer = cachedValue {
+            cacheLock.unlock()
+            return newer
+        }
+        // 仅在读取期间文件未被改写时写入缓存，避免把旧内容绑定到新指纹上造成永久陈旧。
+        if stampBefore == stampAfter {
+            cachedValue = loaded
+            cachedStamp = stampAfter
+            cacheGeneration &+= 1
+            lastStampCheckTime = CFAbsoluteTimeGetCurrent()
+        }
         cacheLock.unlock()
         return loaded
     }
 
+    /// 无锁写入实现（调用方必须已持有跨进程锁）。
     @discardableResult
-    func save(to primaryFileName: String, backupFileName: String) -> Bool {
+    private func writeFilesUnlocked(to primaryFileName: String, backupFileName: String) -> Bool {
         if AppGroup.readJSON(LingxiSettings.self, from: primaryFileName) != nil,
            let previousData = try? Data(contentsOf: AppGroup.fileURL(primaryFileName)) {
             let backupURL = AppGroup.fileURL(backupFileName)
@@ -633,20 +645,75 @@ struct LingxiSettings: Codable, Equatable {
     }
 
     @discardableResult
-    func save(notify: Bool = true) -> Bool {
-        if !customSwipeUpMap.isEmpty || !customSwipeDownMap.isEmpty {
-            _ = AppGroup.writeJSON(CustomKeymapSyncPayload(up: customSwipeUpMap, down: customSwipeDownMap), to: Self.customKeymapSyncFileName)
+    func save(to primaryFileName: String, backupFileName: String) -> Bool {
+        do {
+            return try AppGroup.withCrossProcessLock(Self.lockFileName) {
+                writeFilesUnlocked(to: primaryFileName, backupFileName: backupFileName)
+            }
+        } catch {
+            Redactor.diagnose("LingxiSettings 保存加锁失败：\(error.localizedDescription)")
+            return false
         }
-        let ok = save(to: Self.fileName, backupFileName: Self.backupFileName)
-        if ok {
-            let stamp = AppGroup.fileStamp(of: Self.fileName)
-            Self.cacheLock.lock()
-            Self.cachedValue = self
-            Self.cachedStamp = stamp
-            Self.lastStampCheckTime = CFAbsoluteTimeGetCurrent()
-            Self.cacheLock.unlock()
+    }
+
+    /// 跨进程锁内的读-改-写：读取磁盘最新设置，应用变更后写回并刷新缓存，避免整对象覆盖丢失并发写入。
+    @discardableResult
+    static func mutate(notify: Bool = true, _ body: (inout LingxiSettings) -> Void) -> Bool {
+        do {
+            let result: (settings: LingxiSettings, stamp: String?, ok: Bool) = try AppGroup.withCrossProcessLock(lockFileName) {
+                var latest = load(from: fileName, backupFileName: backupFileName)
+                body(&latest)
+                if !latest.customSwipeUpMap.isEmpty || !latest.customSwipeDownMap.isEmpty {
+                    _ = AppGroup.writeJSON(
+                        CustomKeymapSyncPayload(up: latest.customSwipeUpMap, down: latest.customSwipeDownMap),
+                        to: customKeymapSyncFileName
+                    )
+                }
+                let ok = latest.writeFilesUnlocked(to: fileName, backupFileName: backupFileName)
+                return (settings: latest, stamp: ok ? AppGroup.fileStamp(of: fileName) : nil, ok: ok)
+            }
+            guard result.ok else { return false }
+            cacheLock.lock()
+            if AppGroup.fileStamp(of: fileName) == result.stamp {
+                cachedValue = result.settings
+                cachedStamp = result.stamp
+                cacheGeneration &+= 1
+                lastStampCheckTime = CFAbsoluteTimeGetCurrent()
+            }
+            cacheLock.unlock()
             if notify { AppGroupNotifications.post(AppGroupNotifications.settingsChanged) }
+            return true
+        } catch {
+            Redactor.diagnose("LingxiSettings 跨进程修改加锁失败：\(error.localizedDescription)")
+            return false
         }
-        return ok
+    }
+
+    @discardableResult
+    func save(notify: Bool = true) -> Bool {
+        do {
+            let result: (ok: Bool, stamp: String?) = try AppGroup.withCrossProcessLock(Self.lockFileName) {
+                if !customSwipeUpMap.isEmpty || !customSwipeDownMap.isEmpty {
+                    _ = AppGroup.writeJSON(CustomKeymapSyncPayload(up: customSwipeUpMap, down: customSwipeDownMap), to: Self.customKeymapSyncFileName)
+                }
+                let ok = writeFilesUnlocked(to: Self.fileName, backupFileName: Self.backupFileName)
+                return (ok: ok, stamp: ok ? AppGroup.fileStamp(of: Self.fileName) : nil)
+            }
+            if result.ok {
+                Self.cacheLock.lock()
+                if AppGroup.fileStamp(of: Self.fileName) == result.stamp {
+                    Self.cachedValue = self
+                    Self.cachedStamp = result.stamp
+                    Self.cacheGeneration &+= 1
+                    Self.lastStampCheckTime = CFAbsoluteTimeGetCurrent()
+                }
+                Self.cacheLock.unlock()
+                if notify { AppGroupNotifications.post(AppGroupNotifications.settingsChanged) }
+            }
+            return result.ok
+        } catch {
+            Redactor.diagnose("LingxiSettings 保存加锁失败：\(error.localizedDescription)")
+            return false
+        }
     }
 }

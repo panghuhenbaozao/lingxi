@@ -1,6 +1,8 @@
 import AVFoundation
 import UIKit
 
+private var keyboardHostFieldGenerationTrackers: [ObjectIdentifier: KeyboardHostFieldGenerationTracker] = [:]
+
 extension KeyboardViewController {
     // MARK: - 输入侧隐私状态与统一门控
 
@@ -46,11 +48,81 @@ extension KeyboardViewController {
         skipNextDraftCapture = false
         lastAIInsertedText = nil
         lastSelectionUndo = nil
+        lastCommittedWord = nil
         pendingPhraseSegments.removeAll()
         habitBuffer.reset()
         undoHistory.clearForExternalDocumentChange()
         undoHideTimer?.invalidate()
         undoHideTimer = nil
+    }
+
+    /// 当前宿主输入框身份与隐私快照（含 documentIdentifier），用于异步候选发布前校验。
+    /// keyboardType/returnKeyType/isSecure 复用宿主快照，避免逐键跨进程读取三个属性；
+    /// 仅在长拼音异步候选请求/发布与宿主刷新等低频路径调用。
+    var currentHostFieldSnapshot: KeyboardHostFieldSnapshot {
+        ensureHostSnapshot()
+        return KeyboardHostFieldSnapshot(
+            documentIdentifier: textDocumentProxy.documentIdentifier,
+            keyboardTypeRawValue: hostSnapshot.keyboardType.rawValue,
+            returnKeyTypeRawValue: hostSnapshot.returnKeyType.rawValue,
+            isSecureField: hostSnapshot.isSecure,
+            isPrivateInputContext: isPrivateInputContext
+        )
+    }
+
+    /// 统一打字统计调用点门控：隐私上下文/关闭统计时跳过计数，并通知 store 切断活跃时间窗（不写入任何计数）。
+    func recordTypingStatsIfAllowed(typed: Bool = true, _ record: (TypingStatsRecordingContext) -> Void) {
+        let context = typingStatsContext(typed: typed)
+        guard KeyboardInputPrivacyPolicy.allowsTypingStatsRecording(
+            isSecureField: context.isSecureField,
+            isIncognito: context.isIncognito,
+            isTypingStatsEnabled: context.enabled
+        ) else {
+            // store 对拒绝上下文只清空活跃时间窗/最近一分钟窗口并立即返回，不写入任何计数。
+            TypingStatsStore.shared.recordCorrection(context: context)
+            return
+        }
+        record(context)
+    }
+
+    /// 推进宿主输入框代际（输入框身份、键盘类型、安全输入或隐私上下文变化时）。
+    @discardableResult
+    func syncHostFieldGeneration(snapshot: KeyboardHostFieldSnapshot? = nil) -> UInt64 {
+        let resolved = snapshot ?? currentHostFieldSnapshot
+        let key = ObjectIdentifier(self)
+        var tracker = keyboardHostFieldGenerationTrackers[key] ?? KeyboardHostFieldGenerationTracker()
+        let generation = tracker.observe(resolved)
+        keyboardHostFieldGenerationTrackers[key] = tracker
+        // 键盘扩展通常只保留一个控制器；异常重建时清理旧代际表，避免全局字典无限增长。
+        if keyboardHostFieldGenerationTrackers.count > 4 {
+            keyboardHostFieldGenerationTrackers = [key: tracker]
+        }
+        return generation
+    }
+
+    var hostFieldGeneration: UInt64 {
+        keyboardHostFieldGenerationTrackers[ObjectIdentifier(self)]?.generation ?? 0
+    }
+
+    /// 异步候选发布前复核：输入框代际/身份、安全输入与私密上下文必须与请求时完全一致。
+    func canPublishAsyncCandidates(
+        expectedGeneration: UInt64,
+        expectedHostFieldGeneration: UInt64,
+        expectedHostField: KeyboardHostFieldSnapshot
+    ) -> Bool {
+        let currentHostField = currentHostFieldSnapshot
+        let currentHostFieldGeneration = syncHostFieldGeneration(snapshot: currentHostField)
+        let currentIsSecureField = textDocumentProxy.isSecureTextEntry == true
+        return KeyboardInputPrivacyPolicy.allowsAsyncCandidatePublication(
+            expectedGeneration: expectedGeneration,
+            currentGeneration: candidateGeneration,
+            expectedHostFieldGeneration: expectedHostFieldGeneration,
+            currentHostFieldGeneration: currentHostFieldGeneration,
+            expectedHostField: expectedHostField,
+            currentHostField: currentHostField,
+            currentIsSecureField: currentIsSecureField,
+            currentIsPrivateInputContext: isPrivateInputContext || currentIsSecureField
+        )
     }
 
     func syncInputPrivacyStateIfNeeded() {
@@ -162,7 +234,7 @@ extension KeyboardViewController {
             hostSnapshot.selectedText = nil
         }
         if inserted != "\n" && recordTypingStats {
-            TypingStatsStore.shared.recordCommit(text: inserted, context: typingStatsContext())
+            recordTypingStatsIfAllowed { TypingStatsStore.shared.recordCommit(text: inserted, context: $0) }
         }
         // 习惯画像与草稿防丢黑匣子：无痕模式/密码/邮箱/网址框与强密码绝不采集
         if self.shouldAllowPanguSpace, !self.settings.incognitoModeEnabled, !self.isSecureField, !inserted.isEmpty {
@@ -352,7 +424,7 @@ extension KeyboardViewController {
             setInsertionUndo(actualInserted, title: "撤销插入")
         }
         if text != "\n" {
-            TypingStatsStore.shared.recordCommit(text: text, context: typingStatsContext(typed: false))
+            recordTypingStatsIfAllowed(typed: false) { TypingStatsStore.shared.recordCommit(text: text, context: $0) }
         }
     }
 
@@ -388,7 +460,7 @@ extension KeyboardViewController {
         let chosen = settings.traditionalChineseEnabled ? ChineseScriptConverter.toTraditional(ch, variant: settings.traditionalVariant) : ch
         clearAllComposing()
         _ = insertFinalText(chosen, checkPairing: false)
-        lastCommittedWord = ch
+        lastCommittedWord = isPrivateInputContext ? nil : ch
         updateIdleSuggestions()
         refreshUI()
     }
@@ -664,6 +736,8 @@ extension KeyboardViewController {
         guard !out.isEmpty else { return }
         lastSelectionUndo = nil
         let secureSnapshot = isSecureField
+        // 先退出翻译态，再上屏：否则 insertDirectlyIntoHost 会把 translateSourceBuffer 当成宿主光标前文，盘古空格判断会偏离真实输入位置。
+        exitTransientAIAndTranslateModes()
         insertDirectlyIntoHost(out)
         AIRecentHistoryStore.record(
             title: "实时翻译",
@@ -673,7 +747,6 @@ extension KeyboardViewController {
             settings: settings
         )
         // 上屏后自动关闭翻译框架并恢复普通键盘，确保紧接着点「发送」键能直接发出去！
-        exitTransientAIAndTranslateModes()
         refreshUI()
     }
 
@@ -687,8 +760,9 @@ extension KeyboardViewController {
         let out = translateSourceBuffer
         guard !out.isEmpty else { return }
         lastSelectionUndo = nil
-        insertDirectlyIntoHost(out)
+        // 同样先离开翻译态，保证盘古空格读取宿主真实光标上下文。
         exitTransientAIAndTranslateModes()
+        insertDirectlyIntoHost(out)
         refreshUI()
     }
 
@@ -966,7 +1040,7 @@ extension KeyboardViewController {
         }
         if let selection = undo.selectionUndo {
             undoSelectionLearning(selection)
-            TypingStatsStore.shared.recordQuickUndo(context: typingStatsContext())
+            recordTypingStatsIfAllowed { TypingStatsStore.shared.recordQuickUndo(context: $0) }
             if !selection.rawComposing.isEmpty, aiPromptDraft == nil, !isTranslateMode {
                 rawComposing = selection.rawComposing
                 lastCommittedWord = selection.prevLastCommittedWord

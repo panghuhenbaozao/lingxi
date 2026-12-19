@@ -76,7 +76,7 @@ struct FlagshipAssistantView: View {
             text: inputText.trimmingCharacters(in: .whitespacesAndNewlines),
             goal: goalText.trimmingCharacters(in: .whitespacesAndNewlines),
             tone: selectedTone,
-            includePersonal: includePersonalContext,
+            includePersonal: includePersonalContext && !incognitoMode && personalProfile.personalizationEnabled,
             personalContext: currentContextText,
             incognito: incognitoMode
         )
@@ -84,7 +84,7 @@ struct FlagshipAssistantView: View {
 
     /// 显式、纯函数拼接：未勾选或无痕时为空，绝不读取隐藏存储、绝不自动注入。
     private var currentContextText: String {
-        guard includePersonalContext, !incognitoMode else { return "" }
+        guard includePersonalContext, !incognitoMode, personalProfile.personalizationEnabled else { return "" }
         return PersonalUnderstandingStore.context(for: personalProfile, isIncognito: incognitoMode)
     }
 

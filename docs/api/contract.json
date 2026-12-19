@@ -269,7 +269,11 @@
       "method": "POST",
       "path": "/api/v1/b2b/clients",
       "auth": "admin",
-      "pythonReference": true
+      "pythonReference": true,
+      "requestFields": {
+        "rateLimit": "integer 1..1000 (clamped; default 120 calls per 60s window)"
+      },
+      "responseFields": ["id", "org", "serviceKey", "keyPrefix", "scopes", "rateLimit"]
     },
     {
       "method": "POST",

@@ -122,10 +122,52 @@ jobs:
           if [ "$IPA_BYTES" -gt 83886080 ]; then
             echo "::warning::Lingxi-unsigned.ipa exceeds 80MB budget ($IPA_BYTES bytes)"
           fi
+          mkdir -p ../release-evidence
           shasum -a 256 Lingxi-unsigned.ipa > Lingxi-unsigned.ipa.sha256
           cat Lingxi-unsigned.ipa.sha256
-          python3 ../Tools/verify_ipa.py Lingxi-unsigned.ipa
+          python3 ../Tools/verify_ipa.py Lingxi-unsigned.ipa > ../release-evidence/verify_ipa.json
+          cat ../release-evidence/verify_ipa.json
+          cp Lingxi-unsigned.ipa.sha256 ../release-evidence/Lingxi-unsigned.ipa.sha256
+          cp Lingxi-unsigned.ipa ../release-evidence/Lingxi-unsigned.ipa
           ls -lh Lingxi-unsigned.ipa Lingxi-unsigned.ipa.sha256
+
+      - name: Record and Verify Release Evidence (commit-bound)
+        run: |
+          set -euo pipefail
+          if [ ! -d build-test/LingxiTests.xcresult ]; then
+            echo "::error::missing build-test/LingxiTests.xcresult; refusing to record release evidence"
+            exit 1
+          fi
+          mv build-test/LingxiTests.xcresult release-evidence/LingxiTests.xcresult
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          evidence = pathlib.Path("release-evidence")
+          verify = json.loads((evidence / "verify_ipa.json").read_text(encoding="utf-8"))
+          hash_line = (evidence / "Lingxi-unsigned.ipa.sha256").read_text(encoding="utf-8").strip().split()
+          digest = hash_line[0].lower() if hash_line else ""
+          ipa_name = hash_line[1] if len(hash_line) > 1 else "Lingxi-unsigned.ipa"
+          actual = hashlib.sha256((evidence / ipa_name).read_bytes()).hexdigest()
+          if actual != digest:
+              raise SystemExit(f"IPA hash mismatch: recorded {digest}, computed {actual}")
+          manifest = {
+              "commit": os.environ["GITHUB_SHA"],
+              "verify_ipa": verify,
+              "ipa_filename": ipa_name,
+              "ipa_sha256": digest,
+              "xcresult": "LingxiTests.xcresult",
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
+          }
+          (evidence / "release-evidence.json").write_text(
+              json.dumps(manifest, ensure_ascii=True, indent=2) + "\n", encoding="utf-8"
+          )
+          print("wrote release-evidence/release-evidence.json for commit", manifest["commit"][:12])
+          PY
+          python3 Tools/check_release_evidence.py \
+            --dir release-evidence \
+            --commit "$GITHUB_SHA" \
+            --no-probe \
+            --report-json release-evidence/release-evidence-check.json
 
       - name: Upload Test Results and Build Logs
         if: always()
@@ -136,6 +178,12 @@ jobs:
             build-test/LingxiTests.xcresult
             test.log
             release.log
+            precheck.log
+            release-evidence/verify_ipa.json
+            release-evidence/release-evidence.json
+            release-evidence/release-evidence-check.json
+            release-evidence/Lingxi-unsigned.ipa.sha256
+            release-evidence/LingxiTests.xcresult
           if-no-files-found: ignore
           retention-days: 14
 

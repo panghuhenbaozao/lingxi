@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "description": "Shared Redactor redaction cases scored by Swift XCTest (Tests/RedactorTests.swift) and the Python mirror test (Tests/test_redactor_fixtures.py).",
+  "cases": [
+    {
+      "name": "email_basic",
+      "input": "联系 alice@example.com 或 bob.smith+tag@sub.example.co.uk。",
+      "expected": "联系 <masked:email> 或 <masked:email>。",
+      "emails": ["alice@example.com", "bob.smith+tag@sub.example.co.uk"]
+    },
+    {
+      "name": "email_uppercase_hyphen_percent",
+      "input": "USER_123%x@Example-Domain.COM; a_b-c.d%e+f@mail.example.org",
+      "expected": "<masked:email>; <masked:email>",
+      "emails": ["USER_123%x@Example-Domain.COM", "a_b-c.d%e+f@mail.example.org"]
+    },
+    {
+      "name": "email_punctuation_preserved",
+      "input": "email=<alice@example.com>, mailto:bob@example.net; 结尾 lisi@example.cn.",
+      "expected": "email=<<masked:email>>, mailto:<masked:email>; 结尾 <masked:email>.",
+      "emails": ["alice@example.com", "bob@example.net", "lisi@example.cn"]
+    },
+    {
+      "name": "email_numeric_domain",
+      "input": "alice@163.com bob@126.com",
+      "expected": "<masked:email> <masked:email>",
+      "emails": ["alice@163.com", "bob@126.com"]
+    },
+    {
+      "name": "email_with_existing_rules",
+      "input": "Authorization: Bearer abcdef1234567890 user alice@example.com key=sk-ant-1234567890abcdef phone 13812345678 id 110105199001011234",
+      "expected": "Authorization: Bearer <masked:token> user <masked:email> key=<masked:key> phone <masked:phone> id <masked:id>",
+      "emails": ["alice@example.com"]
+    },
+    {
+      "name": "email_before_phone_and_id_rules",
+      "input": "13812345678@139.com 和 110105199001011234@qq.com",
+      "expected": "<masked:email> 和 <masked:email>",
+      "emails": ["13812345678@139.com", "110105199001011234@qq.com"]
+    },
+    {
+      "name": "email_with_url_params",
+      "input": "https://example.com/cb?token=secretToken99&email=alice@example.com&model=gemini",
+      "expected": "https://example.com/cb?token=<masked:param>&email=<masked:email>&model=gemini",
+      "emails": ["alice@example.com"]
+    },
+    {
+      "name": "email_param_preempted",
+      "input": "?token=alice@example.com&key=13812345678",
+      "expected": "?token=<masked:param>&key=<masked:param>",
+      "emails": []
+    },
+    {
+      "name": "already_masked_placeholders_untouched",
+      "input": "<masked:email> <masked:token> <masked:key> <masked:param> <masked:id> <masked:card> <masked:phone>",
+      "expected": "<masked:email> <masked:token> <masked:key> <masked:param> <masked:id> <masked:card> <masked:phone>",
+      "emails": [],
+      "not_emails": ["<masked:email>", "<masked:token>", "<masked:key>", "<masked:param>", "<masked:id>", "<masked:card>", "<masked:phone>"]
+    },
+    {
+      "name": "mixed_idempotent",
+      "input": "alice@example.com 13812345678 bob@example.org",
+      "expected": "<masked:email> <masked:phone> <masked:email>",
+      "emails": ["alice@example.com", "bob@example.org"]
+    },
+    {
+      "name": "typical_log_no_email",
+      "input": "2026-12-20 00:23:27 [INFO] build v7.1.0 path=/var/log/lingxi/app.log icon@2x.png user@localhost @MainActor root@127.0.0.1 ?email=unknown",
+      "expected": "2026-12-20 00:23:27 [INFO] build v7.1.0 path=/var/log/lingxi/app.log icon@2x.png user@localhost @MainActor root@127.0.0.1 ?email=unknown",
+      "emails": [],
+      "not_emails": ["v7.1.0", "icon@2x.png", "user@localhost", "@MainActor", "root@127.0.0.1", "?email=unknown"]
+    },
+    {
+      "name": "asset_names_rejected",
+      "input": "icon@2x.png icon@3x.jpg frame@2x.webp README@2x.pdf",
+      "expected": "icon@2x.png icon@3x.jpg frame@2x.webp README@2x.pdf",
+      "emails": [],
+      "not_emails": ["icon@2x.png", "icon@3x.jpg", "frame@2x.webp", "README@2x.pdf"]
+    },
+    {
+      "name": "domain_edge_cases",
+      "input": "bad@-example.com good@example.com bad@exa..mple.com good@my-domain.io",
+      "expected": "bad@-example.com <masked:email> bad@exa..mple.com <masked:email>",
+      "emails": ["good@example.com", "good@my-domain.io"],
+      "not_emails": ["bad@-example.com", "bad@exa..mple.com"]
+    },
+    {
+      "name": "no_tld_or_short_tld",
+      "input": "user@localhost a@b.c user@host.12 @username foo@bar",
+      "expected": "user@localhost a@b.c user@host.12 @username foo@bar",
+      "emails": [],
+      "not_emails": ["user@localhost", "a@b.c", "user@host.12", "@username", "foo@bar"]
+    },
+    {
+      "name": "email_adjacent_chinese_and_phone",
+      "input": "邮箱：zhangsan@example.cn，电话13812345678",
+      "expected": "邮箱：<masked:email>，电话<masked:phone>",
+      "emails": ["zhangsan@example.cn"]
+    },
+    {
+      "name": "email_repeated",
+      "input": "alice@example.com and alice@example.com",
+      "expected": "<masked:email> and <masked:email>",
+      "emails": ["alice@example.com", "alice@example.com"]
+    }
+  ]
+}

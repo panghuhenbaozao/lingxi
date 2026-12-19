@@ -26,6 +26,25 @@
 
 CI 推荐走 `.github/workflows/deploy-worker.yml`（staging 冒烟 → 生产人工批准 → 迁移 → versions upload → versions deploy → 部署 Pages 代理 → probe 验收 → 失败自动回滚）。
 
+### 2.1 CI 触发与 PR 守卫（P2-2）
+
+- `deploy-worker.yml` 在 `pull_request`（仅后端相关路径）时**只运行 `test` job**（Node 单元测试、本地 wrangler 契约/端到端、probe 本地验收）；`deploy-staging` / `deploy-production` 带 job 级 `if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')`，PR 上永不部署。`workflow_dispatch` 仍可手动部署。
+- `.github/workflows/pr-checks.yml`（`PR Checks`）在任意 `pull_request` 上运行 Linux 可复现检查，不需要 Xcode/macOS：`node --test Tests/*.mjs`、`python -m unittest discover -s Tests -p "test_*.py"`、`python -X utf8 -B Tools/ci_guardrails.py`、`python Server/lingxi_server.py --self-test`，以及 `.github/workflows/*.yml` YAML 与仓库 JSON 语法校验。建议在 GitHub 分支保护中把 `PR checks (no Xcode)` 设为 required status check。
+- `build-ipa.yml` 仍只在 `push`（main/master/feat）与 `workflow_dispatch` 上运行（macOS runner、无部署步骤，未加 `pull_request` 触发以免 PR 排队 macOS 构建）。
+
+### 2.2 发布证据（P1-12）与 `Tools/check_release_evidence.py`
+
+- `probe_backend.py --contract --report-json <path>`：在原有 health/overview/Pages 代理校验之外，追加**只读、不改状态**的认证加固契约探测（每个 base URL 每次尝试各 1 次请求，远低于限流阈值）：
+  - `POST /api/v1/auth/apple-device` 空 body → 400/401；
+  - `POST /api/v1/auth/passkey/challenge` 非法 mode/state → 400；
+  - `POST /api/v1/auth/passkey/exchange` 伪造 code → 401；
+  - `GET /api/v1/b2b/aggregate-profiles` 无 `X-Service-Key` → 401；
+  - `GET /api/v1/sync/pull` 无鉴权 → 401。
+  这些契约检查通过 `--contract` 显式开启（默认关闭，保持既有调用与退出语义不变）。JSON 报告包含 `commit`（`--expect-commit` 前 12 位）、`expect_version`、`passed`、`issues` 与逐项 `checks`（`base/method/path/status/expected/ok/detail`），**不包含任何 token / admin token / 密码**。
+- `deploy-worker.yml` 的 staging/生产 probe 均带 `--contract` 与 `--report-json`，生产显式探测两个入口（`https://lingxi-ime.pages.dev` 与 `https://lingxi-cloud.1455952.workers.dev`），随后用 `check_release_evidence.py --no-ipa --no-xcresult` 校验 `--commit "$GITHUB_SHA"` 绑定；staging/生产探测报告与部署日志（`versions-upload`/`versions-deploy`/`pages-deploy`/`probe`/`rollback`）通过 `actions/upload-artifact@v4`（`if: always()`）上传为 `worker-staging-probe-report` / `worker-production-release-evidence`，test job 上传 `worker-local-probe-report`。日志仅来自 wrangler/probe 输出，密钥只经 `--secrets-file` 传入，不进入 artifact。
+- `build-ipa.yml` 记录 `verify_ipa.py` 的 JSON 输出到 `release-evidence/verify_ipa.json`，写出 `release-evidence.json`（`commit`=`GITHUB_SHA`、`verify_ipa`、`ipa_filename`、`ipa_sha256`、`xcresult`），用 `check_release_evidence.py --no-probe` 校验，并把 `verify_ipa.json` / `release-evidence.json` / `release-evidence-check.json` 随 `Lingxi-build-diagnostics`（含 `test.log`/`release.log`/`LingxiTests.xcresult`，`if: always()`）与 `Lingxi-unsigned-ipa` artifact 上传。
+- `Tools/check_release_evidence.py --dir <evidence-dir> --commit <sha>`（纯本地、无外部服务）：要求存在通过且绑定该 commit 的 probe 报告（`--contract`、双入口、health/admin_overview/Pages 代理/5 项契约检查全部 ok）、`verify_ipa` JSON（`status=ok`、bundle id 匹配、离线资源存在）、`.ipa.sha256`（若 IPA 存在则重算比对）、非空 `*.xcresult`，以及带 `commit` 的 `release-evidence.json`（或带 `commit` 的 `verify_ipa.json`）把 IPA/xcresult 证据绑定到同一 commit。可用 `--no-probe` / `--no-ipa` / `--no-xcresult` 按需裁剪，`--report-json` 输出结构化结果。
+
 手工部署：
 
 ```bash
@@ -81,7 +100,8 @@ python Tools/probe_backend.py --admin-token-file ~/.lingxi-secrets/admin-token.t
 - `/api/v1/health` 返回 200，字段只允许 `ok/status/service/version/commit`，不含 users/syncRecords/habitEvents 等计数；
 - `/api/v1/dashboard/overview` 返回 503（未配置 ADMIN_TOKEN）或 401/403（已配置但未带令牌），**不能是 200**；
 - 经 `lingxi-ime.pages.dev` 的响应必须带 `X-Lingxi-Pages-Proxy` 头（证明不是独立旧 Pages 部署）；
-- 两个生产域名的版本一致；给出 `--expect-version` / `--expect-commit` 时严格匹配。
+- 两个生产域名的版本一致；给出 `--expect-version` / `--expect-commit` 时严格匹配；
+- 带 `--contract` 时，上述 5 项认证加固只读契约检查必须全部返回预期状态码（`--report-json` 报告可用于 `check_release_evidence.py` 核验）。
 
 ## 3. `lingxi-ime.pages.dev` 入口说明
 
@@ -94,7 +114,14 @@ python Tools/probe_backend.py --admin-token-file ~/.lingxi-secrets/admin-token.t
 ## 4. 部署后冒烟（只读，不写数据）
 
 ```bash
-python Tools/probe_backend.py --expect-version 5.3.0 --expect-commit "$(git rev-parse --short=12 HEAD)"
+python Tools/probe_backend.py --contract \
+  --expect-version 5.3.0 \
+  --expect-commit "$(git rev-parse --short=12 HEAD)" \
+  --report-json release-evidence-production/probe-report-production.json
+python Tools/check_release_evidence.py \
+  --dir release-evidence-production \
+  --commit "$(git rev-parse HEAD)" \
+  --no-ipa --no-xcresult
 curl -s -H 'User-Agent: lingxi-probe/1.0' https://lingxi-ime.pages.dev/api/v1/health
 curl -s -o /dev/null -w '%{http_code}\n' -H 'User-Agent: lingxi-probe/1.0' https://lingxi-ime.pages.dev/api/v1/dashboard/overview
 curl -s -o /dev/null -w '%{http_code}\n' -H 'User-Agent: lingxi-probe/1.0' https://lingxi-cloud.1455952.workers.dev/api/v1/dashboard/overview

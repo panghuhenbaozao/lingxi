@@ -101,14 +101,15 @@ public final class SnapshotSyncSource: SyncDataSource {
         return pending
     }
 
-    private static let rawCiphertextPrefixes: [Data] = [Data("LXE1".utf8), Data("LXE2".utf8)]
-
     public func apply(_ changes: [SyncChange]) -> Int {
         var applied = 0
         for change in changes {
-            guard let entry = entries.first(where: { $0.namespace == change.namespace }) else { continue }
+            guard change.namespace.isKnownCloudNamespace,
+                  change.key == "main",
+                  let entry = entries.first(where: { $0.namespace == change.namespace }) else { continue }
             let url = AppGroup.fileURL(entry.fileName)
             if change.tombstone {
+                // 墓碑只执行删除，绝不把其载荷写入本地文件。
                 if FileManager.default.fileExists(atPath: url.path) {
                     do {
                         try FileManager.default.removeItem(at: url)
@@ -117,8 +118,13 @@ public final class SnapshotSyncSource: SyncDataSource {
                     }
                 }
             } else {
-                // 绝对禁止将未解密的 LXE1/LXE2 密文覆写进本地 JSON 配置文件
-                if Self.rawCiphertextPrefixes.contains(where: { change.ciphertext.starts(with: $0) }) {
+                // 绝对禁止将空载荷、未解密的 LXE1/LXE2 密文或不符合目标命名空间格式的数据覆写进本地 JSON 配置。
+                guard SyncPayloadValidator.isValidSnapshotPayload(
+                    namespace: change.namespace,
+                    fileName: entry.fileName,
+                    data: change.ciphertext
+                ) else {
+                    Redactor.diagnose("拒绝应用结构无效的同步快照记录（\(change.namespace.rawValue)）")
                     continue
                 }
                 do {
@@ -132,6 +138,84 @@ public final class SnapshotSyncSource: SyncDataSource {
         return applied
     }
 
+}
+
+/// 同步载荷本地应用前的格式校验：拒绝空载荷、原始 LXE1/LXE2 信封以及不符合目标命名空间格式的数据。
+enum SyncPayloadValidator {
+    private static let rawCiphertextPrefixes: [Data] = [
+        SyncEnvelopeCipher.legacyMagicHeader,
+        SyncEnvelopeCipher.v2MagicHeader
+    ]
+
+    /// 非墓碑明文载荷必须非空且不得是未解密的原始信封。
+    static func isPlaintextApplicable(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        return !rawCiphertextPrefixes.contains { data.starts(with: $0) }
+    }
+
+    private struct KeymapSnapshot: Codable {
+        let up: [String: String]
+        let down: [String: String]
+    }
+
+    /// 生产快照文件按命名空间/文件名做结构校验；测试夹具的临时文件名保留非空、非信封的字节快照语义。
+    static func isValidSnapshotPayload(namespace: SyncNamespace, fileName: String, data: Data) -> Bool {
+        guard isPlaintextApplicable(data) else { return false }
+        if namespace == .settings, fileName == "lingxi_settings.json" {
+            return (try? JSONDecoder().decode(LingxiSettings.self, from: data)) != nil
+        }
+        if namespace == .theme, fileName == "lingxi_theme.json" {
+            return (try? JSONDecoder().decode(ThemeCustomization.self, from: data)) != nil
+        }
+        if namespace == .phrases, fileName == "lingxi_custom_words.json" {
+            return (try? JSONDecoder().decode([CustomWordEntry].self, from: data)) != nil
+        }
+        if namespace == .quickPhrases, fileName == "lingxi_phrases.json" {
+            return (try? JSONDecoder().decode([QuickPhrase].self, from: data)) != nil
+        }
+        if namespace == .recentEmojis, fileName == "lingxi_recent_emojis.json" {
+            return (try? JSONDecoder().decode([String].self, from: data)) != nil
+        }
+        if namespace == .aiPrompts, fileName == AIConfig.promptsSyncFileName {
+            return (try? JSONDecoder().decode(AIPromptsSyncPayload.self, from: data)) != nil
+        }
+        if namespace == .keymap, fileName == LingxiSettings.customKeymapSyncFileName {
+            return (try? JSONDecoder().decode(KeymapSnapshot.self, from: data)) != nil
+        }
+        if namespace == .styleDNA, fileName == PersonalStyleDNA.fileName {
+            return (try? JSONDecoder().decode(PersonalStyleDNA.self, from: data)) != nil
+        }
+        if namespace == .writingLibrary, fileName == WritingLibrary.fileName {
+            return (try? WritingLibrary.decode(data)) != nil
+        }
+        if namespace == .fillCards, fileName == "personal_fill_cards.json" {
+            return (try? JSONDecoder().decode([PersonalFillCard].self, from: data)) != nil
+        }
+        return true
+    }
+
+    /// 词库 TSV 快照：非空、非信封、合法 UTF-8，且仅包含注释头或带制表符的合法条目行。
+    static func isValidLexiconTSV(_ data: Data) -> Bool {
+        guard isPlaintextApplicable(data),
+              let text = String(data: data, encoding: .utf8) else { return false }
+        var hasValidLine = false
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                hasValidLine = true
+                continue
+            }
+            let cols = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard cols.count >= 2,
+                  !cols[0].trimmingCharacters(in: .whitespaces).isEmpty,
+                  !cols[1].trimmingCharacters(in: .whitespaces).isEmpty else {
+                return false
+            }
+            hasValidLine = true
+        }
+        return hasValidLine
+    }
 }
 
 /// 打字统计合并同步数据源：远端拉取时按天逐字段取较大值合并（兼顾清除水位），避免整文件 LWW 覆盖抹掉其他设备的打字计数。
@@ -169,7 +253,8 @@ public final class TypingStatsSyncSource: SyncDataSource {
             if change.tombstone {
                 _ = TypingStatsStore.shared.clearAll()
                 applied += 1
-            } else if let incoming = try? JSONDecoder().decode(TypingStatsSnapshot.self, from: change.ciphertext) {
+            } else if SyncPayloadValidator.isPlaintextApplicable(change.ciphertext),
+                      let incoming = try? JSONDecoder().decode(TypingStatsSnapshot.self, from: change.ciphertext) {
                 if TypingStatsStore.shared.merge(incoming) {
                     applied += 1
                 }
@@ -214,7 +299,8 @@ public final class AIUsageSyncSource: SyncDataSource {
             if change.tombstone {
                 _ = AIUsageLedgerStore.clear()
                 applied += 1
-            } else if let incoming = try? JSONDecoder().decode(AIUsageSnapshot.self, from: change.ciphertext) {
+            } else if SyncPayloadValidator.isPlaintextApplicable(change.ciphertext),
+                      let incoming = try? JSONDecoder().decode(AIUsageSnapshot.self, from: change.ciphertext) {
                 if AIUsageLedgerStore.merge(incoming) {
                     applied += 1
                 }
@@ -264,7 +350,8 @@ public final class UserLexiconSyncSource: SyncDataSource {
             if change.tombstone {
                 lexicon.clearAll()
                 applied += 1
-            } else if let text = String(data: change.ciphertext, encoding: .utf8) {
+            } else if SyncPayloadValidator.isValidLexiconTSV(change.ciphertext),
+                      let text = String(data: change.ciphertext, encoding: .utf8) {
                 _ = lexicon.importTSV(text)
                 applied += 1
             }
@@ -371,6 +458,8 @@ public final class SyncEngine {
     /// 完整一轮同步。网络不可达时向上抛出（调用方静默处理，离线是默认态不是错误态）。
     @discardableResult
     public func syncNow() async throws -> SyncRunReport {
+        // 跨进程时钟：采集前先从磁盘刷新，避免复用其他进程已推进前的旧值。
+        clock.refreshFromDisk()
         var ledger = ledgerStore.load()
 
         // 1. 采集本地变更（字节级比对去重后逐条 tick）
@@ -382,13 +471,18 @@ public final class SyncEngine {
         if !localChanges.isEmpty {
             let conflicts = try await sync.push(localChanges)
             conflictCount = conflicts.count
-            pulled.append(contentsOf: conflicts.map { $0.serverRecord })
+            pulled.append(contentsOf: conflicts.map { $0.serverRecord }.filter { $0.namespace.isKnownCloudNamespace })
         }
 
         // 3. 按命名空间分页拉取（游标持久化，中断续传 + 停滞游标/最大页数熔断防死循环）：
-        // 命名空间集合 = 数据源监视集合 ∪ 账本已见集合（全新设备账本为空也能拉到全部远端数据）
-        var namespaces = Set(source.watchedNamespaces.map { $0.rawValue })
-        namespaces.formUnion(ledger.records.keys.map { String($0.split(separator: "/")[0]) })
+        // 命名空间集合 = 数据源监视集合 ∪ 账本已见集合（仅接受已知 SyncNamespace，拒绝任意字符串）
+        var namespaces = Set(source.watchedNamespaces.filter { $0.isKnownCloudNamespace }.map { $0.rawValue })
+        for key in ledger.records.keys {
+            let rawNamespace = key.split(separator: "/", maxSplits: 1).first.map { String($0) } ?? ""
+            if SyncNamespace(rawValue: rawNamespace).isKnownCloudNamespace {
+                namespaces.insert(rawNamespace)
+            }
+        }
         let maxPagesPerNamespace = 500
         for entry in namespaces.sorted() {
             let ns = SyncNamespace(rawValue: entry)
@@ -397,9 +491,9 @@ public final class SyncEngine {
             while pagesFetched < maxPagesPerNamespace {
                 let page = try await sync.pull(namespace: ns, since: cursor)
                 pagesFetched += 1
-                pulled.append(contentsOf: page.changes)
-                if page.undecryptable > 0 {
-                    // 防御性熔断：即使某 SyncService 未钳制 nextCursor，也不推进游标避免永久跳过密文
+                pulled.append(contentsOf: page.changes.filter { $0.namespace.isKnownCloudNamespace })
+                if page.requiresCursorFreeze {
+                    // 防御性熔断：即使某 SyncService 未钳制 nextCursor，也不推进游标避免永久跳过损坏/密文
                     break
                 }
                 let advanced = page.nextCursor > cursor

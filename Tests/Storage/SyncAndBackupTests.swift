@@ -340,9 +340,10 @@ final class SyncAndBackupTests: XCTestCase {
     }
 
     func testSyncEngineServerConflictWinApplied() async throws {
+        let serverPayload = try JSONEncoder().encode(LingxiSettings())
         let serverWin = SyncChange(
             namespace: .settings, key: "main",
-            ciphertext: Data("server-wins".utf8),
+            ciphertext: serverPayload,
             lamportTS: 100, deviceID: "device-b"
         )
         let mock = MockSyncService(
@@ -357,7 +358,7 @@ final class SyncAndBackupTests: XCTestCase {
 
         XCTAssertEqual(report.conflicts, 1)
         XCTAssertEqual(report.applied, 1, "服务端 LWW 胜出记录视为远端最新并落盘")
-        XCTAssertEqual(try Data(contentsOf: url), Data("server-wins".utf8))
+        XCTAssertEqual(try Data(contentsOf: url), serverPayload)
     }
 
     func testCompositeAndLexiconSyncSource() async throws {
