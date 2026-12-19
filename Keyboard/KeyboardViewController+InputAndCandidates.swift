@@ -1072,7 +1072,7 @@ extension KeyboardViewController {
             }
             for character in cand.word where character.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }) {
                 if !settings.incognitoModeEnabled && !isSecureField {
-                    RecentEmojiStore.record(String(character))
+                    RecentEmojiStore.record(String(character), isSecureField: isSecureField)
                 }
                 habitBuffer.emojiPickCount += 1
                 break
@@ -1085,9 +1085,9 @@ extension KeyboardViewController {
         if allowPrivacyLearning && cand.source != .wubi, !cand.py.isEmpty {
             let recordBigram = settings.bigramPredictionEnabled && prevWord != nil && (rawComposing.isEmpty || pendingPhraseSegments.isEmpty)
             let prevForRecord = recordBigram ? prevWord : nil
-            learnedRecord = engine?.userLexicon.learn(word: cand.word, py: cand.py, prevWord: prevForRecord)
+            learnedRecord = engine?.userLexicon.learn(word: cand.word, py: cand.py, prevWord: prevForRecord, isSecureField: isSecureField)
             if let prevForRecord {
-                engine?.userLexicon.learnBigram(prev: prevForRecord, next: cand.word)
+                engine?.userLexicon.learnBigram(prev: prevForRecord, next: cand.word, isSecureField: isSecureField)
             }
             if learnedRecord != nil {
                 invalidateEngineAndCandidateCaches()
@@ -1127,7 +1127,7 @@ extension KeyboardViewController {
                 let combinedPy = pendingPhraseSegments.map(\.py).joined(separator: "'")
                 // 对齐 WowType COMPOSED_WORD_MAX_CHARS = 4：仅将 4 字以内分段拼出的新词（人名/术语/成语）收入自造词库
                 if combinedWord.count <= 4 {
-                    combinedLearnRecord = engine?.userLexicon.learn(word: combinedWord, py: combinedPy)
+                    combinedLearnRecord = engine?.userLexicon.learn(word: combinedWord, py: combinedPy, isSecureField: isSecureField)
                     invalidateEngineAndCandidateCaches()
                     learningQueue.async {
                         AICognitiveMemoryDB.shared.recordVocabLearning(word: combinedWord, pinyin: combinedPy)

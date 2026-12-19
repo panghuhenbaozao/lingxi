@@ -673,7 +673,7 @@ extension KeyboardViewController {
         case .pinWord(let word, let py):
             if !py.isEmpty {
                 if allowsPersonalLearning {
-                    engine?.userLexicon.learn(word: word, py: py)
+                    engine?.userLexicon.learn(word: word, py: py, isSecureField: isSecureField)
                 }
                 engine?.userLexicon.togglePin(word: word, py: py)
                 invalidateEngineAndCandidateCaches()

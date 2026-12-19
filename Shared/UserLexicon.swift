@@ -471,8 +471,12 @@ final class UserLexicon {
         }
     }
 
-    func savePersonalPronunciation(word: String, py: String) -> Bool {
+    func savePersonalPronunciation(word: String, py: String, isSecureField: Bool = false) -> Bool {
         guard LexiconTSVParser.normalizedPersonalPinyin(word: word, pinyin: py) == py else { return false }
+        guard PrivacyGate.enforce(
+            .learnWord,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)
+        ) else { return false }
         return queue.sync {
             guard let db else { return false }
             flushPendingLocked(db: db)
@@ -497,7 +501,11 @@ final class UserLexicon {
     }
 
     @discardableResult
-    func learn(word: String, py: String, prevWord: String? = nil) -> UserLearnRecord? {
+    func learn(word: String, py: String, prevWord: String? = nil, isSecureField: Bool = false) -> UserLearnRecord? {
+        guard PrivacyGate.enforce(
+            .learnWord,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)
+        ) else { return nil }
         let syllables = py.split(separator: "'").map(String.init)
         guard !word.isEmpty, !syllables.isEmpty, syllables.count <= 8 else { return nil }
         let abbr = syllables.compactMap { $0.first }.map(String.init).joined()
@@ -617,7 +625,11 @@ final class UserLexicon {
     }
 
     /// 记录二元上下文词对（按 200ms 窗口合并为单事务批量 upsert）。
-    func learnBigram(prev: String, next: String) {
+    func learnBigram(prev: String, next: String, isSecureField: Bool = false) {
+        guard PrivacyGate.enforce(
+            .learnWord,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)
+        ) else { return }
         guard !prev.isEmpty, !next.isEmpty, prev.count <= 8, next.count <= 8 else { return }
         let now = Date().timeIntervalSince1970
         queue.sync {

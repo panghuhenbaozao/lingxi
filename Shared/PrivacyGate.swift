@@ -33,6 +33,8 @@ struct PrivacyContext: Equatable {
 enum PrivacyAction: String, CaseIterable, Codable {
     case learnWord
     case recordTypingStats
+    case recordTypingHabit
+    case recordRecentEmoji
     case persistDraft
     case readClipboard
     case readClipboardHistory
@@ -47,6 +49,8 @@ enum PrivacyAction: String, CaseIterable, Codable {
         switch self {
         case .learnWord: return "词库学习"
         case .recordTypingStats: return "打字统计"
+        case .recordTypingHabit: return "会话打字习惯"
+        case .recordRecentEmoji: return "最近使用表情"
         case .persistDraft: return "草稿防丢"
         case .readClipboard: return "读取剪贴板"
         case .readClipboardHistory: return "读取剪贴板历史"
@@ -115,7 +119,7 @@ enum PrivacyGate {
         case .recordAIHistory, .recordAIUsage:
             if context.isIncognito { return .denied(.incognito) }
             return context.isAIConfigured ? .allowed : .denied(.aiNotConfigured)
-        case .learnWord, .persistDraft, .readClipboard, .writeClipboard, .recordClipboardHistory:
+        case .learnWord, .recordTypingHabit, .recordRecentEmoji, .persistDraft, .readClipboard, .writeClipboard, .recordClipboardHistory:
             if context.isIncognito { return .denied(.incognito) }
             return context.isFullAccess ? .allowed : .denied(.noFullAccess)
         case .readClipboardHistory:

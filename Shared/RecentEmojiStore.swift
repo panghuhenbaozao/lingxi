@@ -11,7 +11,11 @@ enum RecentEmojiStore {
         AppGroup.readJSON([String].self, from: fileName) ?? []
     }
 
-    static func record(_ emoji: String) {
+    static func record(_ emoji: String, isSecureField: Bool = false) {
+        guard PrivacyGate.enforce(
+            .recordRecentEmoji,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)
+        ) else { return }
         let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var list = load()

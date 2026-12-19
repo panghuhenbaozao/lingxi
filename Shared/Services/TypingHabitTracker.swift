@@ -228,7 +228,11 @@ public final class TypingHabitTracker {
 
     /// 记录一次打字会话或实时击键批次，并立即更新打字习惯画像。
     @discardableResult
-    public func recordTypingEvent(_ event: TypingHabitEventPayload) -> UserTypingHabitProfile {
+    public func recordTypingEvent(_ event: TypingHabitEventPayload, isSecureField: Bool = false) -> UserTypingHabitProfile {
+        guard PrivacyGate.enforce(
+            .recordTypingHabit,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)
+        ) else { return currentProfile() }
         queue.sync {
             var all = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.allEventsFile) ?? []
             all.append(event)
@@ -253,7 +257,11 @@ public final class TypingHabitTracker {
 
     /// 记录一次 AI 写作或实时翻译 API 调用习惯，并立即更新画像。
     @discardableResult
-    public func recordAIUsage(_ usage: AIAPIUsagePayload) -> UserTypingHabitProfile {
+    public func recordAIUsage(_ usage: AIAPIUsagePayload, isSecureField: Bool = false) -> UserTypingHabitProfile {
+        guard PrivacyGate.enforce(
+            .recordAIUsage,
+            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField, isAIConfigured: true)
+        ) else { return currentProfile() }
         queue.sync {
             var allAI = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.allAILogsFile) ?? []
             allAI.append(usage)

@@ -44,6 +44,8 @@ final class PrivacyGateTests: XCTestCase {
         context.isIncognito = true
         XCTAssertEqual(PrivacyGate.evaluate(.learnWord, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.recordTypingStats, in: context), .denied(.incognito))
+        XCTAssertEqual(PrivacyGate.evaluate(.recordTypingHabit, in: context), .denied(.incognito))
+        XCTAssertEqual(PrivacyGate.evaluate(.recordRecentEmoji, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.persistDraft, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.readClipboard, in: context), .denied(.incognito))
         XCTAssertEqual(PrivacyGate.evaluate(.readClipboardHistory, in: context), .denied(.incognito))
@@ -60,6 +62,8 @@ final class PrivacyGateTests: XCTestCase {
         context.isFullAccess = false
         XCTAssertEqual(PrivacyGate.evaluate(.learnWord, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.recordTypingStats, in: context), .denied(.noFullAccess))
+        XCTAssertEqual(PrivacyGate.evaluate(.recordTypingHabit, in: context), .denied(.noFullAccess))
+        XCTAssertEqual(PrivacyGate.evaluate(.recordRecentEmoji, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.persistDraft, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.readClipboard, in: context), .denied(.noFullAccess))
         XCTAssertEqual(PrivacyGate.evaluate(.readClipboardHistory, in: context), .allowed)
