@@ -52,8 +52,36 @@ class InvalidAppleTokenError(PermissionError):
     """Raised when Sign in with Apple identityToken fails verification."""
 
 
+class AppleClientIDNotConfiguredError(PermissionError):
+    """Raised when LINGXI_APPLE_CLIENT_ID is missing so Apple aud validation cannot run."""
+
+
+class StepUpRequiredError(PermissionError):
+    """Raised when a sensitive action (password change) fails current-password verification."""
+
+
+class InvalidChallengeError(PermissionError):
+    """Raised when a one-time hardware sign-in challenge is invalid, expired or replayed."""
+
+
+class AuthCodeInvalidError(PermissionError):
+    """Raised when a one-time passkey authorization code exchange fails."""
+
+
 class InvalidWebAuthnAssertionError(PermissionError):
     """Raised when WebAuthn assertion checks fail."""
+
+
+class ExpiredChallengeError(ValueError):
+    """Raised when a WebAuthn challenge is missing, expired, wrong mode or already consumed."""
+
+
+class ChallengeMismatchError(PermissionError):
+    """Raised when WebAuthn clientData challenge does not match the stored challenge."""
+
+
+class WeakPasswordError(ValueError):
+    """Raised when a new password fails the minimum length policy."""
 
 
 class ConflictError(Exception):
@@ -73,10 +101,19 @@ SCHEMA_PATH = SERVER_DIR / "schema.sql"
 DASHBOARD_HTML_PATH = SERVER_DIR / "dashboard.html"
 DEFAULT_DB_PATH = SERVER_DIR / "lingxi_cloud.sqlite3"
 
-SERVER_VERSION = "5.2.0"
+SERVER_VERSION = "5.3.0"
 PBKDF2_ITERATIONS = 100_000
 ACCESS_TOKEN_TTL_SECONDS = 3600 * 24
 REFRESH_TOKEN_TTL_SECONDS = 3600 * 24 * 30
+AUTH_CODE_TTL_SECONDS = 120
+DEVICE_CHALLENGE_TTL_SECONDS = 120
+DEVICE_TIMESTAMP_WINDOW_SECONDS = 300
+PASSKEY_STATE_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
+PASSKEY_CODE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+AUTH_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+AUTH_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+CODE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
+HARDWARE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 REPLAY_WINDOW_SECONDS = 300  # L3: 5 分钟防重放时间窗
 MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 MAX_AUTH_BODY_BYTES = 256 * 1024
@@ -269,7 +306,16 @@ def verify_rs256_jwk(jwk: Dict[str, Any], signing_input: bytes, sig_bytes: bytes
         return False
 
 
-def verify_apple_identity_token(identity_token_raw: str, claimed_user: str = "") -> Dict[str, Any]:
+def verify_apple_identity_token(identity_token_raw: str, claimed_user: str = "", nonce: str = "") -> Dict[str, Any]:
+    allowed_aud_raw = (
+        os.environ.get("LINGXI_APPLE_CLIENT_ID", "").strip()
+        or os.environ.get("APPLE_CLIENT_ID", "").strip()
+    )
+    if not allowed_aud_raw:
+        raise AppleClientIDNotConfiguredError("服务端未配置 APPLE_CLIENT_ID，已拒绝 Apple 登录")
+    nonce_raw = nonce if isinstance(nonce, str) else ""
+    if not nonce_raw:
+        raise InvalidAppleTokenError("Apple identityToken nonce 校验失败")
     jwt = _normalize_jwt_token(identity_token_raw)
     if not jwt:
         raise InvalidAppleTokenError("缺少或格式无效的 Apple identityToken")
@@ -301,12 +347,18 @@ def verify_apple_identity_token(identity_token_raw: str, claimed_user: str = "")
     claimed = claimed_user.strip()
     if claimed and not hmac.compare_digest(claimed, sub):
         raise InvalidAppleTokenError("Apple 用户标识与签名令牌主体不匹配")
-    allowed_aud_raw = os.environ.get("LINGXI_APPLE_CLIENT_ID", "").strip()
-    if allowed_aud_raw:
-        allowed_auds = {a.strip() for a in allowed_aud_raw.split(",") if a.strip()}
-        aud = str(payload.get("aud") or "").strip()
-        if not aud or aud not in allowed_auds:
-            raise InvalidAppleTokenError("Apple identityToken 受众 (aud) 不匹配")
+    allowed_auds = {a.strip() for a in allowed_aud_raw.split(",") if a.strip()}
+    aud = str(payload.get("aud") or "").strip()
+    if not aud or aud not in allowed_auds:
+        raise InvalidAppleTokenError("Apple identityToken 受众 (aud) 不匹配")
+    claimed_nonce = payload.get("nonce")
+    expected_nonce_hash = hashlib.sha256(nonce_raw.encode("utf-8")).hexdigest()
+    if (
+        not isinstance(claimed_nonce, str)
+        or not claimed_nonce.strip()
+        or not hmac.compare_digest(expected_nonce_hash, claimed_nonce.strip().lower())
+    ):
+        raise InvalidAppleTokenError("Apple identityToken nonce 校验失败")
 
     keys = _fetch_apple_jwks(force_refresh=False)
     jwk = next((k for k in keys if isinstance(k, dict) and k.get("kid") == kid and k.get("kty") == "RSA"), None)
@@ -547,13 +599,22 @@ class JWTCodec:
     def __init__(self, secret: str) -> None:
         self._secret = secret.encode("utf-8")
 
-    def encode(self, user_id: str, ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS) -> Tuple[str, int]:
+    def encode(self, user_id: str, session_id: str, ttl_seconds: int = ACCESS_TOKEN_TTL_SECONDS) -> Tuple[str, int]:
+        if not session_id or not str(session_id).strip():
+            raise ValueError("JWT 编码必须绑定 session_id (sid)")
         now = int(time.time())
         exp = now + ttl_seconds
         header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
         payload = _b64url_encode(
             json.dumps(
-                {"iss": "lingxi-cloud", "sub": user_id, "iat": now, "exp": exp, "jti": secrets.token_hex(8)},
+                {
+                    "iss": "lingxi-cloud",
+                    "sub": user_id,
+                    "sid": str(session_id),
+                    "iat": now,
+                    "exp": exp,
+                    "jti": secrets.token_hex(8),
+                },
                 separators=(",", ":"),
             ).encode("utf-8")
         )
@@ -671,8 +732,22 @@ LAYOUT_INDEX_TO_ID = {
 }
 
 
-def render_apple_passkey_html(rp_id: str, default_device_id: str) -> str:
+def render_apple_passkey_html(
+    rp_id: str,
+    default_device_id: str,
+    state: str = "",
+    code_challenge: str = "",
+    config_ok: bool = True,
+    nonce: str = "",
+) -> str:
     # 自托管端 Apple 通行密钥登录页面；WebAuthn 要求 rpId 为可识别域名(localhost/真实域名)，裸 IP 访问会被浏览器拒绝
+    disabled_attr = "" if config_ok else " disabled"
+    script_nonce_attr = f' nonce="{nonce}"' if nonce else ""
+    initial_msg = (
+        "首次登录请点上方黑色按钮，老用户点蓝色按钮"
+        if config_ok
+        else "链接参数无效或已过期，请返回灵犀 App 重新发起登录"
+    )
     return f"""<!DOCTYPE html><html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>\u901a\u8fc7 Apple \u901a\u884c\u5bc6\u94a5\u767b\u5f55\u7075\u7280</title>
 <style>
 :root{{color-scheme:light dark;--bg:#F2F2F7;--card:#FFFFFF;--ink:#000;--mut:#6E6E73;--blue:#007AFF;--btn:#000;--btnt:#FFF;--bd:#E5E5EA}}
@@ -683,6 +758,7 @@ def render_apple_passkey_html(rp_id: str, default_device_id: str) -> str:
 p{{margin:0 0 18px;font-size:13.5px;color:var(--mut);text-align:center;line-height:1.5}}
 .in{{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--bd);background:var(--bg);color:var(--ink);font-size:15px;margin-bottom:12px}}
 .btn{{width:100%;padding:14px;border:none;border-radius:13px;font-size:16px;font-weight:600;cursor:pointer;margin-bottom:10px;display:flex;align-items:center;justify-content:center;gap:8px}}
+.btn:disabled{{opacity:.45;cursor:not-allowed}}
 .btn-apple{{background:var(--btn);color:var(--btnt)}}.btn-sub{{background:var(--blue);color:#FFF}}
 .msg{{margin-top:8px;font-size:13px;text-align:center;min-height:20px;color:var(--mut)}}.err{{color:#FF453A}}.ok{{color:#30D158}}
 </style></head><body><div class="card">
@@ -690,21 +766,26 @@ p{{margin:0 0 18px;font-size:13.5px;color:var(--mut);text-align:center;line-heig
 <h1>Apple iCloud \u901a\u884c\u5bc6\u94a5\u767b\u5f55</h1>
 <p>\u51ed\u8bc1\u901a\u8fc7 iOS \u7cfb\u7edf\u9762\u5bb9 ID \u52a0\u5bc6\u4fdd\u5b58\u4e8e\u60a8\u7684 Apple ID iCloud \u94a5\u5319\u4e32\uff0c\u76f4\u8fde\u7075\u7280\u81ea\u6258\u7ba1\u4e91\u7aef\u8bcd\u5e93\u3002</p>
 <input id="nick" class="in" placeholder="\u6635\u79f0\uff08\u9996\u6b21\u521b\u5efa\u65f6\u53ef\u9009\u586b\uff0c\u5982\uff1a\u6211\u7684 iPhone\uff09" maxlength="24"/>
-<button class="btn btn-apple" onclick="doRegister()">\uf8ff \u9996\u6b21\u4f7f\u7528\uff1a\u7528 Apple ID \u521b\u5efa\u901a\u884c\u5bc6\u94a5\u5e76\u767b\u5f55</button>
-<button class="btn btn-sub" onclick="doLogin()">\U0001f511 \u5df2\u6709\u901a\u884c\u5bc6\u94a5\uff1a\u5237\u9762\u5bb9 ID \u76f4\u63a5\u767b\u5f55</button>
-<div id="st" class="msg">\u9996\u6b21\u767b\u5f55\u8bf7\u70b9\u4e0a\u65b9\u9ed1\u8272\u6309\u94ae\uff0c\u8001\u7528\u6237\u70b9\u84dd\u8272\u6309\u94ae</div>
-</div><script>
-const RP_ID = {json.dumps(rp_id)};
-const DEV_ID = {json.dumps(default_device_id)};
+<button class="btn btn-apple" data-action="doRegister"{disabled_attr}>\uf8ff \u9996\u6b21\u4f7f\u7528\uff1a\u7528 Apple ID \u521b\u5efa\u901a\u884c\u5bc6\u94a5\u5e76\u767b\u5f55</button>
+<button class="btn btn-sub" data-action="doLogin"{disabled_attr}>\U0001f511 \u5df2\u6709\u901a\u884c\u5bc6\u94a5\uff1a\u5237\u9762\u5bb9 ID \u76f4\u63a5\u767b\u5f55</button>
+<div id="st" class="msg{'' if config_ok else ' err'}">{initial_msg}</div>
+</div><script{script_nonce_attr}>
+const RP_ID = {json.dumps(rp_id).replace("<", "\\u003c")};
+const DEV_ID = {json.dumps(default_device_id).replace("<", "\\u003c")};
+const STATE = {json.dumps(state).replace("<", "\\u003c")};
+const CODE_CHALLENGE = {json.dumps(code_challenge).replace("<", "\\u003c")};
+const CONFIG_OK = {'true' if config_ok else 'false'};
 const st = (m, cls='') => {{ const e=document.getElementById('st'); e.textContent=m; e.className='msg '+cls; }};
 const b64uToBuf = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((s.length+3)%4)), c=>c.charCodeAt(0));
 const bufToB64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+const authCallbackURL = out => 'lingxi://auth-callback?code=' + encodeURIComponent(out.authCode) + '&state=' + encodeURIComponent(out.state);
 
 async function doRegister() {{
+  if (!CONFIG_OK) {{ st('\u94fe\u63a5\u53c2\u6570\u65e0\u6548\u6216\u5df2\u8fc7\u671f\uff0c\u8bf7\u8fd4\u56de\u7075\u7280 App \u91cd\u65b0\u53d1\u8d77\u767b\u5f55', 'err'); return; }}
   try {{
     st('\u6b63\u5728\u62c9\u8d77\u7cfb\u7edf\u9762\u5bb9 ID \u4e0e iCloud \u94a5\u5319\u4e32\u2026');
     const nick = (document.getElementById('nick').value || '').trim() || 'Apple \u7528\u6237';
-    const chRes = await fetch('/api/v1/auth/passkey/challenge', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ mode:'register', username:nick }}) }});
+    const chRes = await fetch('/api/v1/auth/passkey/challenge', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ mode:'register', state:STATE, codeChallenge:CODE_CHALLENGE, deviceID:DEV_ID }}) }});
     const ch = await chRes.json();
     if (!chRes.ok) throw new Error(ch?.error?.message || '\u83b7\u53d6\u6311\u6218\u5931\u8d25');
     const cred = await navigator.credentials.create({{
@@ -726,20 +807,24 @@ async function doRegister() {{
         credentialID: cred.id,
         publicKeySPKI: bufToB64u(spki),
         username: nick,
-        deviceID: DEV_ID
+        deviceID: DEV_ID,
+        state: STATE,
+        clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+        authenticatorData: bufToB64u(cred.response.getAuthenticatorData())
       }})
     }});
     const out = await regRes.json();
     if (!regRes.ok) throw new Error(out?.error?.message || '\u6ce8\u518c\u5931\u8d25');
     st('\u2713 \u901a\u884c\u5bc6\u94a5\u5df2\u7ed1\u5b9a\uff0c\u6b63\u5728\u8fd4\u56de\u7075\u7280 App\u2026', 'ok');
-    location.href = 'lingxi://auth-callback?payload=' + encodeURIComponent(out.callbackPayload);
+    location.href = authCallbackURL(out);
   }} catch (e) {{ st('\u63d0\u793a\uff1a' + (e.message || '\u5df2\u53d6\u6d88\u6216\u5931\u8d25'), 'err'); }}
 }}
 
 async function doLogin() {{
+  if (!CONFIG_OK) {{ st('\u94fe\u63a5\u53c2\u6570\u65e0\u6548\u6216\u5df2\u8fc7\u671f\uff0c\u8bf7\u8fd4\u56de\u7075\u7280 App \u91cd\u65b0\u53d1\u8d77\u767b\u5f55', 'err'); return; }}
   try {{
     st('\u6b63\u5728\u8c03\u7528\u9762\u5bb9 ID\u2026');
-    const chRes = await fetch('/api/v1/auth/passkey/challenge', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ mode:'login' }}) }});
+    const chRes = await fetch('/api/v1/auth/passkey/challenge', {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{ mode:'login', state:STATE, codeChallenge:CODE_CHALLENGE, deviceID:DEV_ID }}) }});
     const ch = await chRes.json();
     if (!chRes.ok) throw new Error(ch?.error?.message || '\u83b7\u53d6\u6311\u6218\u5931\u8d25');
     const cred = await navigator.credentials.get({{
@@ -753,15 +838,18 @@ async function doLogin() {{
         clientDataJSON: bufToB64u(cred.response.clientDataJSON),
         authenticatorData: bufToB64u(cred.response.authenticatorData),
         signature: bufToB64u(cred.response.signature),
-        deviceID: DEV_ID
+        deviceID: DEV_ID,
+        state: STATE
       }})
     }});
     const out = await verRes.json();
     if (!verRes.ok) throw new Error(out?.error?.message || '\u767b\u5f55\u5931\u8d25');
     st('\u2713 \u9762\u5bb9 ID \u9a8c\u8bc1\u901a\u8fc7\uff0c\u6b63\u5728\u8fd4\u56de\u7075\u7280 App\u2026', 'ok');
-    location.href = 'lingxi://auth-callback?payload=' + encodeURIComponent(out.callbackPayload);
+    location.href = authCallbackURL(out);
   }} catch (e) {{ st('\u63d0\u793a\uff1a' + (e.message || '\u5df2\u53d6\u6d88\u6216\u5931\u8d25'), 'err'); }}
 }}
+document.querySelector('[data-action="doRegister"]').addEventListener('click', doRegister);
+document.querySelector('[data-action="doLogin"]').addEventListener('click', doLogin);
 </script></body></html>"""
 
 
@@ -834,6 +922,15 @@ class LingxiDatabase:
                     "ALTER TABLE user_typing_profiles ADD COLUMN domain_affinity_json TEXT NOT NULL DEFAULT '{}'",
                     "CREATE TABLE IF NOT EXISTS server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
                     "CREATE INDEX IF NOT EXISTS idx_sync_pull_seq ON sync_records(user_id, namespace, server_seq)",
+                    "ALTER TABLE passkey_credentials ADD COLUMN sign_count INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE passkey_challenges ADD COLUMN mode TEXT NOT NULL DEFAULT 'login'",
+                    "ALTER TABLE passkey_challenges ADD COLUMN state TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE passkey_challenges ADD COLUMN code_challenge TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE passkey_challenges ADD COLUMN device_id TEXT NOT NULL DEFAULT ''",
+                    "CREATE TABLE IF NOT EXISTS auth_codes (code_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, state TEXT NOT NULL, code_challenge TEXT NOT NULL, device_id TEXT NOT NULL, mode TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS idx_auth_codes_expires ON auth_codes(expires_at)",
+                    "CREATE TABLE IF NOT EXISTS device_challenges (id TEXT PRIMARY KEY, hardware_id TEXT NOT NULL, nonce TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS idx_device_challenges_expires ON device_challenges(expires_at)",
                 ]:
                     try:
                         conn.execute(alter_sql)
@@ -993,9 +1090,9 @@ class LingxiDatabase:
         user_id = user_row["id"]
         dev_id = device_id or "ios-default"
         self._touch_device(conn, user_id, dev_id)
-        access_token, access_exp = self.jwt.encode(user_id)
-        refresh_token = f"lxr_{secrets.token_urlsafe(32)}"
         token_id = str(uuid.uuid4())
+        access_token, access_exp = self.jwt.encode(user_id, token_id)
+        refresh_token = f"lxr_{secrets.token_urlsafe(32)}"
         conn.execute(
             """
             INSERT INTO auth_sessions (token_id, user_id, device_id, refresh_token_hash, expires_at, created_at)
@@ -1089,8 +1186,8 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
-    def sign_in_with_apple(self, identity_token_b64: str, apple_user: str = "", device_id: str = "ios-default") -> Dict[str, Any]:
-        verified_claims = verify_apple_identity_token(identity_token_b64, apple_user)
+    def sign_in_with_apple(self, identity_token_b64: str, apple_user: str = "", device_id: str = "ios-default", nonce: str = "") -> Dict[str, Any]:
+        verified_claims = verify_apple_identity_token(identity_token_b64, apple_user, nonce)
         apple_sub = str(verified_claims["sub"]).strip()
         now = int(time.time())
         with self._lock:
@@ -1123,6 +1220,32 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
+    def create_device_challenge(self, hardware_id: str) -> Dict[str, Any]:
+        """P0-7: 为 Apple Face ID 硬件密钥签发一次性随机挑战（2 分钟有效，签名必须覆盖 nonce）。"""
+        hw_id = hardware_id.strip() if isinstance(hardware_id, str) else ""
+        if not HARDWARE_ID_RE.fullmatch(hw_id):
+            raise ValueError("hardwareID 无效")
+        now = int(time.time())
+        challenge_id = str(uuid.uuid4())
+        nonce = _b64url_encode(secrets.token_bytes(32))
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM device_challenges WHERE expires_at < ?", (now,))
+                conn.execute(
+                    "INSERT INTO device_challenges (id, hardware_id, nonce, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+                    (challenge_id, hw_id, nonce, now + DEVICE_CHALLENGE_TTL_SECONDS, now),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {
+            "challengeID": challenge_id,
+            "nonce": nonce,
+            "expiresAt": now + DEVICE_CHALLENGE_TTL_SECONDS,
+            "serverTime": now,
+        }
+
     def sign_in_with_apple_hardware_key(
         self,
         hardware_id: str,
@@ -1132,14 +1255,48 @@ class LingxiDatabase:
         username: str = "Apple 用户",
         email: str = "",
         device_id: str = "ios-faceid",
+        challenge_id: str = "",
+        nonce: str = "",
     ) -> Dict[str, Any]:
-        """校验 iOS Face ID 安全隔区 P-256 ECDSA 硬件签名并绑定公钥，彻底杜绝空 ID 串号与公钥替换。"""
-        hw_id = hardware_id.strip()
-        pub_b64 = public_key_b64.strip()
-        sig_b64 = signature_b64.strip()
+        """校验 iOS Face ID 安全隔区 P-256 ECDSA 硬件签名并绑定公钥；签名必须覆盖一次性挑战 nonce。"""
+        hw_id = hardware_id.strip() if isinstance(hardware_id, str) else ""
+        pub_b64 = public_key_b64.strip() if isinstance(public_key_b64, str) else ""
+        sig_b64 = signature_b64.strip() if isinstance(signature_b64, str) else ""
+        ch_id = challenge_id.strip() if isinstance(challenge_id, str) else ""
+        nonce_clean = nonce.strip() if isinstance(nonce, str) else ""
         now = int(time.time())
-        if not hw_id or not pub_b64 or not sig_b64 or abs(now - int(timestamp)) > 86400:
-            raise ValueError("Apple Face ID 硬件凭证无效或已过期")
+        if not hw_id or not pub_b64 or not sig_b64 or not ch_id or not nonce_clean:
+            raise ValueError("Apple Face ID 硬件凭证无效或缺失挑战参数")
+        try:
+            ts_int = int(timestamp)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Apple Face ID 硬件凭证无效或缺失挑战参数") from exc
+        if isinstance(timestamp, bool) or abs(now - ts_int) > DEVICE_TIMESTAMP_WINDOW_SECONDS:
+            raise InvalidChallengeError("硬件登录挑战无效或已过期，请重试")
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                ch_row = conn.execute("SELECT * FROM device_challenges WHERE id = ?", (ch_id,)).fetchone()
+                if (
+                    not ch_row
+                    or ch_row["hardware_id"] != hw_id
+                    or not hmac.compare_digest(str(ch_row["nonce"]), nonce_clean)
+                    or int(ch_row["used"]) != 0
+                    or int(ch_row["expires_at"]) < now
+                    or abs(now - int(ch_row["created_at"])) > DEVICE_TIMESTAMP_WINDOW_SECONDS
+                ):
+                    raise InvalidChallengeError("硬件登录挑战无效或已过期，请重试")
+                consumed = conn.execute(
+                    "UPDATE device_challenges SET used = 1 WHERE id = ? AND used = 0", (ch_id,)
+                )
+                if consumed.rowcount != 1:
+                    conn.rollback()
+                    raise InvalidChallengeError("硬件登录挑战无效或已过期，请重试")
+                conn.commit()
+            finally:
+                conn.close()
+
         try:
             pub_bytes = _b64url_decode(pub_b64)
             sig_bytes = _b64url_decode(sig_b64)
@@ -1152,7 +1309,8 @@ class LingxiDatabase:
         if not hmac.compare_digest(expected_hw_id, hw_id):
             raise PermissionError("硬件标识与公钥哈希不匹配")
 
-        msg_hash = hashlib.sha256(f"{hw_id}|{int(timestamp)}".encode("utf-8")).digest()
+        msg = f"lingxi-apple-device.v1|{hw_id}|{nonce_clean}|{ts_int}"
+        msg_hash = hashlib.sha256(msg.encode("utf-8")).digest()
         if not verify_ecdsa_p256(pub_point, msg_hash, r, s):
             raise PermissionError("Face ID 硬件签名验签失败")
 
@@ -1202,40 +1360,158 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
-    def create_passkey_challenge(self) -> Dict[str, Any]:
-        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/challenge`\uff1a\u751f\u6210 5 \u5206\u949f\u6709\u6548\u7684\u4e00\u6b21\u6027\u8ba4\u8bc1\u6311\u6218\u3002"""
+    @staticmethod
+    def _create_auth_code_in_conn(
+        conn: sqlite3.Connection, user_id: str, state: str, code_challenge: str, device_id: str, mode: str, now: int
+    ) -> str:
+        code = _b64url_encode(secrets.token_bytes(32))
+        conn.execute("DELETE FROM auth_codes WHERE expires_at < ?", (now,))
+        conn.execute(
+            """
+            INSERT INTO auth_codes (code_hash, user_id, state, code_challenge, device_id, mode, expires_at, used, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (_sha256_hex(code), user_id, state, code_challenge, device_id, mode, now + AUTH_CODE_TTL_SECONDS, now),
+        )
+        return code
+
+    def create_auth_code(self, user_id: str, state: str, code_challenge: str, device_id: str, mode: str) -> str:
+        """生成一次性短期授权码（仅存 SHA-256 哈希），由 App 通过 PKCE + state + deviceID 换取会话。"""
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                code = self._create_auth_code_in_conn(conn, user_id, state, code_challenge, device_id, mode, now)
+                conn.commit()
+                return code
+            finally:
+                conn.close()
+
+    def exchange_auth_code(
+        self, code: str, state: str, device_id: str, code_verifier: str
+    ) -> Dict[str, Any]:
+        """P0-6: 用 authCode + state + deviceID + PKCE codeVerifier 原子消费并换取正式会话。"""
+        code_s = code if isinstance(code, str) else ""
+        state_s = state if isinstance(state, str) else ""
+        dev_s = device_id if isinstance(device_id, str) else ""
+        verifier_s = code_verifier if isinstance(code_verifier, str) else ""
+        if (
+            not AUTH_CODE_RE.fullmatch(code_s)
+            or not PASSKEY_STATE_RE.fullmatch(state_s)
+            or not AUTH_DEVICE_ID_RE.fullmatch(dev_s)
+            or not CODE_VERIFIER_RE.fullmatch(verifier_s)
+        ):
+            raise AuthCodeInvalidError("授权码无效或已过期，请重新登录")
+        now = int(time.time())
+        code_hash = _sha256_hex(code_s)
+        verifier_challenge = _b64url_encode(hashlib.sha256(verifier_s.encode("utf-8")).digest())
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM auth_codes WHERE expires_at < ?", (now,))
+                row = conn.execute("SELECT * FROM auth_codes WHERE code_hash = ?", (code_hash,)).fetchone()
+                if (
+                    not row
+                    or int(row["used"]) != 0
+                    or int(row["expires_at"]) <= now
+                    or not hmac.compare_digest(str(row["state"]), state_s)
+                    or not hmac.compare_digest(str(row["device_id"]), dev_s)
+                    or not hmac.compare_digest(str(row["code_challenge"]), verifier_challenge)
+                ):
+                    raise AuthCodeInvalidError("授权码无效或已过期，请重新登录")
+                consumed = conn.execute(
+                    "UPDATE auth_codes SET used = 1 WHERE code_hash = ? AND used = 0", (code_hash,)
+                )
+                if consumed.rowcount != 1:
+                    conn.rollback()
+                    raise AuthCodeInvalidError("授权码无效或已过期，请重新登录")
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+                if not user_row:
+                    conn.rollback()
+                    raise AuthCodeInvalidError("授权码无效或已过期，请重新登录")
+                session = self._issue_session(conn, user_row, dev_s)
+                conn.commit()
+                session.update(
+                    {
+                        "issuer": "lingxi-cloud",
+                        "audience": "lingxi-ios-app",
+                        "nonce": state_s,
+                        "accountStatus": "active",
+                    }
+                )
+                return session
+            finally:
+                conn.close()
+
+    def create_passkey_challenge(
+        self, mode: str = "", state: str = "", code_challenge: str = "", device_id: str = ""
+    ) -> Dict[str, Any]:
+        """对齐 Worker 端 `POST /api/v1/auth/passkey/challenge`：挑战绑定 mode/state/PKCE/device，5 分钟一次性有效。"""
+        if mode not in ("register", "login"):
+            raise ValueError("mode 必须为 register 或 login")
+        if not isinstance(state, str) or not PASSKEY_STATE_RE.fullmatch(state):
+            raise ValueError("state 参数无效")
+        if not isinstance(code_challenge, str) or not PASSKEY_CODE_CHALLENGE_RE.fullmatch(code_challenge):
+            raise ValueError("codeChallenge 参数无效")
+        if not isinstance(device_id, str) or not AUTH_DEVICE_ID_RE.fullmatch(device_id):
+            raise ValueError("deviceID 参数无效")
         now = int(time.time())
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute("DELETE FROM passkey_challenges WHERE expires_at < ?", (now,))
+                conn.execute("DELETE FROM auth_codes WHERE expires_at < ?", (now,))
                 challenge_id = str(uuid.uuid4())
                 challenge = _b64url_encode(secrets.token_bytes(32))
                 conn.execute(
-                    "INSERT INTO passkey_challenges (id, challenge, expires_at) VALUES (?, ?, ?)",
-                    (challenge_id, challenge, now + 300),
+                    "INSERT INTO passkey_challenges (id, challenge, expires_at, mode, state, code_challenge, device_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (challenge_id, challenge, now + 300, mode, state, code_challenge, device_id),
                 )
                 conn.commit()
                 return {
                     "challengeID": challenge_id,
                     "challenge": challenge,
                     "userHandle": _b64url_encode(secrets.token_bytes(16)),
+                    "expiresIn": 300,
                 }
             finally:
                 conn.close()
 
+    @staticmethod
+    def _passkey_allowed_origins(rp_id: str, request_host: str) -> set:
+        clean_host = (request_host or "").strip()
+        host_no_port = clean_host.split(":")[0].lower() if clean_host else ""
+        allowed_origins = {f"https://{rp_id}"}
+        if clean_host:
+            allowed_origins.add(f"https://{clean_host}")
+        if rp_id in ("localhost", "127.0.0.1", "::1", "[::1]") or host_no_port in ("localhost", "127.0.0.1"):
+            if clean_host:
+                allowed_origins.add(f"http://{clean_host}")
+            allowed_origins.add(f"http://{rp_id}")
+            allowed_origins.add(f"http://{host_no_port}")
+        return allowed_origins
+
     def register_passkey(
-        self, challenge_id: str, credential_id: str, public_key_spki_b64: str, username: str, device_id: str = "ios-passkey"
+        self,
+        challenge_id: str,
+        credential_id: str,
+        public_key_spki_b64: str,
+        username: str,
+        device_id: str = "ios-passkey",
+        state: str = "",
+        client_data_json_b64: str = "",
+        authenticator_data_b64: str = "",
+        request_host: str = "",
     ) -> Dict[str, Any]:
-        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/register`\uff1a\u9996\u6b21\u7ed1\u5b9a\u901a\u884c\u5bc6\u94a5\u5e76\u5f00\u6237\u3002"""
+        """P0-6: `POST /api/v1/auth/passkey/register`：校验 WebAuthn create 断言后仅签发一次性 authCode（不返回会话）。"""
         credential_id = credential_id.strip()
         public_key_spki_b64 = public_key_spki_b64.strip()
         if not credential_id or not public_key_spki_b64:
-            raise ValueError("\u7f3a\u5c11\u901a\u884c\u5bc6\u94a5\u516c\u94a5\u51ed\u8bc1")
+            raise ValueError("缺少通行密钥公钥凭证")
         try:
             parse_spki_ec_p256_point(_b64url_decode(public_key_spki_b64))
         except Exception as exc:
-            raise ValueError(f"\u901a\u884c\u5bc6\u94a5\u516c\u94a5\u683c\u5f0f\u65e0\u6548: {exc}") from exc
+            raise ValueError(f"通行密钥公钥格式无效: {exc}") from exc
 
         now = int(time.time())
         with self._lock:
@@ -1244,20 +1520,58 @@ class LingxiDatabase:
                 ch_row = conn.execute(
                     "SELECT * FROM passkey_challenges WHERE id = ? AND expires_at >= ?", (challenge_id, now)
                 ).fetchone()
-                if not ch_row:
-                    raise ValueError("\u8ba4\u8bc1\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u8bd5")
-                conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
+                if not ch_row or ch_row["mode"] != "register":
+                    raise ExpiredChallengeError("认证已过期，请重试")
+                if (
+                    not isinstance(state, str)
+                    or not state
+                    or not hmac.compare_digest(state, str(ch_row["state"] or ""))
+                    or device_id != str(ch_row["device_id"] or "")
+                ):
+                    raise InvalidWebAuthnAssertionError("WebAuthn state 或设备绑定校验失败")
+                consumed = conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
+                if consumed.rowcount != 1:
+                    conn.rollback()
+                    raise ExpiredChallengeError("认证已过期，请重试")
+                conn.commit()
+
+                try:
+                    client_data_bytes = _b64url_decode(client_data_json_b64)
+                    client_data = json.loads(client_data_bytes.decode("utf-8"))
+                    auth_data = _b64url_decode(authenticator_data_b64)
+                except Exception as exc:
+                    raise ValueError(f"通行密钥注册数据格式无效: {exc}") from exc
+                if not isinstance(client_data, dict) or client_data.get("type") != "webauthn.create":
+                    raise InvalidWebAuthnAssertionError("WebAuthn clientData.type 无效")
+                if client_data.get("challenge") != ch_row["challenge"]:
+                    raise ChallengeMismatchError("挑战校验失败")
+                clean_host = (request_host or "").strip()
+                host_no_port = clean_host.split(":")[0].lower() if clean_host else ""
+                rp_id = (os.environ.get("LINGXI_RP_ID") or host_no_port or "localhost").strip().lower()
+                if str(client_data.get("origin") or "") not in self._passkey_allowed_origins(rp_id, clean_host):
+                    raise InvalidWebAuthnAssertionError("WebAuthn origin 不匹配")
+                if len(auth_data) < 37:
+                    raise InvalidWebAuthnAssertionError("authenticatorData 长度不足")
+                expected_rp_id_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+                if not hmac.compare_digest(auth_data[:32], expected_rp_id_hash):
+                    raise InvalidWebAuthnAssertionError("WebAuthn rpIdHash 校验失败")
+                flags = auth_data[32]
+                if (flags & 0x01) == 0:
+                    raise InvalidWebAuthnAssertionError("WebAuthn 缺少用户存在 (UP) 标志")
+                if (flags & 0x04) == 0:
+                    raise InvalidWebAuthnAssertionError("WebAuthn 缺少用户验证 (UV) 标志")
+                sign_count = int.from_bytes(auth_data[33:37], "big")
 
                 existing_cred = conn.execute(
                     "SELECT cred_id FROM passkey_credentials WHERE cred_id = ?", (credential_id,)
                 ).fetchone()
                 if existing_cred:
-                    raise ConflictError("\u8be5\u901a\u884c\u5bc6\u94a5\u51ed\u8bc1\u5df2\u6ce8\u518c\uff0c\u4e0d\u53ef\u8986\u76d6")
+                    raise ConflictError("该通行密钥凭证已注册，不可覆盖")
 
                 user_id = str(uuid.uuid4())
-                uname = (username or "Apple \u7528\u6237").strip() or "Apple \u7528\u6237"
+                uname = (username or "Apple 用户").strip() or "Apple 用户"
                 pseudo_email = f"apple_{secrets.token_hex(5)}@icloud.lingxi.ime"
-                raw_api_key, api_key_hash, api_key_prefix = self._generate_api_key("lx_live_")
+                _, api_key_hash, api_key_prefix = self._generate_api_key("lx_live_")
                 e2ee_salt = secrets.token_hex(32)
                 conn.execute(
                     """
@@ -1269,13 +1583,18 @@ class LingxiDatabase:
                     (user_id, pseudo_email, uname, hash_password(secrets.token_hex(16)), api_key_hash, api_key_prefix, e2ee_salt, now, now, now),
                 )
                 conn.execute(
-                    "INSERT INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (credential_id, user_id, public_key_spki_b64, "Apple iCloud Passkey", now),
+                    "INSERT INTO passkey_credentials (cred_id, user_id, public_key_spki_b64, label, sign_count, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (credential_id, user_id, public_key_spki_b64, "Apple iCloud Passkey", sign_count, now),
                 )
-                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-                session = self._issue_session(conn, user_row, device_id, raw_api_key=raw_api_key)
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_typing_profiles (user_id, updated_at) VALUES (?, ?)",
+                    (user_id, now),
+                )
+                code = self._create_auth_code_in_conn(
+                    conn, user_id, str(ch_row["state"] or ""), str(ch_row["code_challenge"] or ""), str(ch_row["device_id"] or ""), "register", now
+                )
                 conn.commit()
-                return session
+                return {"authCode": code, "state": str(ch_row["state"] or ""), "expiresIn": AUTH_CODE_TTL_SECONDS}
             finally:
                 conn.close()
 
@@ -1288,8 +1607,9 @@ class LingxiDatabase:
         signature_b64: str,
         device_id: str = "ios-passkey",
         request_host: str = "",
+        state: str = "",
     ) -> Dict[str, Any]:
-        """\u5bf9\u9f50 Worker \u7aef `POST /api/v1/auth/passkey/verify`\uff1a\u6821\u9a8c\u6311\u6218\u3001WebAuthn L2 \u5b89\u5168\u58f0\u660e\u4e0e ECDSA \u7b7e\u540d\u540e\u767b\u5f55\u3002"""
+        """P0-6: `POST /api/v1/auth/passkey/verify`：校验 UV/signCount 后仅签发一次性 authCode（不返回会话）。"""
         now = int(time.time())
         with self._lock:
             conn = self._connect()
@@ -1297,66 +1617,88 @@ class LingxiDatabase:
                 ch_row = conn.execute(
                     "SELECT * FROM passkey_challenges WHERE id = ? AND expires_at >= ?", (challenge_id, now)
                 ).fetchone()
-                if not ch_row:
-                    raise ValueError("\u8ba4\u8bc1\u6311\u6218\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u5237\u9762\u5bb9 ID")
-                conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
+                if not ch_row or ch_row["mode"] != "login":
+                    raise ExpiredChallengeError("认证挑战已过期，请重新刷面容 ID")
+                if (
+                    not isinstance(state, str)
+                    or not state
+                    or not hmac.compare_digest(state, str(ch_row["state"] or ""))
+                    or device_id != str(ch_row["device_id"] or "")
+                ):
+                    raise InvalidWebAuthnAssertionError("WebAuthn state 或设备绑定校验失败")
+                consumed = conn.execute("DELETE FROM passkey_challenges WHERE id = ?", (ch_row["id"],))
+                if consumed.rowcount != 1:
+                    conn.rollback()
+                    raise ExpiredChallengeError("认证挑战已过期，请重新刷面容 ID")
+                conn.commit()
 
                 cred_row = conn.execute(
                     "SELECT * FROM passkey_credentials WHERE cred_id = ?", (credential_id,)
                 ).fetchone()
                 if not cred_row:
-                    raise PermissionError("\u4e91\u7aef\u672a\u627e\u5230\u8be5\u901a\u884c\u5bc6\u94a5\uff0c\u8bf7\u5148\u70b9\u4e0b\u65b9\u300c\u9996\u6b21\u4f7f\u7528\u521b\u5efa\u901a\u884c\u5bc6\u94a5\u300d")
+                    raise PermissionError("云端未找到该通行密钥，请先点下方「首次使用创建通行密钥」")
 
                 try:
                     client_data_bytes = _b64url_decode(client_data_json_b64)
                     client_data = json.loads(client_data_bytes.decode("utf-8"))
                 except Exception as exc:
-                    raise ValueError(f"clientDataJSON \u89e3\u7801\u5931\u8d25: {exc}") from exc
+                    raise ValueError(f"clientDataJSON 解码失败: {exc}") from exc
+                if not isinstance(client_data, dict):
+                    raise ValueError("clientDataJSON 格式无效")
                 if client_data.get("challenge") != ch_row["challenge"]:
-                    raise PermissionError("\u6311\u6218\u6821\u9a8c\u5931\u8d25")
+                    raise ChallengeMismatchError("挑战校验失败")
                 if client_data.get("type") != "webauthn.get":
-                    raise InvalidWebAuthnAssertionError("WebAuthn clientData.type \u65e0\u6548")
+                    raise InvalidWebAuthnAssertionError("WebAuthn clientData.type 无效")
 
                 clean_host = (request_host or "").strip()
                 host_no_port = clean_host.split(":")[0].lower() if clean_host else ""
                 rp_id = (os.environ.get("LINGXI_RP_ID") or host_no_port or "localhost").strip().lower()
-                allowed_origins = {f"https://{rp_id}"}
-                if clean_host:
-                    allowed_origins.add(f"https://{clean_host}")
-                if rp_id in ("localhost", "127.0.0.1", "::1", "[::1]"):
-                    if clean_host:
-                        allowed_origins.add(f"http://{clean_host}")
-                    allowed_origins.add(f"http://{rp_id}")
-                if str(client_data.get("origin") or "") not in allowed_origins:
-                    raise InvalidWebAuthnAssertionError("WebAuthn origin \u4e0d\u5339\u914d")
+                if str(client_data.get("origin") or "") not in self._passkey_allowed_origins(rp_id, clean_host):
+                    raise InvalidWebAuthnAssertionError("WebAuthn origin 不匹配")
 
                 try:
                     auth_data = _b64url_decode(authenticator_data_b64)
                     r, s = parse_der_ecdsa_signature(_b64url_decode(signature_b64))
                     pub_point = parse_spki_ec_p256_point(_b64url_decode(cred_row["public_key_spki_b64"]))
                 except Exception as exc:
-                    raise ValueError(f"\u7b7e\u540d\u6216\u516c\u94a5\u89e3\u6790\u5931\u8d25: {exc}") from exc
+                    raise ValueError(f"签名或公钥解析失败: {exc}") from exc
 
                 if len(auth_data) < 37:
-                    raise InvalidWebAuthnAssertionError("authenticatorData \u957f\u5ea6\u4e0d\u8db3")
+                    raise InvalidWebAuthnAssertionError("authenticatorData 长度不足")
                 expected_rp_id_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
                 if not hmac.compare_digest(auth_data[:32], expected_rp_id_hash):
-                    raise InvalidWebAuthnAssertionError("WebAuthn rpIdHash \u6821\u9a8c\u5931\u8d25")
-                if (auth_data[32] & 0x01) == 0:
-                    raise InvalidWebAuthnAssertionError("WebAuthn \u7f3a\u5c11\u7528\u6237\u5b58\u5728 (UP) \u6807\u5fd7")
+                    raise InvalidWebAuthnAssertionError("WebAuthn rpIdHash 校验失败")
+                flags = auth_data[32]
+                if (flags & 0x01) == 0:
+                    raise InvalidWebAuthnAssertionError("WebAuthn 缺少用户存在 (UP) 标志")
+                if (flags & 0x04) == 0:
+                    raise InvalidWebAuthnAssertionError("WebAuthn 缺少用户验证 (UV) 标志")
+                new_sign_count = int.from_bytes(auth_data[33:37], "big")
 
                 client_hash = hashlib.sha256(client_data_bytes).digest()
                 signed = auth_data + client_hash
                 msg_hash = hashlib.sha256(signed).digest()
                 if not verify_ecdsa_p256(pub_point, msg_hash, r, s):
-                    raise PermissionError("Apple \u901a\u884c\u5bc6\u94a5\u9a8c\u7b7e\u5931\u8d25")
+                    raise PermissionError("Apple 通行密钥验签失败")
+
+                stored_sign_count = int(cred_row["sign_count"] or 0) if "sign_count" in cred_row.keys() else 0
+                if stored_sign_count > 0 and new_sign_count <= stored_sign_count:
+                    raise InvalidWebAuthnAssertionError("signCount 未递增，疑似克隆验证器")
+                if new_sign_count > stored_sign_count:
+                    conn.execute(
+                        "UPDATE passkey_credentials SET sign_count = ? WHERE cred_id = ?",
+                        (new_sign_count, cred_row["cred_id"]),
+                    )
 
                 user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cred_row["user_id"],)).fetchone()
                 if not user_row:
-                    raise PermissionError("\u5bf9\u5e94\u8d26\u53f7\u4e0d\u5b58\u5728")
-                session = self._issue_session(conn, user_row, device_id)
+                    raise PermissionError("对应账号不存在")
+                conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now, user_row["id"]))
+                code = self._create_auth_code_in_conn(
+                    conn, user_row["id"], str(ch_row["state"] or ""), str(ch_row["code_challenge"] or ""), str(ch_row["device_id"] or ""), "login", now
+                )
                 conn.commit()
-                return session
+                return {"authCode": code, "state": str(ch_row["state"] or ""), "expiresIn": AUTH_CODE_TTL_SECONDS}
             finally:
                 conn.close()
 
@@ -1397,19 +1739,33 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
-    def rotate_password_and_e2ee_salt(self, user_id: str, new_password: str) -> Dict[str, Any]:
-        """L2 密钥轮换：修改密码、吊销全部历史刷新会话并生成新 E2EE 盐值，供客户端触发全量密文重加密任务。"""
-        if len(new_password) < 6:
-            raise ValueError("新密码长度不能少于 6 位")
+    def rotate_password_and_e2ee_salt(
+        self,
+        user_id: str,
+        current_password: str,
+        new_password: str,
+        rotate_e2ee_salt: bool = True,
+    ) -> Dict[str, Any]:
+        """P0-7/L2 密钥轮换：先校验当前密码（step-up），轮换密码哈希、可选轮换 E2EE 盐与 API Key，并吊销全部会话。"""
         now = int(time.time())
-        new_hash = hash_password(new_password)
-        new_salt = secrets.token_hex(32)
         with self._lock:
             conn = self._connect()
             try:
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                if not user_row:
+                    raise PermissionError("用户不存在")
+                stored_hash = user_row["password_hash"] or ""
+                if not current_password or not stored_hash or not verify_password(current_password, stored_hash):
+                    raise StepUpRequiredError("当前密码不正确，修改密码需要验证当前密码")
+                if len(new_password) < 8:
+                    raise WeakPasswordError("新密码至少 8 位")
+                new_hash = hash_password(new_password)
+                kept_salt = str(user_row["e2ee_salt"] or "")
+                new_salt = secrets.token_hex(32) if rotate_e2ee_salt else kept_salt
+                raw_api_key, api_key_hash, api_key_prefix = self._generate_api_key("lx_live_")
                 conn.execute(
-                    "UPDATE users SET password_hash = ?, e2ee_salt = ?, updated_at = ? WHERE id = ?",
-                    (new_hash, new_salt, now, user_id),
+                    "UPDATE users SET password_hash = ?, e2ee_salt = ?, api_key_hash = ?, api_key_prefix = ?, updated_at = ? WHERE id = ?",
+                    (new_hash, new_salt, api_key_hash, api_key_prefix, now, user_id),
                 )
                 conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
                 conn.commit()
@@ -1419,11 +1775,72 @@ class LingxiDatabase:
                     "newE2eeSalt": new_salt,
                     "rotatedAt": str(now),
                     "sessionsRevoked": True,
+                    "apiKey": raw_api_key,
+                    "apiKeyPrefix": api_key_prefix,
                 }
             finally:
                 conn.close()
 
+    def logout_session(self, user_id: str, session_id: str) -> int:
+        """P0-7: 吊销当前 access token 对应的单个 auth_sessions 行。"""
+        if not session_id:
+            raise ValueError("当前认证方式不包含可注销的会话")
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM auth_sessions WHERE token_id = ? AND user_id = ?", (session_id, user_id))
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
+    def logout_all_sessions(self, user_id: str) -> int:
+        """P0-7: 吊销该用户全部会话（所有设备立即 401）。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
+    def _authenticate_bearer(self, token: str) -> Optional[Tuple[str, Optional[str]]]:
+        """校验 Bearer JWT：签名+过期+必须携带非空 sid，且 auth_sessions 中存在未吊销的匹配会话。"""
+        payload = self.jwt.decode(token)
+        if not payload or not payload.get("sub"):
+            return None
+        sid = payload.get("sid")
+        if not isinstance(sid, str) or not sid.strip():
+            return None
+        sub_uid = str(payload["sub"])
+        now = int(time.time())
+        conn = self._connect()
+        try:
+            sess = conn.execute(
+                "SELECT * FROM auth_sessions WHERE token_id = ? AND user_id = ? AND expires_at > ?",
+                (sid.strip(), sub_uid, now),
+            ).fetchone()
+            if not sess:
+                return None
+            tok_dev = payload.get("dev")
+            if tok_dev and str(tok_dev) != str(sess["device_id"]):
+                return None
+            row = conn.execute("SELECT id FROM users WHERE id = ?", (sub_uid,)).fetchone()
+            if not row:
+                return None
+            return str(row["id"]), sid.strip()
+        finally:
+            conn.close()
+
     def authenticate_request(self, auth_header: Optional[str], api_key_header: Optional[str]) -> Optional[str]:
+        result = self.authenticate_request_with_session(auth_header, api_key_header)
+        return result[0] if result else None
+
+    def authenticate_request_with_session(
+        self, auth_header: Optional[str], api_key_header: Optional[str]
+    ) -> Optional[Tuple[str, Optional[str]]]:
+        """返回 (user_id, session_id)；API Key 认证时 session_id 为 None。"""
         candidate_key: Optional[str] = None
         if api_key_header and api_key_header.strip():
             candidate_key = api_key_header.strip()
@@ -1432,22 +1849,16 @@ class LingxiDatabase:
             if token.startswith("lx_live_"):
                 candidate_key = token
             else:
-                payload = self.jwt.decode(token)
-                if payload and payload.get("sub"):
-                    sub_uid = str(payload["sub"])
-                    conn = self._connect()
-                    try:
-                        row = conn.execute("SELECT id FROM users WHERE id = ?", (sub_uid,)).fetchone()
-                        return str(row["id"]) if row else None
-                    finally:
-                        conn.close()
+                resolved = self._authenticate_bearer(token)
+                if resolved:
+                    return resolved
 
         if candidate_key:
             key_hash = _sha256_hex(candidate_key)
             conn = self._connect()
             try:
                 row = conn.execute("SELECT id FROM users WHERE api_key_hash = ?", (key_hash,)).fetchone()
-                return str(row["id"]) if row else None
+                return (str(row["id"]), None) if row else None
             finally:
                 conn.close()
         return None
@@ -2747,15 +3158,20 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_html(self, html_text: str) -> None:
+    def _send_html(self, html_text: str, script_nonce: Optional[str] = None) -> None:
         body = html_text.encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Frame-Options", "DENY")
+        script_src = (
+            f"'self' 'nonce-{script_nonce}'"
+            if script_nonce and re.fullmatch(r"[A-Za-z0-9_-]{16,64}", script_nonce)
+            else "'self' 'unsafe-inline'"
+        )
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            f"default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
         )
         self._send_security_headers()
@@ -2909,19 +3325,26 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _require_auth(self, query_target_user: Optional[str] = None) -> Optional[str]:
-        user_id = self.db.authenticate_request(
+    def _require_auth_context(self, query_target_user: Optional[str] = None) -> Optional[Tuple[str, Optional[str]]]:
+        """解析认证上下文 (user_id, session_id)；Bearer 会话附带 sid，API Key 认证 session_id 为 None。"""
+        resolved = self.db.authenticate_request_with_session(
             self.headers.get("Authorization"),
             self.headers.get("X-API-Key"),
         )
-        if not user_id:
+        if not resolved:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "UNAUTHORIZED", "未登录或 API Key 无效")
             return None
+        user_id, session_id = resolved
         # L4 跨租户隔离：若请求参数试图访问其他 user_id 的数据，严格返回 403 Forbidden
         if query_target_user and query_target_user != user_id:
             self._send_error_json(HTTPStatus.FORBIDDEN, "FORBIDDEN_CROSS_TENANT", "L4 权限拒绝：禁止跨用户访问他人数据")
             return None
-        return user_id
+        self._auth_session_id = session_id
+        return user_id, session_id
+
+    def _require_auth(self, query_target_user: Optional[str] = None) -> Optional[str]:
+        resolved = self._require_auth_context(query_target_user)
+        return resolved[0] if resolved else None
 
     def do_OPTIONS(self) -> None:
         self._cached_request_id = None
@@ -2943,9 +3366,30 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/auth/apple-passkey":
-                dev_id = (query.get("deviceID", ["ios-passkey"])[0] or "ios-passkey")[:64]
+                dev_id = (query.get("deviceID", [""])[0] or "").strip()
+                state = (query.get("state", [""])[0] or "").strip()
+                code_challenge = (query.get("code_challenge", [""])[0] or "").strip()
+                challenge_method = (query.get("code_challenge_method", ["S256"])[0] or "S256").strip()
+                config_ok = (
+                    bool(PASSKEY_STATE_RE.fullmatch(state))
+                    and bool(PASSKEY_CODE_CHALLENGE_RE.fullmatch(code_challenge))
+                    and challenge_method == "S256"
+                    and bool(AUTH_DEVICE_ID_RE.fullmatch(dev_id))
+                )
                 host = (self.headers.get("Host") or "localhost").split(":")[0]
-                self._send_html(render_apple_passkey_html(host, dev_id))
+                rp_id = (os.environ.get("LINGXI_RP_ID") or host).strip().lower()
+                page_nonce = secrets.token_hex(16)
+                self._send_html(
+                    render_apple_passkey_html(
+                        rp_id,
+                        dev_id,
+                        state if config_ok else "",
+                        code_challenge if config_ok else "",
+                        config_ok,
+                        page_nonce,
+                    ),
+                    script_nonce=page_nonce,
+                )
                 return
 
             if path == "/api/v1/dashboard/overview":
@@ -3133,11 +3577,16 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 "/api/v1/auth/passkey/challenge",
                 "/api/v1/auth/passkey/register",
                 "/api/v1/auth/passkey/verify",
+                "/api/v1/auth/passkey/exchange",
                 "/api/v1/auth/apple-device",
+                "/api/v1/auth/apple-device/challenge",
                 "/api/v1/auth/register",
                 "/api/v1/auth/login",
                 "/api/v1/auth/apple",
                 "/api/v1/auth/refresh",
+                "/api/v1/auth/logout",
+                "/api/v1/auth/logout-all",
+                "/api/v1/auth/password/change",
             ):
                 if not self.db.limiter.allow(f"auth_ip:{path}:{self._client_ip()}", max_calls=30, window_seconds=60):
                     self._send_error_json(
@@ -3222,24 +3671,36 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/v1/auth/passkey/challenge":
-                self._send_json(HTTPStatus.OK, self.db.create_passkey_challenge())
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.db.create_passkey_challenge(
+                        mode=str(body.get("mode", "")) if isinstance(body.get("mode"), str) else "",
+                        state=str(body.get("state", "")) if isinstance(body.get("state"), str) else "",
+                        code_challenge=str(body.get("codeChallenge", "")) if isinstance(body.get("codeChallenge"), str) else "",
+                        device_id=str(body.get("deviceID", "")) if isinstance(body.get("deviceID"), str) else "",
+                    ),
+                )
                 return
 
             if path == "/api/v1/auth/passkey/register":
-                session = self.db.register_passkey(
+                req_host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}"
+                result = self.db.register_passkey(
                     challenge_id=str(body.get("challengeID", "")),
                     credential_id=str(body.get("credentialID", "")),
                     public_key_spki_b64=str(body.get("publicKeySPKI", "")),
                     username=str(body.get("username", "")),
                     device_id=str(body.get("deviceID", "ios-passkey")),
+                    state=str(body.get("state", "")) if isinstance(body.get("state"), str) else "",
+                    client_data_json_b64=str(body.get("clientDataJSON", "")),
+                    authenticator_data_b64=str(body.get("authenticatorData", "")),
+                    request_host=req_host,
                 )
-                callback_payload = _b64url_encode(json.dumps(session, ensure_ascii=False).encode("utf-8"))
-                self._send_json(HTTPStatus.CREATED, {**session, "callbackPayload": callback_payload})
+                self._send_json(HTTPStatus.CREATED, result)
                 return
 
             if path == "/api/v1/auth/passkey/verify":
                 req_host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}"
-                session = self.db.verify_passkey(
+                result = self.db.verify_passkey(
                     challenge_id=str(body.get("challengeID", "")),
                     credential_id=str(body.get("credentialID", "")),
                     client_data_json_b64=str(body.get("clientDataJSON", "")),
@@ -3247,9 +3708,19 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                     signature_b64=str(body.get("signature", "")),
                     device_id=str(body.get("deviceID", "ios-passkey")),
                     request_host=req_host,
+                    state=str(body.get("state", "")) if isinstance(body.get("state"), str) else "",
                 )
-                callback_payload = _b64url_encode(json.dumps(session, ensure_ascii=False).encode("utf-8"))
-                self._send_json(HTTPStatus.OK, {**session, "callbackPayload": callback_payload})
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/auth/passkey/exchange":
+                session = self.db.exchange_auth_code(
+                    code=str(body.get("code", "")) if isinstance(body.get("code"), str) else "",
+                    state=str(body.get("state", "")) if isinstance(body.get("state"), str) else "",
+                    device_id=str(body.get("deviceID", "")) if isinstance(body.get("deviceID"), str) else "",
+                    code_verifier=str(body.get("codeVerifier", "")) if isinstance(body.get("codeVerifier"), str) else "",
+                )
+                self._send_json(HTTPStatus.OK, session)
                 return
 
             if path == "/api/v1/auth/register":
@@ -3275,15 +3746,26 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, session)
                 return
 
+            if path == "/api/v1/auth/apple-device/challenge":
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.db.create_device_challenge(
+                        body.get("hardwareID", "") if isinstance(body.get("hardwareID"), str) else ""
+                    ),
+                )
+                return
+
             if path == "/api/v1/auth/apple-device":
                 session = self.db.sign_in_with_apple_hardware_key(
                     hardware_id=str(body.get("hardwareID", "")),
                     public_key_b64=str(body.get("publicKeyRawB64", "")),
                     signature_b64=str(body.get("signatureB64", "")),
-                    timestamp=int(body.get("timestamp", 0) or 0),
+                    timestamp=body.get("timestamp"),
                     username=str(body.get("username", "Apple 用户")),
                     email=str(body.get("email", "")),
                     device_id=str(body.get("deviceID", "ios-faceid")),
+                    challenge_id=str(body.get("challengeID", "")) if isinstance(body.get("challengeID"), str) else "",
+                    nonce=str(body.get("nonce", "")) if isinstance(body.get("nonce"), str) else "",
                 )
                 self._send_json(HTTPStatus.OK, session)
                 return
@@ -3291,10 +3773,12 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/apple":
                 apple_user = str(body.get("user") or "").strip()
                 identity_token = str(body.get("identityToken", "")).strip()
+                nonce = body.get("nonce") if isinstance(body.get("nonce"), str) else ""
                 session = self.db.sign_in_with_apple(
                     identity_token_b64=identity_token,
                     apple_user=apple_user,
                     device_id=str(body.get("deviceID", "ios-default")),
+                    nonce=nonce,
                 )
                 self._send_json(HTTPStatus.OK, session)
                 return
@@ -3302,6 +3786,30 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/refresh":
                 session = self.db.refresh_session(str(body.get("refreshToken", "")))
                 self._send_json(HTTPStatus.OK, session)
+                return
+
+            if path == "/api/v1/auth/logout":
+                resolved = self._require_auth_context()
+                if not resolved:
+                    return
+                user_id, session_id = resolved
+                if not session_id:
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "BAD_REQUEST",
+                        "API Key 认证不包含可注销的会话，请改用账号令牌或 logout-all",
+                    )
+                    return
+                revoked = self.db.logout_session(user_id, session_id)
+                self._send_json(HTTPStatus.OK, {"ok": True, "revokedSessions": revoked})
+                return
+
+            if path == "/api/v1/auth/logout-all":
+                user_id = self._require_auth()
+                if not user_id:
+                    return
+                revoked = self.db.logout_all_sessions(user_id)
+                self._send_json(HTTPStatus.OK, {"ok": True, "revokedSessions": revoked})
                 return
 
             if path == "/api/v1/auth/api-key/rotate":
@@ -3315,7 +3823,12 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 user_id = self._require_auth()
                 if not user_id:
                     return
-                res = self.db.rotate_password_and_e2ee_salt(user_id, str(body.get("newPassword", "")))
+                res = self.db.rotate_password_and_e2ee_salt(
+                    user_id,
+                    current_password=str(body.get("currentPassword", "")) if isinstance(body.get("currentPassword"), str) else "",
+                    new_password=str(body.get("newPassword", "")),
+                    rotate_e2ee_salt=bool(body.get("rotateE2EESalt")),
+                )
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -3396,10 +3909,24 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.CONFLICT, "AMBIGUOUS_ACCOUNT", str(exc))
         except ConflictError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, "CREDENTIAL_EXISTS", str(exc))
+        except AppleClientIDNotConfiguredError as exc:
+            self._send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "APPLE_CLIENT_ID_NOT_CONFIGURED", str(exc))
         except InvalidAppleTokenError as exc:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_APPLE_TOKEN", str(exc))
+        except StepUpRequiredError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "STEP_UP_REQUIRED", str(exc))
+        except InvalidChallengeError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_CHALLENGE", str(exc))
+        except AuthCodeInvalidError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "AUTH_CODE_INVALID", str(exc))
+        except ChallengeMismatchError as exc:
+            self._send_error_json(HTTPStatus.UNAUTHORIZED, "CHALLENGE_MISMATCH", str(exc))
         except InvalidWebAuthnAssertionError as exc:
             self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_WEBAUTHN_ASSERTION", str(exc))
+        except ExpiredChallengeError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "EXPIRED_CHALLENGE", str(exc))
+        except WeakPasswordError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "WEAK_PASSWORD", str(exc))
         except PayloadTooLargeError as exc:
             self._send_payload_too_large(str(exc))
         except InvalidJSONBodyError as exc:
@@ -3746,7 +4273,7 @@ def run_self_test() -> None:
             assert len(exported["consentAuditTrail"]) >= 1
             assert lex_res["profile"]["domainAffinity"].get("topTerms") == [], "Zero-knowledge: topTerms must not persist plaintext words"
 
-            # 未签名 / 缺少公钥的硬件登录必须被拒绝（防止串号与认证绕过）
+            # 未签名 / 缺少挑战参数的硬件登录必须被拒绝（防止串号与认证绕过）
             code_hw_bad, _ = request_json(
                 "POST",
                 "/api/v1/auth/apple-device",
@@ -3754,37 +4281,51 @@ def run_self_test() -> None:
             )
             assert code_hw_bad == 400, f"Unsigned hardware login must return 400, got {code_hw_bad}"
 
-            # 使用真实 NIST P-256 ECDSA 签名验证硬件密钥登录
+            # 使用真实 NIST P-256 ECDSA 签名验证硬件密钥登录：必须先取一次性挑战，再签 "lingxi-apple-device.v1|<hw>|<nonce>|<ts>"
             priv_d = 0x1A2B3C4D5E6F77889900AABBCCDDEEFF112233445566778899AABBCCDDEEFF01
             pub_pt = _p256_scalar_mult(priv_d, _P256_G)
             assert pub_pt is not None
             pub_x963 = b"\x04" + pub_pt[0].to_bytes(32, "big") + pub_pt[1].to_bytes(32, "big")
             hw_id = hashlib.sha256(pub_x963).hexdigest()[:32]
+            code_ch, hw_challenge = request_json("POST", "/api/v1/auth/apple-device/challenge", {"hardwareID": hw_id})
+            assert code_ch == 200 and hw_challenge.get("nonce") and hw_challenge.get("challengeID"), f"Hardware challenge failed: {code_ch} {hw_challenge}"
             hw_ts = int(time.time())
-            z = int.from_bytes(hashlib.sha256(f"{hw_id}|{hw_ts}".encode("utf-8")).digest(), "big") % _P256_N
+            hw_msg = f"lingxi-apple-device.v1|{hw_id}|{hw_challenge['nonce']}|{hw_ts}"
+            z = int.from_bytes(hashlib.sha256(hw_msg.encode("utf-8")).digest(), "big") % _P256_N
             k = 0x0F1E2D3C4B5A69788796A5B4C3D2E1F00123456789ABCDEF0123456789ABCDEF
             k_pt = _p256_scalar_mult(k, _P256_G)
             assert k_pt is not None
             r_val = k_pt[0] % _P256_N
             s_val = (pow(k, _P256_N - 2, _P256_N) * (z + r_val * priv_d)) % _P256_N
             sig_raw = r_val.to_bytes(32, "big") + s_val.to_bytes(32, "big")
-            code_hw, hw_res = request_json(
-                "POST",
-                "/api/v1/auth/apple-device",
-                {
-                    "hardwareID": hw_id,
-                    "publicKeyRawB64": _b64url_encode(pub_x963),
-                    "signatureB64": _b64url_encode(sig_raw),
-                    "timestamp": hw_ts,
-                    "username": "Apple 硬件用户",
-                    "deviceID": "iphone-16-pro",
-                },
-            )
+            hw_payload = {
+                "hardwareID": hw_id,
+                "publicKeyRawB64": _b64url_encode(pub_x963),
+                "signatureB64": _b64url_encode(sig_raw),
+                "timestamp": hw_ts,
+                "challengeID": hw_challenge["challengeID"],
+                "nonce": hw_challenge["nonce"],
+                "username": "Apple 硬件用户",
+                "deviceID": "iphone-16-pro",
+            }
+            code_hw, hw_res = request_json("POST", "/api/v1/auth/apple-device", hw_payload)
             assert code_hw == 200 and hw_res.get("accessToken"), f"Signed hardware login failed: {code_hw} {hw_res}"
+            # 同一挑战/签名重放必须被拒
+            code_hw_replay, hw_replay = request_json("POST", "/api/v1/auth/apple-device", hw_payload)
+            assert code_hw_replay == 401 and hw_replay.get("error", {}).get("code") == "INVALID_CHALLENGE", f"Hardware replay must fail 401 INVALID_CHALLENGE: {code_hw_replay} {hw_replay}"
 
-            # 改密接口必须同时返回 e2eeSalt 与 newE2eeSalt
-            code_pw, pw_res = request_json("POST", "/api/v1/auth/password/change", {"newPassword": "newpassword123"}, headers=bearer)
+            # 改密接口必须校验当前密码（step-up）并返回 e2eeSalt/newE2eeSalt 与轮换后的 apiKey
+            code_pw_missing, pw_missing = request_json("POST", "/api/v1/auth/password/change", {"newPassword": "newpassword123"}, headers=bearer)
+            assert code_pw_missing == 401 and pw_missing.get("error", {}).get("code") == "STEP_UP_REQUIRED", f"Password change without currentPassword must 401 STEP_UP_REQUIRED: {code_pw_missing} {pw_missing}"
+            code_pw, pw_res = request_json(
+                "POST",
+                "/api/v1/auth/password/change",
+                {"currentPassword": "secure-password-123", "newPassword": "newpassword123", "rotateE2EESalt": True},
+                headers=bearer,
+            )
             assert code_pw == 200 and pw_res.get("e2eeSalt") and pw_res.get("newE2eeSalt") == pw_res.get("e2eeSalt")
+            assert pw_res.get("apiKey", "").startswith("lx_live_") and pw_res.get("apiKeyPrefix"), f"Password change must rotate API key: {pw_res}"
+            assert pw_res.get("sessionsRevoked") is True and pw_res.get("rotatedAt")
 
             # 12. L5 运维安全：数据库在线热备快照与恢复演练校验（"不演练的备份等于没有"）
             drill_report = run_backup_and_restore_drill(db_file)

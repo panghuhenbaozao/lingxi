@@ -798,14 +798,14 @@ final class AppState: ObservableObject {
         _ = try? await syncCloudNow()
     }
 
-    func signInWithAppleAccount(identityToken: Data, user: String) async throws {
-        _ = try await CloudBackendClient.shared.signInWithApple(identityToken: identityToken, user: user)
+    func signInWithAppleAccount(identityToken: Data, user: String, nonce: String? = nil) async throws {
+        _ = try await CloudBackendClient.shared.signInWithApple(identityToken: identityToken, user: user, nonce: nonce)
         refreshAll()
         _ = try? await syncCloudNow()
     }
 
     func completeApplePasskeySignIn(callbackURL: URL) async throws {
-        _ = try CloudBackendClient.shared.completeApplePasskeyCallback(url: callbackURL)
+        _ = try await CloudBackendClient.shared.completeApplePasskeyCallback(url: callbackURL)
         refreshAll()
         _ = try? await syncCloudNow()
     }

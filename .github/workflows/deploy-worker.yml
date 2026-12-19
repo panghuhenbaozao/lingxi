@@ -15,10 +15,13 @@
 #   CLOUDFLARE_D1_NAME     （可选，默认 lingxi-cloud-db）生产 D1 名
 #   JWT_SECRET_PROD        生产 JWT_SECRET（256-bit 随机值，≥16 位）
 #   ADMIN_TOKEN_PROD       生产 ADMIN_TOKEN（独立随机值，勿与 JWT_SECRET 复用）
+#   APPLE_CLIENT_ID_PROD   生产 Apple Sign in with Apple 受众（如 com.lingxi.ime，可用逗号分隔多个）；
+#                          必填：缺失时流水线拒绝部署，运行时会以 503 APPLE_CLIENT_ID_NOT_CONFIGURED 拒绝 Apple 登录
 #   ACCESS_TEAM_DOMAIN / ACCESS_AUD（可选）Cloudflare Access 配置，两者必须同时配置；
 #                          只配一个属于 partial 配置，流水线会直接拒绝（fail-closed，禁止静默丢弃）
 # 所需 GitHub Environment Variables（staging）：
 #   STAGING_URL            预发 Worker 地址（如 https://lingxi-cloud-staging.<subdomain>.workers.dev）
+#   APPLE_CLIENT_ID        预发 Apple 登录受众（必填，缺失时 staging 部署直接失败）
 # 说明：切勿把真实令牌写进本文件或提交历史；一律用 GitHub Secrets 注入。
 # Pages 入口代理源码在 CloudflareWorker/pages/_worker.js；任何对 lingxi-ime.pages.dev 的改动
 # 都必须同步部署该代理，否则 App 默认域名可能继续服务旧代码。
@@ -50,6 +53,7 @@ jobs:
     env:
       JWT_SECRET: test-local-jwt-secret-0123456789abcdef
       ADMIN_TOKEN: test-local-admin-token-0123456789
+      APPLE_CLIENT_ID: com.lingxi.ime
       GIT_SHA: testsha123456
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +81,7 @@ jobs:
           npx wrangler dev --local --ip 127.0.0.1 --port 8787 \
             --var "JWT_SECRET:$JWT_SECRET" \
             --var "ADMIN_TOKEN:$ADMIN_TOKEN" \
+            --var "APPLE_CLIENT_ID:$APPLE_CLIENT_ID" \
             --var "GIT_SHA:$GIT_SHA" > /tmp/wrangler-dev.log 2>&1 &
           echo $! > /tmp/wrangler-dev.pid
           for i in $(seq 1 30); do
@@ -121,6 +126,7 @@ jobs:
         run: |
           npx wrangler dev --local --ip 127.0.0.1 --port 8788 \
             --var "JWT_SECRET:$JWT_SECRET" \
+            --var "APPLE_CLIENT_ID:$APPLE_CLIENT_ID" \
             --var "GIT_SHA:$GIT_SHA" > /tmp/wrangler-dev-noadmin.log 2>&1 &
           echo $! > /tmp/wrangler-dev-noadmin.pid
           for i in $(seq 1 30); do
@@ -169,9 +175,14 @@ jobs:
       - name: 校验 staging 前置配置
         env:
           STAGING_URL: ${{ vars.STAGING_URL }}
+          APPLE_CLIENT_ID: ${{ vars.APPLE_CLIENT_ID }}
         run: |
           if [ -z "$STAGING_URL" ]; then
             echo "::error::未配置 staging 环境变量 vars.STAGING_URL（且请确认已在 Cloudflare 创建 lingxi-cloud-db-staging 并在 wrangler.jsonc 填写 database_id）"
+            exit 1
+          fi
+          if [ -z "$APPLE_CLIENT_ID" ]; then
+            echo "::error::未配置 staging 环境变量 vars.APPLE_CLIENT_ID（未配置时 Apple 登录会以 503 APPLE_CLIENT_ID_NOT_CONFIGURED 拒绝）"
             exit 1
           fi
 
@@ -180,9 +191,10 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          APPLE_CLIENT_ID: ${{ vars.APPLE_CLIENT_ID }}
         run: |
           npx wrangler d1 migrations apply lingxi-cloud-db-staging --remote --env staging --force
-          npx wrangler deploy --env staging --var "GIT_SHA:$GITHUB_SHA"
+          npx wrangler deploy --env staging --var "GIT_SHA:$GITHUB_SHA" --var "APPLE_CLIENT_ID:$APPLE_CLIENT_ID"
 
       - name: staging 冒烟
         working-directory: CloudflareWorker
@@ -246,17 +258,22 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           JWT_SECRET: ${{ secrets.JWT_SECRET_PROD }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN_PROD }}
+          APPLE_CLIENT_ID: ${{ secrets.APPLE_CLIENT_ID_PROD }}
           ACCESS_TEAM_DOMAIN: ${{ secrets.ACCESS_TEAM_DOMAIN }}
           ACCESS_AUD: ${{ secrets.ACCESS_AUD }}
         run: |
           set -euo pipefail
           JWT_SECRET="${JWT_SECRET:-}"
           if [ "${#JWT_SECRET}" -lt 16 ]; then
-            echo "::error::JWT_SECRET_PROD 未配置或长度小于 16 位（5.2.0 会在登录/鉴权返回 503）"
+            echo "::error::JWT_SECRET_PROD 未配置或长度小于 16 位（5.2.0+ 会在登录/鉴权返回 503）"
             exit 1
           fi
           if [ -z "${ADMIN_TOKEN:-}" ]; then
             echo "::error::ADMIN_TOKEN_PROD 未配置"
+            exit 1
+          fi
+          if [ -z "${APPLE_CLIENT_ID:-}" ]; then
+            echo "::error::APPLE_CLIENT_ID_PROD 未配置（缺少时 Apple 登录会以 503 APPLE_CLIENT_ID_NOT_CONFIGURED 拒绝）"
             exit 1
           fi
           # partial ACCESS 配置会让 Access 校验 fail-closed（503 ACCESS_CONFIG_INVALID），
@@ -275,6 +292,7 @@ jobs:
           payload = {
               "JWT_SECRET": os.environ["JWT_SECRET"],
               "ADMIN_TOKEN": os.environ["ADMIN_TOKEN"],
+              "APPLE_CLIENT_ID": os.environ["APPLE_CLIENT_ID"],
           }
           team = os.environ.get("ACCESS_TEAM_DOMAIN", "").strip()
           aud = os.environ.get("ACCESS_AUD", "").strip()

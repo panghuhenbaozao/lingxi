@@ -112,6 +112,7 @@ public enum CloudCredentialStore {
         var apiKey: String?
         var e2eeMasterSecretB64: String?
         var hardwareKeyB64: String?
+        var pendingPasskeyAuth: AuthHardening.PendingPasskeyAuth?
     }
 
     public static func saveSession(_ session: AuthSession?) {
@@ -229,6 +230,43 @@ public enum CloudCredentialStore {
         return nil
     }
 
+    /// 待完成的 Apple 通行密钥登录上下文（state + PKCE verifier + deviceID）：仅本机暂存，
+    /// 成功后立即清除；用于校验 `lingxi://auth-callback` 的 state 并在兑换授权码时提交 codeVerifier。
+    public static func savePendingPasskeyAuth(_ pending: AuthHardening.PendingPasskeyAuth?) {
+        if let pending, let data = try? JSONEncoder().encode(pending) {
+            if writeKeychain(account: "pending_passkey_auth", data: data) {
+                var secrets = loadFallback()
+                if secrets.pendingPasskeyAuth != nil {
+                    secrets.pendingPasskeyAuth = nil
+                    persistFallbackOrCleanup(secrets)
+                }
+                return
+            }
+            var secrets = loadFallback()
+            secrets.pendingPasskeyAuth = pending
+            _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
+        } else {
+            deleteKeychain(account: "pending_passkey_auth")
+            var secrets = loadFallback()
+            if secrets.pendingPasskeyAuth != nil {
+                secrets.pendingPasskeyAuth = nil
+                persistFallbackOrCleanup(secrets)
+            }
+        }
+    }
+
+    public static func loadPendingPasskeyAuth() -> AuthHardening.PendingPasskeyAuth? {
+        if let data = readKeychain(account: "pending_passkey_auth"),
+           let pending = try? JSONDecoder().decode(AuthHardening.PendingPasskeyAuth.self, from: data) {
+            return pending
+        }
+        return loadFallback().pendingPasskeyAuth
+    }
+
+    public static func clearPendingPasskeyAuth() {
+        savePendingPasskeyAuth(nil)
+    }
+
     /// 纯函数：使用 PBKDF2-HMAC-SHA256 (100,000 轮) 从用户密码与账户盐派生 32 字节主密钥材料。
     /// 仅用于兼容既有密码账号：盐由服务端提供且密码在登录时会提交给服务端，因此该路径不能承诺
     /// “服务器看不到密码”；无密码会话应改用本机随机生成的 256 位主密钥（恢复密钥导入/导出）。
@@ -261,10 +299,12 @@ public enum CloudCredentialStore {
         deleteKeychain(account: "auth_session")
         deleteKeychain(account: "customer_api_key")
         deleteKeychain(account: "e2ee_master_secret")
+        deleteKeychain(account: "pending_passkey_auth")
         var secrets = loadFallback()
         secrets.session = nil
         secrets.apiKey = nil
         secrets.e2eeMasterSecretB64 = nil
+        secrets.pendingPasskeyAuth = nil
         persistFallbackOrCleanup(secrets)
     }
 
@@ -273,7 +313,7 @@ public enum CloudCredentialStore {
     }
 
     private static func persistFallbackOrCleanup(_ secrets: FallbackSecrets) {
-        if secrets.session == nil && secrets.apiKey == nil && secrets.e2eeMasterSecretB64 == nil && secrets.hardwareKeyB64 == nil {
+        if secrets.session == nil && secrets.apiKey == nil && secrets.e2eeMasterSecretB64 == nil && secrets.hardwareKeyB64 == nil && secrets.pendingPasskeyAuth == nil {
             try? FileManager.default.removeItem(at: AppGroup.fileURL(fallbackFileName))
         } else {
             _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)

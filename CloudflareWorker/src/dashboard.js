@@ -889,7 +889,14 @@ async function webLogin() {
 }
 
 function webLogout() {
+  // 先通知服务端吊销当前会话（尽力而为；离线或旧后端失败不阻断本地退出）。
+  const prevToken = MY_TOKEN;
   MY_TOKEN = ''; safeStorage.remove('lx_cf_token');
+  if (prevToken) {
+    try {
+      api('POST', '/api/v1/auth/logout', {}, prevToken).catch(() => {});
+    } catch (_) { /* 忽略 */ }
+  }
   document.getElementById('auth-forms').style.display = 'block';
   document.getElementById('me-panel').style.display = 'none';
   document.getElementById('me-badge').textContent = '未登录';

@@ -225,14 +225,46 @@ CREATE TABLE IF NOT EXISTS passkey_credentials (
     user_id             TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     public_key_spki_b64 TEXT NOT NULL,      -- SPKI DER 的 Base64URL 编码，仅公钥，不含任何私钥材料
     label               TEXT NOT NULL DEFAULT '',
+    sign_count          INTEGER NOT NULL DEFAULT 0, -- WebAuthn 签名计数器（防克隆验证器）
     created_at          INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS passkey_challenges (
-    id          TEXT PRIMARY KEY,
-    challenge   TEXT NOT NULL,
-    expires_at  INTEGER NOT NULL           -- 5 分钟内有效，一次性消费后立即删除
+    id              TEXT PRIMARY KEY,
+    challenge       TEXT NOT NULL,
+    expires_at      INTEGER NOT NULL,       -- 5 分钟内有效，一次性消费后立即删除
+    mode            TEXT NOT NULL DEFAULT 'login', -- register | login
+    state           TEXT NOT NULL DEFAULT '',      -- App 生成的 OAuth state，回调/换码必须一致
+    code_challenge  TEXT NOT NULL DEFAULT '',      -- PKCE S256 code_challenge (base64url SHA-256)
+    device_id       TEXT NOT NULL DEFAULT ''       -- 绑定的设备标识
 );
+
+-- 12.5 一次性短期授权码（WebAuthn 回调只携带 authCode，App 通过 PKCE + state + deviceID 换取会话）
+CREATE TABLE IF NOT EXISTS auth_codes (
+    code_hash       TEXT PRIMARY KEY,       -- SHA-256(authCode) 十六进制
+    user_id         TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    code_challenge  TEXT NOT NULL,
+    device_id       TEXT NOT NULL,
+    mode            TEXT NOT NULL,          -- register | login
+    expires_at      INTEGER NOT NULL,
+    used            INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_codes_expires ON auth_codes(expires_at);
+
+-- 12.6 Apple Face ID 硬件密钥一次性挑战（防重放；签名覆盖 challenge nonce 与时间戳）
+CREATE TABLE IF NOT EXISTS device_challenges (
+    id          TEXT PRIMARY KEY,
+    hardware_id TEXT NOT NULL,
+    nonce       TEXT NOT NULL UNIQUE,
+    expires_at  INTEGER NOT NULL,
+    used        INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_challenges_expires ON device_challenges(expires_at);
 
 -- 13. M4 词库社区 TSV 词包订阅仓库（持久化存储，避免服务重启丢失社区贡献词包）
 CREATE TABLE IF NOT EXISTS community_lexicons (

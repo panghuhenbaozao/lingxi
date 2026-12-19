@@ -37,6 +37,7 @@
 - **云同步**：`LXE2`，客户端持有的 256 位同步主密钥（随机生成或经用户导入的恢复密钥；兼容旧密码账号的 PBKDF2 派生）+ HKDF-SHA256 + AES-256-GCM；缺少主密钥时 fail closed、拒绝上传。`LXE1` 不再用于写入，仅在显式历史迁移时只读解密并重封装为 `LXE2`。服务器只存密文，但仍可见命名空间、键名、Lamport 时钟、设备标识与时间戳等元数据。
 - **跨屏接力**：`LXRL2:`，高熵 32 字节通道密钥（`LXR2.<显示码>.<密钥>` 配对令牌）+ HKDF-SHA256 + AES-256-GCM + AAD（频道、消息 ID、发送设备、过期时间）；所有接口要求 `X-Relay-Channel-Secret` 或 `Authorization: Bearer` 高熵密钥，6 位显示码不再作为密钥或 bearer；服务端不存明文、不存 `pair_code`、不提取验证码，过期行在访问与定时任务中物理删除。
 - **输入侧隐私门控**：密码框与无痕模式禁止采集 AI 草稿、翻译原文、撤销缓冲与习惯计数；关闭打字统计后不再记录会话习惯事件/画像。
+- **身份认证与会话**（5.3.0）：访问令牌绑定服务端 `auth_sessions.token_id`（`sid`），改密、登出（`POST /api/v1/auth/logout`）、登出全部设备（`logout-all`）或刷新令牌后旧访问令牌立即 401；改密须验证当前密码（step-up），并轮换 API Key、吊销全部会话。Apple 通行密钥（WebAuthn）要求 UP+UV、绑定 `mode`/`state`/PKCE/设备并校验 `signCount`；`lingxi://auth-callback` 只携带 2 分钟一次性授权码与 `state`，由 App 通过 `/api/v1/auth/passkey/exchange` 校验 issuer/audience/nonce/账号状态后换取会话，不再接受内嵌令牌的 `payload`。Face ID 硬件密钥登录须先获取 2 分钟一次性挑战，签名覆盖 `lingxi-apple-device.v1|<hardwareID>|<nonce>|<timestamp>`；重放失败。Sign in with Apple 强制 `APPLE_CLIENT_ID` 与 nonce 绑定。
 - **本地保险箱**：`LXV1` + Keychain 随机密钥；机密类型禁止进入 AI 提示词。
 - **文件保护**：App Group 文件使用 `FileProtectionType.completeUntilFirstUserAuthentication`。
 
@@ -64,6 +65,7 @@
 5. 位置：定位、地址解析与周边地标查询由 Apple 系统服务（CoreLocation / CLGeocoder / MapKit）处理；结果只保存在本机，不写入灵犀账号。AI 地理上下文默认关闭；开启后仅在用户主动调用 AI 时附加城市/区县、附近地标词与时段到该次请求并发往所配置的服务商（不附加精确经纬度）。
 6. 语音识别：Apple `SFSpeechRecognizer` 支持本机离线识别时强制 on-device。隐私护盾开启且设备未下载离线语音模型时，不发起 Apple 在线语音识别（云端音频兜底仍需逐次确认）；护盾关闭且无离线模型时，可能由 Apple 在线语音识别处理音频，界面会提示。
 7. 外部深链：`lingxi://voice-translate?autostart=1`、`lingxi://screenshot-ai?auto=1`、`lingxi://screenshot-ai?deleteId=...`、`lingxi://voice-warmup` 必须先在 App 内二次确认（展示动作、内容与 AI 接收方）；参数不合法直接拒绝，不启动录音、不读取剪贴板图片分析、不删除相册截屏、不预热麦克风。
+8. 登录回调：`lingxi://auth-callback` 只接受 `code` + `state` 两个参数且必须匹配本机待完成登录状态；任何 `payload` 令牌回调、重复/未知参数、过期或异地 state 均在本地拒绝，不改变当前会话；`code` 为 2 分钟一次性、绑定设备与 PKCE，重放或伪造一律 401。
 
 ## 6. 不做什么
 

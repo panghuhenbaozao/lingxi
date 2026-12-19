@@ -855,3 +855,48 @@ test("CSP：每次请求生成不同 nonce，避免 nonce 被复用/缓存", asy
   assert.notEqual(extractCspNonce(first.csp), extractCspNonce(second.csp), "nonce 必须按请求重新生成");
   assert.notEqual(first.body, second.body);
 });
+
+test("Web 控制台退出登录：先 POST /api/v1/auth/logout 吊销服务端会话，再清理本地令牌与 UI（后端失败不阻断退出）", async () => {
+  const html = await renderDashboard();
+  const storage = createStorage({ seed: { lx_cf_token: "lxt.web-session" } });
+  const routes = [
+    OPEN_ROUTE,
+    {
+      match: (url, method) => method === "GET" && url.startsWith("/api/v1/me"),
+      respond: () => stubResponse(200, { user: { username: "web用户" }, syncRecords: [], devices: [] })
+    },
+    {
+      match: (url, method) => method === "POST" && url.startsWith("/api/v1/auth/logout"),
+      respond: () => stubResponse(200, { ok: true, revokedSessions: 1 })
+    }
+  ];
+  const { document, calls } = await runDashboard({ html, storage, routes, promptImpl: () => null });
+  await waitFor(() => document.byId.get("me-badge").textContent.includes("已登录"), { label: "登录态渲染" });
+
+  document.dispatch("click", makeEvent(findByAction(document, "webLogout")));
+  await waitFor(() => calls.some((c) => c.method === "POST" && c.url.startsWith("/api/v1/auth/logout")), { label: "logout 请求" });
+  const logoutCall = calls.find((c) => c.method === "POST" && c.url.startsWith("/api/v1/auth/logout"));
+  assert.equal(logoutCall.headers.Authorization, "Bearer lxt.web-session", "logout 必须携带当前 Bearer 令牌");
+  assert.equal(document.byId.get("me-badge").textContent, "未登录");
+  assert.ok(!storage.map.has("lx_cf_token"), "本地令牌必须被清除");
+
+  // 后端 logout 失败（离线/旧后端）时仍必须完成本地退出
+  const storage2 = createStorage({ seed: { lx_cf_token: "lxt.web-session-2" } });
+  const routes2 = [
+    OPEN_ROUTE,
+    {
+      match: (url, method) => method === "GET" && url.startsWith("/api/v1/me"),
+      respond: () => stubResponse(200, { user: { username: "web用户" }, syncRecords: [], devices: [] })
+    },
+    {
+      match: (url, method) => method === "POST" && url.startsWith("/api/v1/auth/logout"),
+      respond: () => stubResponse(500, { error: { code: "INTERNAL_ERROR", message: "boom" } })
+    }
+  ];
+  const run2 = await runDashboard({ html, storage: storage2, routes: routes2, promptImpl: () => null });
+  await waitFor(() => run2.document.byId.get("me-badge").textContent.includes("已登录"), { label: "第二次登录态渲染" });
+  run2.document.dispatch("click", makeEvent(findByAction(run2.document, "webLogout")));
+  await waitFor(() => run2.calls.some((c) => c.method === "POST" && c.url.startsWith("/api/v1/auth/logout")), { label: "logout 请求（失败路径）" });
+  assert.equal(run2.document.byId.get("me-badge").textContent, "未登录");
+  assert.ok(!storage2.map.has("lx_cf_token"), "后端失败时本地令牌仍必须清除");
+});

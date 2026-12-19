@@ -217,7 +217,7 @@ test("端到端 overview：Access 开启时，合法管理员 + 合法断言 →
   assert.equal(resp.status, 200, "Access + ADMIN_TOKEN 齐备时应返回 200");
   const body = await resp.json();
   assert.equal(body.stats.status, "ok");
-  assert.equal(body.version, "5.2.0");
+  assert.equal(body.version, "5.3.0");
   assert.equal(body.communityPacks.length, 3, "内置词包应被列出");
   assert.equal(body.consentSummary.total, 0, "consent 只返回聚合计数");
   assert.ok(resp.headers.get("X-Request-Id"), "安全响应头 X-Request-Id 应存在");

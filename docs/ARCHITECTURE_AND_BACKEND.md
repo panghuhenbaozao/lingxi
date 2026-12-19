@@ -61,13 +61,14 @@
 - **L2 密钥学**：
   - 客户端使用 100,000 轮 `PBKDF2-HMAC-SHA256` 从密码和账户盐派生本地主密钥材料，再以 `HKDF-SHA256` 派生同步专用密钥；密码不上传；
   - [SyncCrypto.swift](file:///D:/Lingxi/Shared/Services/SyncCrypto.swift) 同时支持 `ChaCha20-Poly1305` (`sealChaChaPoly` / `openChaChaPoly`) 与 `AES-256-GCM`；
-  - 支持 `POST /api/v1/auth/password/change`（携带 `rotateE2EESalt: true`）进行密码变更、盐值轮换与端侧全量重加密事务。
+  - 支持 `POST /api/v1/auth/password/change`（必须携带 `currentPassword` 做 step-up，可选 `rotateE2EESalt: true`）进行密码变更、API Key 轮换、会话吊销、盐值轮换与端侧全量重加密事务。
 - **L3 传输**：
   - `SyncCrypto.signRequest` 生成 `HMAC-SHA256(body‖ts‖nonce)` 请求签名（`X-Lingxi-Timestamp` / `X-Lingxi-Nonce` / `X-Lingxi-Signature`），服务端强制校验 5 分钟防重放窗口。
 - **L4 服务端**：
   - `user_id` 一律取自鉴权 Token，跨租户访问直接拦截 (`403 Forbidden`)；
   - 三维滑动窗口限流（`user_id` + `IP` + `api_client`：登录 5 次/分、上报 60 次/时）；
-  - B 端企业走独立 `lxb_live_...` Service Key + Scope 白名单，所有画像查询写入 `b2b_audit_logs` 保留 180 天。
+  - B 端企业走独立 `lxb_live_...` Service Key + Scope 白名单，所有画像查询写入 `b2b_audit_logs` 保留 180 天；
+  - 认证加固（5.3.0）：访问令牌绑定 `auth_sessions.token_id`（`sid`），受保护请求校验会话存在；`/api/v1/auth/logout` 与 `/logout-all` 立即吊销；Apple 通行密钥挑战绑定 `mode`/`state`/PKCE/设备并校验 UP+UV 与 `signCount`，回调只携带 2 分钟一次性 `authCode`，由 `/api/v1/auth/passkey/exchange` 换取会话（`auth_codes` 表）；Face ID 硬件密钥登录使用 `device_challenges` 一次性随机挑战（`lingxi-apple-device.v1|<hardwareID>|<nonce>|<timestamp>`，120 秒 TTL、±300 秒时间窗）；Sign in with Apple 强制 `APPLE_CLIENT_ID` 与 nonce 绑定。Worker 与 Python 参考后端保持同一契约。
 - **L5 供应链与自检**：
   - `python Server/lingxi_server.py --self-test` 自动化覆盖全部 8 大架构章节端到端回归测试。
 
@@ -79,7 +80,7 @@
 |---|---|---|
 | 1 | `users` | 用户主表：`id`, `apple_sub`, `email`, `kdf_salt`, `kdf_params`, `plan`, `analytics_opt_in`, `opt_in_at`, `api_key_hash`, `e2ee_salt` |
 | 2 | `devices` | 设备表：`id, user_id, name, platform, app_ver, last_seen` |
-| 3 | `auth_sessions` | 多设备会话刷新令牌表：`token_id, user_id, device_id, refresh_token_hash, expires_at` |
+| 3 | `auth_sessions` | 多设备会话刷新令牌表：`token_id, user_id, device_id, refresh_token_hash, expires_at`（访问令牌 `sid` 指向 `token_id`；吊销即删除该行） |
 | 4 | `sync_records` (`sync_items`) | E2EE 内容加密同步表：主键 `(user_id, namespace, record_key)`，存 `ciphertext_b64, nonce, lamport_ts, device_id, tombstone`（服务端仍可见上述元数据） |
 | 5 | `sync_state` | 每设备增量同步水位线：主键 `(user_id, device_id)`，存 `last_seen_lamport` |
 | 6 | `consent_records` | PIPL/GDPR 不可变授权审计流水：`id, user_id, scope, granted, at, ip, policy_version` |
@@ -88,3 +89,4 @@
 | 9 | `user_typing_profiles` (`typing_profiles`) | 实时物化打字画像表：`avg_cpm, hourly_rhythm_json, confusion_matrix_json, lexicon_domain_json, habit_tags_json, tuning_recommendations_json` |
 | 10 | `api_clients` & `b2b_audit_logs` | B 端企业客户凭证 (`lxb_live_...`, `scopes`, `rate_limit`) 与 180 天不可变查询审计日志 |
 | 11 | `clipboard_relays_v2` | 高熵通道密钥鉴权 + 强制 `LXRL2` 密文的跨设备剪贴板接力表：`channel_id, item_id, ciphertext, sender_device, created_at, expires_at`；不存 `pair_code`/明文/验证码 |
+| 12 | `auth_codes` / `device_challenges` | 5.3.0 认证加固：`auth_codes(code_hash, user_id, state, code_challenge, device_id, mode, expires_at, used, created_at)` 存一次性 PKCE 授权码哈希；`device_challenges(id, hardware_id, nonce, expires_at, used, created_at)` 存 Face ID 硬件密钥一次性挑战；`passkey_credentials.sign_count` 与 `passkey_challenges.mode/state/code_challenge/device_id` 由迁移 `0003_auth_hardening.sql` 添加 |

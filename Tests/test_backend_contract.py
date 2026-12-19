@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -46,6 +47,16 @@ class BackendContractTests(unittest.TestCase):
         self._prev_admin = os.environ.get("LINGXI_ADMIN_TOKEN")
         os.environ.pop("LINGXI_ADMIN_TOKEN", None)
 
+        # Apple 登录相关环境变量由具体用例显式设置/清理，避免宿主机环境污染。
+        self._prev_apple_env = {
+            key: os.environ.get(key) for key in ("LINGXI_APPLE_CLIENT_ID", "APPLE_CLIENT_ID", "LINGXI_APPLE_JWKS_JSON")
+        }
+        for key in self._prev_apple_env:
+            os.environ.pop(key, None)
+        # 每个用例使用独立的模拟来源 IP（由 run_id 派生两个八位组）：Worker dev 进程在用例间共享内存
+        # 限流桶，按 IP 隔离可避免不同用例互相触发 429；Python 参考实现忽略该头（使用真实 client_address）。
+        self._client_ip = f"198.51.{int(self._run_id[:2], 16)}.{int(self._run_id[2:4], 16) % 250 + 1}"
+
     def _require_local_server(self):
         if self.server is None:
             self.skipTest("Python reference server not running in LINGXI_TEST_BASE_URL mode")
@@ -59,9 +70,14 @@ class BackendContractTests(unittest.TestCase):
             os.environ.pop("LINGXI_ADMIN_TOKEN", None)
         else:
             os.environ["LINGXI_ADMIN_TOKEN"] = self._prev_admin
+        for key, value in self._prev_apple_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
     def request_json(self, method: str, path: str, payload=None, headers=None):
-        req_headers = {"Content-Type": "application/json"}
+        req_headers = {"Content-Type": "application/json", "CF-Connecting-IP": self._client_ip}
         if headers:
             req_headers.update(headers)
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -438,6 +454,10 @@ class BackendContractTests(unittest.TestCase):
             "/api/v1/sustainability/status",
             "/api/v1/community/packs",
             "/api/v1/auth/apple-device",
+            "/api/v1/auth/apple-device/challenge",
+            "/api/v1/auth/passkey/exchange",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/logout-all",
             "/api/v1/auth/password/change",
             "/api/v1/relay/clipboard",
             "/api/v1/relay/stream",
@@ -446,6 +466,20 @@ class BackendContractTests(unittest.TestCase):
             self.assertIn(route, worker_src, f"Worker missing route {route}")
 
         server_src = (SERVER_DIR / "lingxi_server.py").read_text(encoding="utf-8")
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            for token in (
+                "STEP_UP_REQUIRED",
+                "INVALID_CHALLENGE",
+                "AUTH_CODE_INVALID",
+                "APPLE_CLIENT_ID_NOT_CONFIGURED",
+                "lingxi-apple-device.v1|",
+                "lingxi://auth-callback?code=",
+                "callbackPayload",
+            ):
+                if token == "callbackPayload":
+                    self.assertNotIn(token, src, f"{label} must not return base64 session callbackPayload")
+                else:
+                    self.assertIn(token, src, f"{label} missing auth hardening token {token}")
         for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
             self.assertIn("clipboard_relays_v2", src, f"{label} must use ciphertext-only clipboard_relays_v2")
             self.assertIn("LXRL2:", src, f"{label} must enforce LXRL2 ciphertext prefix")
@@ -501,6 +535,8 @@ class BackendContractTests(unittest.TestCase):
         self.assertTrue(migration_path.exists(), "CloudflareWorker/migrations/0001_initial_schema.sql must exist")
         relay_migration = migration_dir / "0002_relay_e2ee.sql"
         self.assertTrue(relay_migration.exists(), "CloudflareWorker/migrations/0002_relay_e2ee.sql must exist")
+        auth_migration = migration_dir / "0003_auth_hardening.sql"
+        self.assertTrue(auth_migration.exists(), "CloudflareWorker/migrations/0003_auth_hardening.sql must exist")
 
         conn = sqlite3.connect(":memory:")
         try:
@@ -512,16 +548,48 @@ class BackendContractTests(unittest.TestCase):
             }
             applied = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
             relay_columns = [row[1] for row in conn.execute("PRAGMA table_info(clipboard_relays_v2)").fetchall()]
+            auth_code_columns = [row[1] for row in conn.execute("PRAGMA table_info(auth_codes)").fetchall()]
+            device_challenge_columns = [row[1] for row in conn.execute("PRAGMA table_info(device_challenges)").fetchall()]
+            passkey_challenge_columns = [row[1] for row in conn.execute("PRAGMA table_info(passkey_challenges)").fetchall()]
+            passkey_credential_columns = [row[1] for row in conn.execute("PRAGMA table_info(passkey_credentials)").fetchall()]
+            auth_indexes = {row[1] for row in conn.execute("PRAGMA index_list(auth_codes)").fetchall()}
+            challenge_indexes = {row[1] for row in conn.execute("PRAGMA index_list(device_challenges)").fetchall()}
         finally:
             conn.close()
 
         self.assertIn((1, "0001_initial_schema"), applied)
         self.assertIn((2, "0002_relay_e2ee"), applied)
+        self.assertIn((3, "0003_auth_hardening"), applied)
         self.assertIn("clipboard_relays_v2", tables)
         self.assertNotIn("clipboard_relays", tables, "legacy plaintext relay table must be dropped by migration 0002")
         self.assertEqual(relay_columns, ["id", "channel_id", "item_id", "ciphertext", "sender_device", "created_at", "expires_at"])
         for forbidden in ("pair_code", "content_text", "extracted_code", "category"):
             self.assertNotIn(forbidden, relay_columns)
+        self.assertIn("auth_codes", tables)
+        self.assertIn("device_challenges", tables)
+        self.assertEqual(
+            auth_code_columns,
+            ["code_hash", "user_id", "state", "code_challenge", "device_id", "mode", "expires_at", "used", "created_at"],
+        )
+        self.assertEqual(device_challenge_columns, ["id", "hardware_id", "nonce", "expires_at", "used", "created_at"])
+        for col in ("mode", "state", "code_challenge", "device_id"):
+            self.assertIn(col, passkey_challenge_columns, f"passkey_challenges missing {col}")
+        self.assertIn("sign_count", passkey_credential_columns, "passkey_credentials missing sign_count")
+        self.assertTrue(any("expires" in name for name in auth_indexes), f"auth_codes missing expires_at index: {auth_indexes}")
+        self.assertTrue(any("expires" in name for name in challenge_indexes), f"device_challenges missing expires_at index: {challenge_indexes}")
+
+        # Server/schema.sql fresh schema must expose the same tables/columns for existing SQLite deployments.
+        fresh = sqlite3.connect(":memory:")
+        try:
+            fresh.executescript((SERVER_DIR / "schema.sql").read_text(encoding="utf-8"))
+            fresh_tables = {row[0] for row in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            fresh_pc = {row[1] for row in fresh.execute("PRAGMA table_info(passkey_challenges)").fetchall()}
+            fresh_cred = {row[1] for row in fresh.execute("PRAGMA table_info(passkey_credentials)").fetchall()}
+        finally:
+            fresh.close()
+        self.assertTrue({"auth_codes", "device_challenges"} <= fresh_tables)
+        self.assertTrue({"mode", "state", "code_challenge", "device_id"} <= fresh_pc)
+        self.assertIn("sign_count", fresh_cred)
         worker_src = WORKER_PATH.read_text(encoding="utf-8")
         referenced_tables = set(re.findall(r"\b(?:FROM|INTO|UPDATE|TABLE IF NOT EXISTS)\s+([a-z_][a-z0-9_]*)", worker_src))
         self.assertTrue(referenced_tables, "Expected worker.js to reference D1 tables")
@@ -532,7 +600,7 @@ class BackendContractTests(unittest.TestCase):
             self.assertIn(token, worker_src)
 
     def _raw_request(self, method: str, path: str, body_bytes=None, headers=None):
-        req_headers = {"Content-Type": "application/json"}
+        req_headers = {"Content-Type": "application/json", "CF-Connecting-IP": self._client_ip}
         if headers:
             req_headers.update(headers)
         req = urllib.request.Request(self.base_url + path, data=body_bytes, headers=req_headers, method=method)
@@ -638,10 +706,13 @@ class BackendContractTests(unittest.TestCase):
         try:
             now = int(time.time())
             base_hdr = {"alg": "RS256", "kid": "apple-test-kid-1"}
+            raw_nonce = "nonce-" + uuid.uuid4().hex
+            nonce_hash = hashlib.sha256(raw_nonce.encode("utf-8")).hexdigest()
             valid_claims = {
                 "iss": "https://appleid.apple.com",
                 "sub": "verified-apple-sub-001",
                 "aud": "com.lingxi.ime",
+                "nonce": nonce_hash,
                 "iat": now,
                 "exp": now + 600,
             }
@@ -651,13 +722,30 @@ class BackendContractTests(unittest.TestCase):
             tampered_jwt = f"{parts[0]}.{parts[1]}.{tampered_sig}"
             wrong_iss_jwt = sign_rs256_jwt(base_hdr, {**valid_claims, "iss": "https://evil.example"})
             expired_jwt = sign_rs256_jwt(base_hdr, {**valid_claims, "exp": now - 3600})
+            wrong_aud_jwt = sign_rs256_jwt(base_hdr, {**valid_claims, "aud": "com.evil.other"})
+
+            # APPLE_CLIENT_ID / LINGXI_APPLE_CLIENT_ID 未配置必须 fail-closed 503，绝不跳过 aud 校验
+            # （仅 Python 参考实现可在测试进程内动态切换环境变量；远端 Worker 的 APPLE_CLIENT_ID 由外部进程提供）
+            if self.server is not None:
+                os.environ.pop("LINGXI_APPLE_CLIENT_ID", None)
+                os.environ.pop("APPLE_CLIENT_ID", None)
+                code_unset, resp_unset = self.request_json(
+                    "POST", "/api/v1/auth/apple", {"identityToken": valid_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce}
+                )
+                self.assertEqual(code_unset, 503, f"Unconfigured Apple client id must fail closed 503: {code_unset} {resp_unset}")
+                self.assertEqual(resp_unset.get("error", {}).get("code"), "APPLE_CLIENT_ID_NOT_CONFIGURED")
+                os.environ["LINGXI_APPLE_CLIENT_ID"] = "com.lingxi.ime,com.lingxi.ime.staging"
+                os.environ.pop("APPLE_CLIENT_ID", None)
 
             for label, body in [
-                ("raw_user_without_token", {"user": "victim-apple-sub"}),
-                ("tampered_signature", {"identityToken": tampered_jwt, "user": "verified-apple-sub-001"}),
-                ("wrong_issuer", {"identityToken": wrong_iss_jwt, "user": "verified-apple-sub-001"}),
-                ("expired_token", {"identityToken": expired_jwt, "user": "verified-apple-sub-001"}),
-                ("mismatched_claimed_user", {"identityToken": valid_jwt, "user": "attacker-sub"}),
+                ("raw_user_without_token", {"user": "victim-apple-sub", "nonce": raw_nonce}),
+                ("missing_nonce", {"identityToken": valid_jwt, "user": "verified-apple-sub-001"}),
+                ("wrong_nonce", {"identityToken": valid_jwt, "user": "verified-apple-sub-001", "nonce": "attacker-nonce"}),
+                ("tampered_signature", {"identityToken": tampered_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce}),
+                ("wrong_issuer", {"identityToken": wrong_iss_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce}),
+                ("expired_token", {"identityToken": expired_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce}),
+                ("wrong_audience", {"identityToken": wrong_aud_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce}),
+                ("mismatched_claimed_user", {"identityToken": valid_jwt, "user": "attacker-sub", "nonce": raw_nonce}),
             ]:
                 code, resp = self.request_json("POST", "/api/v1/auth/apple", body)
                 self.assertEqual(code, 401, f"{label} expected 401, got {code}: {resp}")
@@ -666,16 +754,25 @@ class BackendContractTests(unittest.TestCase):
             code_raw, res_raw = self.request_json(
                 "POST",
                 "/api/v1/auth/apple",
-                {"identityToken": valid_jwt, "user": "verified-apple-sub-001"},
+                {"identityToken": valid_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce},
             )
             self.assertEqual(code_raw, 200, f"Valid RS256 JWT failed: {code_raw} {res_raw}")
             self.assertTrue(res_raw.get("accessToken"))
+
+            # nonce claim 为十六进制时大小写不敏感
+            upper_nonce_jwt = sign_rs256_jwt(base_hdr, {**valid_claims, "nonce": nonce_hash.upper()})
+            code_upper, res_upper = self.request_json(
+                "POST",
+                "/api/v1/auth/apple",
+                {"identityToken": upper_nonce_jwt, "user": "verified-apple-sub-001", "nonce": raw_nonce},
+            )
+            self.assertEqual(code_upper, 200, f"Uppercase hex nonce claim must be accepted: {code_upper} {res_upper}")
 
             wrapped_b64 = base64.b64encode(valid_jwt.encode("utf-8")).decode("ascii")
             code_b64, res_b64 = self.request_json(
                 "POST",
                 "/api/v1/auth/apple",
-                {"identityToken": wrapped_b64, "user": "verified-apple-sub-001"},
+                {"identityToken": wrapped_b64, "user": "verified-apple-sub-001", "nonce": raw_nonce},
             )
             self.assertEqual(code_b64, 200, f"Base64-wrapped RS256 JWT failed: {code_b64} {res_b64}")
             self.assertEqual(res_b64.get("userID"), res_raw.get("userID"))
@@ -685,124 +782,522 @@ class BackendContractTests(unittest.TestCase):
             else:
                 os.environ["LINGXI_APPLE_JWKS_JSON"] = prev_jwks
 
-    def test_passkey_prevents_credential_hijack_and_enforces_webauthn_checks(self):
-        self._require_local_server()
-        priv_d = 0x519B423D715F8B581F4FA8EE59F4771A5B44C8130B4E3EACCA54A56DDA72B464
+    # ---------------------------------------------------------------- WebAuthn / P-256 helpers
+
+    @staticmethod
+    def _b64u(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    @staticmethod
+    def _der_int(val: int) -> bytes:
+        raw = val.to_bytes((val.bit_length() + 7) // 8 or 1, "big")
+        if raw[0] & 0x80:
+            raw = b"\x00" + raw
+        return b"\x02" + bytes([len(raw)]) + raw
+
+    @staticmethod
+    def _p256_spki(priv_d: int):
         pub_pt = lingxi_server._p256_scalar_mult(priv_d, lingxi_server._P256_G)
         assert pub_pt is not None
-        spki_prefix = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
-        pub_spki = spki_prefix + b"\x04" + pub_pt[0].to_bytes(32, "big") + pub_pt[1].to_bytes(32, "big")
-        pub_spki_b64 = lingxi_server._b64url_encode(pub_spki)
-        cred_id = "cred-wave5-unique-id"
+        raw = b"\x04" + pub_pt[0].to_bytes(32, "big") + pub_pt[1].to_bytes(32, "big")
+        prefix = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+        return prefix + raw, raw
 
-        c_ch1, ch1 = self.request_json("POST", "/api/v1/auth/passkey/challenge", {})
-        self.assertEqual(c_ch1, 200)
+    def _passkey_origin_and_rp(self):
+        parsed = urllib.parse.urlparse(self.base_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        rp_id = (parsed.hostname or "127.0.0.1").lower()
+        return origin, hashlib.sha256(rp_id.encode("utf-8")).digest()
+
+    @staticmethod
+    def _webauthn_client_data(kind: str, challenge: str, origin: str) -> bytes:
+        return json.dumps(
+            {"type": kind, "challenge": challenge, "origin": origin}, separators=(",", ":")
+        ).encode("utf-8")
+
+    @staticmethod
+    def _webauthn_auth_data(rp_hash: bytes, flags: int, sign_count: int) -> bytes:
+        return rp_hash + bytes([flags]) + int(sign_count).to_bytes(4, "big")
+
+    @staticmethod
+    def _sign_ecdsa_p256(priv_d: int, digest_bytes: bytes, k_seed: int = 1) -> bytes:
+        z = int.from_bytes(digest_bytes, "big") % lingxi_server._P256_N
+        k = (0xA2B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F708192A3B4C5D6E7F8091 + k_seed) % lingxi_server._P256_N
+        k_pt = lingxi_server._p256_scalar_mult(k, lingxi_server._P256_G)
+        assert k_pt is not None
+        r = k_pt[0] % lingxi_server._P256_N
+        s = (pow(k, lingxi_server._P256_N - 2, lingxi_server._P256_N) * (z + r * priv_d)) % lingxi_server._P256_N
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+    def _sign_webauthn_assertion(self, priv_d: int, auth_data: bytes, client_data: bytes, k_seed: int = 1) -> bytes:
+        signed_digest = hashlib.sha256(auth_data + hashlib.sha256(client_data).digest()).digest()
+        raw = self._sign_ecdsa_p256(priv_d, signed_digest, k_seed)
+        # DER 编码同时被 Worker (derToP1363) 与 Python 参考实现接受
+        r_der = self._der_int(int.from_bytes(raw[:32], "big"))
+        s_der = self._der_int(int.from_bytes(raw[32:], "big"))
+        return b"\x30" + bytes([len(r_der) + len(s_der)]) + r_der + s_der
+
+    @staticmethod
+    def _me_user_id(me_body: dict):
+        # Worker 返回嵌套 user.userID，Python 参考实现返回顶层 userID
+        return (me_body.get("user") or {}).get("userID") or me_body.get("userID")
+
+    def _passkey_challenge(self, mode: str, state: str, code_challenge: str, device_id: str):
+        return self.request_json(
+            "POST",
+            "/api/v1/auth/passkey/challenge",
+            {"mode": mode, "state": state, "codeChallenge": code_challenge, "deviceID": device_id},
+        )
+
+    def _new_passkey_ctx(self, device_id: str = "ios-passkey"):
+        state = self._b64u(os.urandom(32))
+        verifier = self._b64u(os.urandom(32))
+        code_challenge = self._b64u(hashlib.sha256(verifier.encode("ascii")).digest())
+        return {"state": state, "verifier": verifier, "code_challenge": code_challenge, "device_id": device_id}
+
+    def test_passkey_challenge_binding_and_register_exchange_issue_pkce_bound_session(self):
+        priv_d = 0x519B423D715F8B581F4FA8EE59F4771A5B44C8130B4E3EACCA54A56DDA72B464
+        spki, _ = self._p256_spki(priv_d)
+        spki_b64 = self._b64u(spki)
+        cred_id = f"cred-{self._run_id}-reg"
+
+        # challenge 必须严格校验 mode / state / codeChallenge / deviceID
+        for bad in (
+            {"mode": "signup", "state": "a" * 43, "codeChallenge": "b" * 43, "deviceID": "ios-passkey"},
+            {"mode": "register", "state": "short", "codeChallenge": "b" * 43, "deviceID": "ios-passkey"},
+            {"mode": "register", "state": "a" * 43, "codeChallenge": "short", "deviceID": "ios-passkey"},
+            {"mode": "register", "state": "a" * 43, "codeChallenge": "b" * 43, "deviceID": "bad device!"},
+            {"mode": "register", "state": "a" * 43, "codeChallenge": "b" * 43, "deviceID": "x" * 65},
+            {},
+        ):
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/passkey/challenge", bad)
+            self.assertEqual(c_bad, 400, f"invalid challenge body must be 400: {bad} -> {c_bad} {bad_resp}")
+
+        ctx = self._new_passkey_ctx()
+        c_ch, ch = self._passkey_challenge("register", ctx["state"], ctx["code_challenge"], ctx["device_id"])
+        self.assertEqual(c_ch, 200, f"passkey challenge failed: {c_ch} {ch}")
+        self.assertEqual(ch.get("expiresIn"), 300)
+        self.assertTrue(ch.get("challengeID") and ch.get("challenge") and ch.get("userHandle"))
+        origin, rp_hash = self._passkey_origin_and_rp()
+        client_data = self._webauthn_client_data("webauthn.create", ch["challenge"], origin)
+        auth_data = self._webauthn_auth_data(rp_hash, 0x45, 1)
         c_reg, reg = self.request_json(
             "POST",
             "/api/v1/auth/passkey/register",
             {
-                "challengeID": ch1["challengeID"],
+                "challengeID": ch["challengeID"],
                 "credentialID": cred_id,
-                "publicKeySPKI": pub_spki_b64,
+                "publicKeySPKI": spki_b64,
                 "username": "PasskeyOwner",
+                "deviceID": ctx["device_id"],
+                "state": ctx["state"],
+                "clientDataJSON": self._b64u(client_data),
+                "authenticatorData": self._b64u(auth_data),
             },
         )
         self.assertEqual(c_reg, 201, f"Passkey register failed: {c_reg} {reg}")
+        self.assertEqual(set(reg.keys()), {"authCode", "state", "expiresIn"})
+        self.assertEqual(reg["state"], ctx["state"])
+        self.assertEqual(reg["expiresIn"], 120)
+        self.assertRegex(reg["authCode"], r"^[A-Za-z0-9_-]{43}$")
+        for forbidden in ("accessToken", "refreshToken", "apiKey", "callbackPayload", "e2eeSalt"):
+            self.assertNotIn(forbidden, reg, f"register must only return authCode, leaked {forbidden}")
 
-        # Duplicate credentialID must return 409 CREDENTIAL_EXISTS instead of overwriting existing user
-        _, ch_dup = self.request_json("POST", "/api/v1/auth/passkey/challenge", {})
-        c_dup, dup_resp = self.request_json(
-            "POST",
-            "/api/v1/auth/passkey/register",
-            {
-                "challengeID": ch_dup["challengeID"],
-                "credentialID": cred_id,
-                "publicKeySPKI": pub_spki_b64,
-                "username": "Attacker",
-            },
-        )
-        self.assertEqual(c_dup, 409)
-        self.assertEqual(dup_resp.get("error", {}).get("code"), "CREDENTIAL_EXISTS")
+        # exchange 必须同时校验 code / state / deviceID / PKCE codeVerifier
+        base_exchange = {
+            "code": reg["authCode"],
+            "state": ctx["state"],
+            "deviceID": ctx["device_id"],
+            "codeVerifier": ctx["verifier"],
+        }
+        bad_exchanges = [
+            ("wrong_state", {**base_exchange, "state": self._b64u(os.urandom(32))}),
+            ("wrong_device", {**base_exchange, "deviceID": "other-device"}),
+            ("wrong_verifier", {**base_exchange, "codeVerifier": self._b64u(os.urandom(32))}),
+            ("forged_code", {**base_exchange, "code": self._b64u(os.urandom(32))}),
+            ("missing_code", {k: v for k, v in base_exchange.items() if k != "code"}),
+        ]
+        for label, body in bad_exchanges:
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/passkey/exchange", body)
+            self.assertEqual(c_bad, 401, f"{label} expected 401, got {c_bad}: {bad_resp}")
+            self.assertEqual(bad_resp.get("error", {}).get("code"), "AUTH_CODE_INVALID", label)
 
-        def der_int(val: int) -> bytes:
-            raw = val.to_bytes((val.bit_length() + 7) // 8 or 1, "big")
-            if raw[0] & 0x80:
-                raw = b"\x00" + raw
-            return b"\x02" + bytes([len(raw)]) + raw
+        c_ex, session = self.request_json("POST", "/api/v1/auth/passkey/exchange", base_exchange)
+        self.assertEqual(c_ex, 200, f"Valid exchange failed: {c_ex} {session}")
+        for key in ("accessToken", "refreshToken", "userID", "e2eeSalt", "apiKeyPrefix"):
+            self.assertIn(key, session, f"exchange session missing {key}")
+        self.assertEqual(session.get("issuer"), "lingxi-cloud")
+        self.assertEqual(session.get("audience"), "lingxi-ios-app")
+        self.assertEqual(session.get("nonce"), ctx["state"])
+        self.assertEqual(session.get("accountStatus"), "active")
+        self.assertNotIn("apiKey", session, "exchange must not hand out the raw API key")
+        self.assertNotIn("callbackPayload", session)
 
-        def sign_assertion(challenge_str: str, cd_type: str, cd_origin: str, rp_id_hash: bytes, flags_byte: int):
-            client_data = json.dumps(
-                {"type": cd_type, "challenge": challenge_str, "origin": cd_origin},
-                separators=(",", ":"),
-            ).encode("utf-8")
-            auth_data = rp_id_hash + bytes([flags_byte]) + (1).to_bytes(4, "big")
-            signed_digest = hashlib.sha256(auth_data + hashlib.sha256(client_data).digest()).digest()
-            z = int.from_bytes(signed_digest, "big") % lingxi_server._P256_N
-            k_nonce = 0xA2B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F708192A3B4C5D6E7F8091 % lingxi_server._P256_N
-            k_pt = lingxi_server._p256_scalar_mult(k_nonce, lingxi_server._P256_G)
-            assert k_pt is not None
-            r = k_pt[0] % lingxi_server._P256_N
-            s = (pow(k_nonce, lingxi_server._P256_N - 2, lingxi_server._P256_N) * (z + r * priv_d)) % lingxi_server._P256_N
-            r_der = der_int(r)
-            s_der = der_int(s)
-            sig_der = b"\x30" + bytes([len(r_der) + len(s_der)]) + r_der + s_der
+        # 授权码一次性：重放必须失败
+        c_replay, replay_resp = self.request_json("POST", "/api/v1/auth/passkey/exchange", base_exchange)
+        self.assertEqual(c_replay, 401, f"Replayed auth code must be 401: {c_replay} {replay_resp}")
+        self.assertEqual(replay_resp.get("error", {}).get("code"), "AUTH_CODE_INVALID")
+
+        bearer = {"Authorization": f"Bearer {session['accessToken']}"}
+        c_me, me = self.request_json("GET", "/api/v1/me", headers=bearer)
+        self.assertEqual(c_me, 200, f"Exchanged session bearer failed: {c_me} {me}")
+        self.assertEqual(self._me_user_id(me), session.get("userID"))
+
+    def test_passkey_register_rejects_bad_assertions_duplicate_and_expired_code(self):
+        priv_d = 0x519B423D715F8B581F4FA8EE59F4771A5B44C8130B4E3EACCA54A56DDA72B464
+        spki, _ = self._p256_spki(priv_d)
+        spki_b64 = self._b64u(spki)
+        cred_id = f"cred-{self._run_id}-val"
+        origin, rp_hash = self._passkey_origin_and_rp()
+        ctx = self._new_passkey_ctx()
+
+        def fresh_challenge(mode="register"):
+            c, ch = self._passkey_challenge(mode, ctx["state"], ctx["code_challenge"], ctx["device_id"])
+            self.assertEqual(c, 200, f"challenge failed: {c} {ch}")
+            return ch
+
+        def reg_body(ch, *, cd_type="webauthn.create", cd_origin=None, rp=None, flags=0x45, sign_count=1, st=None, dev=None):
+            cd = self._webauthn_client_data(cd_type, ch["challenge"], cd_origin or origin)
+            ad = self._webauthn_auth_data(rp if rp is not None else rp_hash, flags, sign_count)
             return {
+                "challengeID": ch["challengeID"],
                 "credentialID": cred_id,
-                "clientDataJSON": lingxi_server._b64url_encode(client_data),
-                "authenticatorData": lingxi_server._b64url_encode(auth_data),
-                "signature": lingxi_server._b64url_encode(sig_der),
+                "publicKeySPKI": spki_b64,
+                "username": "PasskeyOwner",
+                "deviceID": ctx["device_id"] if dev is None else dev,
+                "state": ctx["state"] if st is None else st,
+                "clientDataJSON": self._b64u(cd),
+                "authenticatorData": self._b64u(ad),
             }
 
-        valid_rp_hash = hashlib.sha256(b"127.0.0.1").digest()
-        valid_origin = f"http://127.0.0.1:{self.port}"
         bad_cases = [
-            ("wrong_type", "webauthn.create", valid_origin, valid_rp_hash, 0x01),
-            ("wrong_origin", "webauthn.get", "https://evil.example", valid_rp_hash, 0x01),
-            ("wrong_rpid_hash", "webauthn.get", valid_origin, b"\xaa" * 32, 0x01),
-            ("missing_up_bit", "webauthn.get", valid_origin, valid_rp_hash, 0x00),
+            ("wrong_type", dict(cd_type="webauthn.get")),
+            ("wrong_origin", dict(cd_origin="https://evil.example")),
+            ("wrong_rpid_hash", dict(rp=b"\xaa" * 32)),
+            ("missing_uv_bit", dict(flags=0x41)),
+            ("missing_up_bit", dict(flags=0x04)),
+            ("wrong_state", dict(st=self._b64u(os.urandom(32)))),
+            ("wrong_device", dict(dev="other-device")),
         ]
-        for label, cd_type, cd_origin, rp_hash, flags in bad_cases:
-            _, ch = self.request_json("POST", "/api/v1/auth/passkey/challenge", {})
-            payload = sign_assertion(ch["challenge"], cd_type, cd_origin, rp_hash, flags)
-            payload["challengeID"] = ch["challengeID"]
-            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", payload)
+        for label, overrides in bad_cases:
+            ch = fresh_challenge()
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/passkey/register", reg_body(ch, **overrides))
             self.assertEqual(c_bad, 401, f"{label} expected 401, got {c_bad}: {bad_resp}")
             self.assertEqual(bad_resp.get("error", {}).get("code"), "INVALID_WEBAUTHN_ASSERTION", label)
 
-        _, ch_ok = self.request_json("POST", "/api/v1/auth/passkey/challenge", {})
-        ok_payload = sign_assertion(ch_ok["challenge"], "webauthn.get", valid_origin, valid_rp_hash, 0x01)
-        ok_payload["challengeID"] = ch_ok["challengeID"]
-        c_ok, ok_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", ok_payload)
-        self.assertEqual(c_ok, 200, f"Valid WebAuthn assertion failed: {c_ok} {ok_resp}")
-        self.assertEqual(ok_resp.get("userID"), reg.get("userID"))
+        # 挑战绑定 mode：login 挑战不能用于 register
+        c_ch, ch_login = self._passkey_challenge("login", ctx["state"], ctx["code_challenge"], ctx["device_id"])
+        self.assertEqual(c_ch, 200, ch_login)
+        c_mode, mode_resp = self.request_json("POST", "/api/v1/auth/passkey/register", reg_body(ch_login))
+        self.assertEqual(c_mode, 400, f"register with login-mode challenge must be 400: {c_mode} {mode_resp}")
+        self.assertEqual(mode_resp.get("error", {}).get("code"), "EXPIRED_CHALLENGE")
 
-    def test_password_change_revokes_refresh_tokens_and_batch_caps_enforced(self):
+        ch_ok = fresh_challenge()
+        c_ok, reg = self.request_json("POST", "/api/v1/auth/passkey/register", reg_body(ch_ok, sign_count=7))
+        self.assertEqual(c_ok, 201, f"Valid passkey register failed: {c_ok} {reg}")
+
+        # 重复 credentialID 必须 409 CREDENTIAL_EXISTS，不能覆盖已有账号
+        ch_dup = fresh_challenge()
+        c_dup, dup_resp = self.request_json("POST", "/api/v1/auth/passkey/register", reg_body(ch_dup, sign_count=8))
+        self.assertEqual(c_dup, 409, f"Duplicate credential must be 409: {c_dup} {dup_resp}")
+        self.assertEqual(dup_resp.get("error", {}).get("code"), "CREDENTIAL_EXISTS")
+
+        # 过期授权码必须 401 AUTH_CODE_INVALID（仅本地 Python 可直接改库；远端模式跳过）
+        if self.server is not None:
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                db.execute(
+                    "UPDATE auth_codes SET expires_at = ? WHERE code_hash = ?",
+                    (int(time.time()) - 5, hashlib.sha256(reg["authCode"].encode("utf-8")).hexdigest()),
+                )
+                db.commit()
+            finally:
+                db.close()
+            c_exp, exp_resp = self.request_json(
+                "POST",
+                "/api/v1/auth/passkey/exchange",
+                {
+                    "code": reg["authCode"],
+                    "state": ctx["state"],
+                    "deviceID": ctx["device_id"],
+                    "codeVerifier": ctx["verifier"],
+                },
+            )
+            self.assertEqual(c_exp, 401, f"Expired auth code must be 401: {c_exp} {exp_resp}")
+            self.assertEqual(exp_resp.get("error", {}).get("code"), "AUTH_CODE_INVALID")
+
+    def test_passkey_verify_enforces_uv_rpid_origin_signcount_and_exchange(self):
+        priv_d = 0x519B423D715F8B581F4FA8EE59F4771A5B44C8130B4E3EACCA54A56DDA72B464
+        spki, _ = self._p256_spki(priv_d)
+        spki_b64 = self._b64u(spki)
+        cred_id = f"cred-{self._run_id}-verify"
+        origin, rp_hash = self._passkey_origin_and_rp()
+        ctx = self._new_passkey_ctx()
+
+        # 注册时 signCount=5，随后换出注册会话
+        c_ch, ch = self._passkey_challenge("register", ctx["state"], ctx["code_challenge"], ctx["device_id"])
+        self.assertEqual(c_ch, 200, ch)
+        cd = self._webauthn_client_data("webauthn.create", ch["challenge"], origin)
+        ad = self._webauthn_auth_data(rp_hash, 0x45, 5)
+        c_reg, reg = self.request_json(
+            "POST",
+            "/api/v1/auth/passkey/register",
+            {
+                "challengeID": ch["challengeID"],
+                "credentialID": cred_id,
+                "publicKeySPKI": spki_b64,
+                "username": "VerifyOwner",
+                "deviceID": ctx["device_id"],
+                "state": ctx["state"],
+                "clientDataJSON": self._b64u(cd),
+                "authenticatorData": self._b64u(ad),
+            },
+        )
+        self.assertEqual(c_reg, 201, f"register failed: {c_reg} {reg}")
+        c_ex_reg, reg_session = self.request_json(
+            "POST",
+            "/api/v1/auth/passkey/exchange",
+            {"code": reg["authCode"], "state": ctx["state"], "deviceID": ctx["device_id"], "codeVerifier": ctx["verifier"]},
+        )
+        self.assertEqual(c_ex_reg, 200, f"register exchange failed: {c_ex_reg} {reg_session}")
+
+        def login_challenge():
+            c, ch_resp = self._passkey_challenge("login", ctx["state"], ctx["code_challenge"], ctx["device_id"])
+            self.assertEqual(c, 200, f"login challenge failed: {c} {ch_resp}")
+            return ch_resp
+
+        def verify_payload(ch_resp, *, cd_type="webauthn.get", cd_origin=None, rp=None, flags=0x05, sign_count=6, st=None, dev=None, k_seed=1):
+            client_data = self._webauthn_client_data(cd_type, ch_resp["challenge"], cd_origin or origin)
+            auth_data = self._webauthn_auth_data(rp if rp is not None else rp_hash, flags, sign_count)
+            sig = self._sign_webauthn_assertion(priv_d, auth_data, client_data, k_seed)
+            return {
+                "challengeID": ch_resp["challengeID"],
+                "credentialID": cred_id,
+                "clientDataJSON": self._b64u(client_data),
+                "authenticatorData": self._b64u(auth_data),
+                "signature": self._b64u(sig),
+                "deviceID": ctx["device_id"] if dev is None else dev,
+                "state": ctx["state"] if st is None else st,
+            }
+
+        bad_cases = [
+            ("wrong_type", dict(cd_type="webauthn.create")),
+            ("wrong_origin", dict(cd_origin="https://evil.example")),
+            ("wrong_rpid_hash", dict(rp=b"\xaa" * 32)),
+            ("missing_up_bit", dict(flags=0x04)),
+            ("missing_uv_bit", dict(flags=0x01)),
+            ("wrong_state", dict(st=self._b64u(os.urandom(32)))),
+            ("wrong_device", dict(dev="other-device")),
+        ]
+        for label, overrides in bad_cases:
+            ch_bad = login_challenge()
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", verify_payload(ch_bad, **overrides))
+            self.assertEqual(c_bad, 401, f"{label} expected 401, got {c_bad}: {bad_resp}")
+            self.assertEqual(bad_resp.get("error", {}).get("code"), "INVALID_WEBAUTHN_ASSERTION", label)
+
+        # 已存 signCount=5：相同或更小都视为疑似克隆验证器
+        for label, sc in (("signcount_same", 5), ("signcount_lower", 4)):
+            ch_sc = login_challenge()
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", verify_payload(ch_sc, sign_count=sc))
+            self.assertEqual(c_bad, 401, f"{label} expected 401, got {c_bad}: {bad_resp}")
+            self.assertEqual(bad_resp.get("error", {}).get("code"), "INVALID_WEBAUTHN_ASSERTION", label)
+
+        # signCount 递增被接受：仅返回 authCode，exchange 后得到同一用户的新会话
+        ch_ok = login_challenge()
+        c_ok, ok_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", verify_payload(ch_ok, sign_count=6))
+        self.assertEqual(c_ok, 200, f"Valid WebAuthn assertion failed: {c_ok} {ok_resp}")
+        self.assertEqual(set(ok_resp.keys()), {"authCode", "state", "expiresIn"})
+        self.assertEqual(ok_resp["state"], ctx["state"])
+        for forbidden in ("accessToken", "refreshToken", "apiKey", "callbackPayload"):
+            self.assertNotIn(forbidden, ok_resp)
+        c_ex, login_session = self.request_json(
+            "POST",
+            "/api/v1/auth/passkey/exchange",
+            {"code": ok_resp["authCode"], "state": ctx["state"], "deviceID": ctx["device_id"], "codeVerifier": ctx["verifier"]},
+        )
+        self.assertEqual(c_ex, 200, f"verify exchange failed: {c_ex} {login_session}")
+        self.assertEqual(login_session.get("userID"), reg_session.get("userID"))
+        self.assertEqual(login_session.get("issuer"), "lingxi-cloud")
+        self.assertEqual(login_session.get("audience"), "lingxi-ios-app")
+        self.assertEqual(login_session.get("nonce"), ctx["state"])
+        self.assertEqual(login_session.get("accountStatus"), "active")
+
+        # 已更新为 6：再次提交 6 仍被拒，7 通过
+        ch_same = login_challenge()
+        c_same, same_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", verify_payload(ch_same, sign_count=6))
+        self.assertEqual(c_same, 401, f"Repeated signCount must be 401: {c_same} {same_resp}")
+        self.assertEqual(same_resp.get("error", {}).get("code"), "INVALID_WEBAUTHN_ASSERTION")
+        ch_next = login_challenge()
+        c_next, next_resp = self.request_json("POST", "/api/v1/auth/passkey/verify", verify_payload(ch_next, sign_count=7, k_seed=2))
+        self.assertEqual(c_next, 200, f"Increasing signCount must be accepted: {c_next} {next_resp}")
+
+    def test_apple_device_challenge_response_prevents_replay(self):
+        priv_d = 0x1A2B3C4D5E6F77889900AABBCCDDEEFF112233445566778899AABBCCDDEEFF01
+        _, raw_pub = self._p256_spki(priv_d)
+        hw_id = hashlib.sha256(raw_pub).hexdigest()[:32]
+        pub_b64 = self._b64u(raw_pub)
+
+        def new_challenge(hw=hw_id):
+            c, ch = self.request_json("POST", "/api/v1/auth/apple-device/challenge", {"hardwareID": hw})
+            self.assertEqual(c, 200, f"hardware challenge failed: {c} {ch}")
+            self.assertEqual(set(ch.keys()), {"challengeID", "nonce", "expiresAt", "serverTime"})
+            self.assertRegex(ch["nonce"], r"^[A-Za-z0-9_-]{43}$")
+            return ch
+
+        def hw_payload(ch, *, hw=hw_id, nonce=None, ts=None, sig=None, k_seed=3):
+            ts_val = int(time.time()) if ts is None else ts
+            nonce_val = ch["nonce"] if nonce is None else nonce
+            msg = f"lingxi-apple-device.v1|{hw}|{nonce_val}|{ts_val}"
+            sig_val = sig if sig is not None else self._sign_ecdsa_p256(
+                priv_d, hashlib.sha256(msg.encode("utf-8")).digest(), k_seed
+            )
+            return {
+                "hardwareID": hw,
+                "publicKeyRawB64": pub_b64,
+                "signatureB64": self._b64u(sig_val),
+                "timestamp": ts_val,
+                "challengeID": ch["challengeID"],
+                "nonce": nonce_val,
+                "username": "Apple 硬件用户",
+                "deviceID": "iphone-16-pro",
+            }
+
+        # hardwareID 格式非法 -> 400；缺少挑战字段/公钥 -> 400
+        c_fmt, _ = self.request_json("POST", "/api/v1/auth/apple-device/challenge", {"hardwareID": "hw_test_0123456789abcdef"})
+        self.assertEqual(c_fmt, 400)
+        c_old, _ = self.request_json("POST", "/api/v1/auth/apple-device", {"hardwareID": hw_id, "username": "伪造用户"})
+        self.assertEqual(c_old, 400, f"Unsigned hardware login must return 400, got {c_old}")
+
+        # 正常流程：取 challenge -> 签 "lingxi-apple-device.v1|<hw>|<nonce>|<ts>" -> 200
+        ch = new_challenge()
+        payload = hw_payload(ch)
+        c_ok, hw_res = self.request_json("POST", "/api/v1/auth/apple-device", payload)
+        self.assertEqual(c_ok, 200, f"Signed hardware login failed: {c_ok} {hw_res}")
+        self.assertTrue(hw_res.get("accessToken"))
+
+        # 同一挑战/签名重放必须 401 INVALID_CHALLENGE
+        c_replay, replay_resp = self.request_json("POST", "/api/v1/auth/apple-device", payload)
+        self.assertEqual(c_replay, 401, f"Hardware replay must fail 401: {c_replay} {replay_resp}")
+        self.assertEqual(replay_resp.get("error", {}).get("code"), "INVALID_CHALLENGE")
+
+        # bad nonce / bad challengeID / hardware mismatch / stale timestamp -> 401 INVALID_CHALLENGE
+        ch = new_challenge()
+        for label, mutate in (
+            ("bad_nonce", lambda p: {**p, "nonce": self._b64u(os.urandom(32))}),
+            ("bad_challenge_id", lambda p: {**p, "challengeID": str(uuid.uuid4())}),
+            ("stale_timestamp", lambda p: {**p, "timestamp": int(time.time()) - 600}),
+            ("hardware_mismatch", lambda p: {**p, "hardwareID": "0" * 32}),
+        ):
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/apple-device", mutate(hw_payload(ch)))
+            self.assertEqual(c_bad, 401, f"{label} expected 401, got {c_bad}: {bad_resp}")
+            self.assertEqual(bad_resp.get("error", {}).get("code"), "INVALID_CHALLENGE", label)
+
+        # 公钥与 hardwareID 不匹配 -> 401
+        other_priv = 0x2B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F708192A3B4C5D6E7F8091
+        _, other_pub = self._p256_spki(other_priv)
+        ch_mis = new_challenge()
+        p_mis = hw_payload(ch_mis)
+        p_mis["publicKeyRawB64"] = self._b64u(other_pub)
+        other_msg = f"lingxi-apple-device.v1|{hw_id}|{ch_mis['nonce']}|{p_mis['timestamp']}"
+        p_mis["signatureB64"] = self._b64u(
+            self._sign_ecdsa_p256(other_priv, hashlib.sha256(other_msg.encode("utf-8")).digest(), 4)
+        )
+        c_mis, mis_resp = self.request_json("POST", "/api/v1/auth/apple-device", p_mis)
+        self.assertEqual(c_mis, 401, f"hardwareID/pubkey mismatch must be 401: {c_mis} {mis_resp}")
+
+        # 签名错误 -> 401（挑战已消费）
+        ch_badsig = new_challenge()
+        c_bs, bs_resp = self.request_json(
+            "POST", "/api/v1/auth/apple-device", hw_payload(ch_badsig, sig=b"\x00" * 64)
+        )
+        self.assertEqual(c_bs, 401, f"Bad hardware signature must be 401: {c_bs} {bs_resp}")
+
+        # 过期挑战 -> 401 INVALID_CHALLENGE（仅本地 Python 可直接改库；远端模式跳过）
+        if self.server is not None:
+            ch_exp = new_challenge()
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                db.execute(
+                    "UPDATE device_challenges SET expires_at = ? WHERE id = ?",
+                    (int(time.time()) - 5, ch_exp["challengeID"]),
+                )
+                db.commit()
+            finally:
+                db.close()
+            c_exp, exp_resp = self.request_json("POST", "/api/v1/auth/apple-device", hw_payload(ch_exp))
+            self.assertEqual(c_exp, 401, f"Expired hardware challenge must be 401: {c_exp} {exp_resp}")
+            self.assertEqual(exp_resp.get("error", {}).get("code"), "INVALID_CHALLENGE")
+
+    def test_password_change_requires_step_up_rotates_api_key_and_revokes_sessions(self):
         email = f"revoke-{self._run_id}@lingxi.im"
+        old_password = "oldpassword123"
         c_reg, reg = self.request_json(
             "POST",
             "/api/v1/auth/register",
-            {"email": email, "username": f"revoke_user_{self._run_id}", "password": "oldpassword123"},
+            {"email": email, "username": f"revoke_user_{self._run_id}", "password": old_password},
         )
         self.assertEqual(c_reg, 201)
         old_refresh = reg["refreshToken"]
+        old_api_key = reg["apiKey"]
+        old_salt = reg["e2eeSalt"]
         bearer = {"Authorization": f"Bearer {reg['accessToken']}"}
+
+        # 缺少/错误当前密码 -> 401 STEP_UP_REQUIRED
+        for label, payload in (
+            ("missing_step_up", {"newPassword": "newpassword123", "rotateE2EESalt": True}),
+            ("wrong_step_up", {"currentPassword": "not-the-password", "newPassword": "newpassword123", "rotateE2EESalt": True}),
+        ):
+            c_bad, bad_resp = self.request_json("POST", "/api/v1/auth/password/change", payload, headers=bearer)
+            self.assertEqual(c_bad, 401, f"{label} expected 401, got {c_bad}: {bad_resp}")
+            self.assertEqual(bad_resp.get("error", {}).get("code"), "STEP_UP_REQUIRED", label)
+
+        # 弱新密码 -> 400 WEAK_PASSWORD
+        c_weak, weak_resp = self.request_json(
+            "POST",
+            "/api/v1/auth/password/change",
+            {"currentPassword": old_password, "newPassword": "short7!", "rotateE2EESalt": False},
+            headers=bearer,
+        )
+        self.assertEqual(c_weak, 400, f"Weak new password must be 400: {c_weak} {weak_resp}")
+        self.assertEqual(weak_resp.get("error", {}).get("code"), "WEAK_PASSWORD")
 
         c_pw, pw_res = self.request_json(
             "POST",
             "/api/v1/auth/password/change",
-            {"newPassword": "newpassword123", "rotateE2EESalt": True},
+            {"currentPassword": old_password, "newPassword": "newpassword123", "rotateE2EESalt": True},
             headers=bearer,
         )
-        self.assertEqual(c_pw, 200)
+        self.assertEqual(c_pw, 200, f"Password change failed: {c_pw} {pw_res}")
         self.assertTrue(pw_res.get("sessionsRevoked"))
+        self.assertEqual(pw_res.get("e2eeSalt"), pw_res.get("newE2eeSalt"))
+        self.assertTrue(pw_res.get("e2eeSalt"))
+        self.assertNotEqual(pw_res.get("e2eeSalt"), old_salt)
+        self.assertIsInstance(pw_res.get("rotatedAt"), str)
+        new_api_key = pw_res.get("apiKey", "")
+        self.assertTrue(new_api_key.startswith("lx_live_"), f"password change must rotate API key: {pw_res}")
+        self.assertTrue(pw_res.get("apiKeyPrefix"))
+        self.assertNotEqual(new_api_key, old_api_key)
 
+        # 旧 bearer / 旧 refresh / 旧 API key 立即失效
+        c_me_old, _ = self.request_json("GET", "/api/v1/me", headers=bearer)
+        self.assertEqual(c_me_old, 401, "Old bearer must be revoked after password change")
         c_ref, _ = self.request_json("POST", "/api/v1/auth/refresh", {"refreshToken": old_refresh})
         self.assertEqual(c_ref, 401, "Old refresh token must be revoked after password change")
+        c_oldkey, _ = self.request_json("GET", "/api/v1/me", headers={"X-API-Key": old_api_key})
+        self.assertEqual(c_oldkey, 401, "Old API key must be revoked after password change")
 
+        # 新 API key 可用
+        c_newkey, newkey_me = self.request_json("GET", "/api/v1/me", headers={"X-API-Key": new_api_key})
+        self.assertEqual(c_newkey, 200, f"Rotated API key failed: {c_newkey} {newkey_me}")
+        self.assertEqual(self._me_user_id(newkey_me), reg.get("userID"))
+        newkey_prefix = (newkey_me.get("user") or {}).get("apiKeyPrefix") or newkey_me.get("apiKeyPrefix")
+        self.assertEqual(newkey_prefix, pw_res.get("apiKeyPrefix"))
+
+        # 旧密码不能登录，新密码可以
+        c_old_login, _ = self.request_json("POST", "/api/v1/auth/login", {"account": email, "password": old_password})
+        self.assertEqual(c_old_login, 401)
         c_login, login_res = self.request_json(
-            "POST",
-            "/api/v1/auth/login",
-            {"account": email, "password": "newpassword123"},
+            "POST", "/api/v1/auth/login", {"account": email, "password": "newpassword123"}
         )
         self.assertEqual(c_login, 200)
         fresh_bearer = {"Authorization": f"Bearer {login_res['accessToken']}"}
@@ -830,6 +1325,95 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(c_ana, 400)
         self.assertEqual(ana_res.get("error", {}).get("code"), "BATCH_TOO_LARGE")
 
+    def test_password_change_without_salt_rotation_preserves_e2ee_salt(self):
+        email = f"keepsalt-{self._run_id}@lingxi.im"
+        c_reg, reg = self.request_json(
+            "POST",
+            "/api/v1/auth/register",
+            {"email": email, "username": f"keepsalt_user_{self._run_id}", "password": "oldpassword123"},
+        )
+        self.assertEqual(c_reg, 201)
+        old_salt = reg["e2eeSalt"]
+        bearer = {"Authorization": f"Bearer {reg['accessToken']}"}
+        c_pw, pw_res = self.request_json(
+            "POST",
+            "/api/v1/auth/password/change",
+            {"currentPassword": "oldpassword123", "newPassword": "anotherpassword", "rotateE2EESalt": False},
+            headers=bearer,
+        )
+        self.assertEqual(c_pw, 200, f"Password change failed: {c_pw} {pw_res}")
+        self.assertEqual(pw_res.get("e2eeSalt"), old_salt, "rotateE2EESalt=false must preserve existing e2eeSalt")
+        self.assertEqual(pw_res.get("newE2eeSalt"), old_salt)
+        self.assertTrue(pw_res.get("apiKey", "").startswith("lx_live_"))
+        c_login, login_res = self.request_json(
+            "POST", "/api/v1/auth/login", {"account": email, "password": "anotherpassword"}
+        )
+        self.assertEqual(c_login, 200)
+        self.assertEqual(login_res.get("e2eeSalt"), old_salt)
+
+    def test_logout_and_logout_all_revoke_access_and_refresh_sessions(self):
+        email = f"logout-{self._run_id}@lingxi.im"
+        c_reg, reg_a = self.request_json(
+            "POST",
+            "/api/v1/auth/register",
+            {"email": email, "username": f"logout_user_{self._run_id}", "password": "password123", "deviceID": "dev-a"},
+        )
+        self.assertEqual(c_reg, 201)
+        c_login, reg_b = self.request_json(
+            "POST", "/api/v1/auth/login", {"account": email, "password": "password123", "deviceID": "dev-b"}
+        )
+        self.assertEqual(c_login, 200)
+        bearer_a = {"Authorization": f"Bearer {reg_a['accessToken']}"}
+        bearer_b = {"Authorization": f"Bearer {reg_b['accessToken']}"}
+
+        # API-key 认证没有 sid：logout 必须 400 BAD_REQUEST
+        c_apikey, apikey_resp = self.request_json(
+            "POST", "/api/v1/auth/logout", {}, headers={"X-API-Key": reg_a["apiKey"]}
+        )
+        self.assertEqual(c_apikey, 400, f"API-key logout must be 400: {c_apikey} {apikey_resp}")
+        self.assertEqual(apikey_resp.get("error", {}).get("code"), "BAD_REQUEST")
+
+        # logout 只吊销当前会话
+        c_logout, logout_resp = self.request_json("POST", "/api/v1/auth/logout", {}, headers=bearer_a)
+        self.assertEqual(c_logout, 200, f"logout failed: {c_logout} {logout_resp}")
+        self.assertEqual(logout_resp.get("ok"), True)
+        self.assertEqual(logout_resp.get("revokedSessions"), 1)
+        c_me_a, _ = self.request_json("GET", "/api/v1/me", headers=bearer_a)
+        self.assertEqual(c_me_a, 401, "Logged-out bearer must be rejected")
+        c_ref_a, _ = self.request_json("POST", "/api/v1/auth/refresh", {"refreshToken": reg_a["refreshToken"]})
+        self.assertEqual(c_ref_a, 401, "Logged-out refresh token must be rejected")
+        c_me_b, _ = self.request_json("GET", "/api/v1/me", headers=bearer_b)
+        self.assertEqual(c_me_b, 200, "Other device session must remain valid after logout")
+
+        # logout-all 吊销该用户全部设备会话
+        c_all, all_resp = self.request_json("POST", "/api/v1/auth/logout-all", {}, headers=bearer_b)
+        self.assertEqual(c_all, 200, f"logout-all failed: {c_all} {all_resp}")
+        self.assertEqual(all_resp.get("ok"), True)
+        self.assertGreaterEqual(all_resp.get("revokedSessions", 0), 1)
+        c_me_b2, _ = self.request_json("GET", "/api/v1/me", headers=bearer_b)
+        self.assertEqual(c_me_b2, 401, "logout-all must revoke other device bearer")
+        c_ref_b, _ = self.request_json("POST", "/api/v1/auth/refresh", {"refreshToken": reg_b["refreshToken"]})
+        self.assertEqual(c_ref_b, 401, "logout-all must revoke refresh tokens")
+
+    def test_refresh_rotates_session_and_revokes_old_access_token(self):
+        c_reg, reg = self.request_json(
+            "POST",
+            "/api/v1/auth/register",
+            {"email": f"refresh-{self._run_id}@lingxi.im", "username": f"refresh_user_{self._run_id}", "password": "password123"},
+        )
+        self.assertEqual(c_reg, 201)
+        old_bearer = {"Authorization": f"Bearer {reg['accessToken']}"}
+        c_ref, refreshed = self.request_json("POST", "/api/v1/auth/refresh", {"refreshToken": reg["refreshToken"]})
+        self.assertEqual(c_ref, 200, f"refresh failed: {c_ref} {refreshed}")
+        self.assertTrue(refreshed.get("accessToken"))
+        self.assertNotEqual(refreshed.get("accessToken"), reg["accessToken"])
+        c_old, _ = self.request_json("GET", "/api/v1/me", headers=old_bearer)
+        self.assertEqual(c_old, 401, "Old access token must be 401 immediately after refresh rotation")
+        c_new, _ = self.request_json("GET", "/api/v1/me", headers={"Authorization": f"Bearer {refreshed['accessToken']}"})
+        self.assertEqual(c_new, 200)
+        c_replay, _ = self.request_json("POST", "/api/v1/auth/refresh", {"refreshToken": reg["refreshToken"]})
+        self.assertEqual(c_replay, 401, "Old refresh token must be single-use")
+
     def test_random_persisted_jwt_secret_and_xss_csp_worker_hardening(self):
         self._require_local_server()
         handler_db = self.server.RequestHandlerClass.db
@@ -845,6 +1429,23 @@ class BackendContractTests(unittest.TestCase):
                 self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
                 csp = resp.headers.get("Content-Security-Policy") or ""
                 self.assertIn("frame-ancestors 'none'", csp)
+
+        # 通行密钥页：缺少 state/code_challenge 时显示错误且不生成客户端参数；合法参数嵌入页面并只回调 authCode+state
+        with urllib.request.urlopen(self.base_url + "/auth/apple-passkey", timeout=5) as resp:
+            bare_html = resp.read().decode("utf-8")
+        self.assertIn("const CONFIG_OK = false;", bare_html)
+        self.assertNotIn("callbackPayload", bare_html)
+        state_ok = self._b64u(os.urandom(32))
+        cc_ok = self._b64u(os.urandom(32))
+        q = urllib.parse.urlencode({"deviceID": "ios-passkey", "state": state_ok, "code_challenge": cc_ok, "code_challenge_method": "S256"})
+        with urllib.request.urlopen(self.base_url + "/auth/apple-passkey?" + q, timeout=5) as resp:
+            pk_html = resp.read().decode("utf-8")
+        self.assertIn("const CONFIG_OK = true;", pk_html)
+        self.assertIn(state_ok, pk_html)
+        self.assertIn(cc_ok, pk_html)
+        self.assertIn("lingxi://auth-callback?code=", pk_html)
+        self.assertNotIn("callbackPayload", pk_html)
+        self.assertNotIn("payload=", pk_html)
 
         worker_src = WORKER_PATH.read_text(encoding="utf-8")
         for required in (

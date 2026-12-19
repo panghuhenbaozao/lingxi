@@ -21,6 +21,7 @@ struct CloudAccountView: View {
     // 安全与自托管
     @State private var showServerDisclosure: Bool = false
     @State private var showSecuritySheet: Bool = false
+    @State private var currentPasswordForRotation: String = ""
     @State private var newPasswordForRotation: String = ""
     @State private var confirmPasswordForRotation: String = ""
     @State private var isRotatingPassword: Bool = false
@@ -84,6 +85,7 @@ struct CloudAccountView: View {
             AppleStyleSignInSheet()
         }
         .sheet(isPresented: $showSecuritySheet, onDismiss: {
+            currentPasswordForRotation = ""
             newPasswordForRotation = ""
             confirmPasswordForRotation = ""
             rotationError = nil
@@ -888,7 +890,8 @@ struct CloudAccountView: View {
     }
 
     private var canRotatePassword: Bool {
-        newPasswordForRotation.count >= Self.minRotationPasswordLength
+        !currentPasswordForRotation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && newPasswordForRotation.count >= Self.minRotationPasswordLength
             && newPasswordForRotation == confirmPasswordForRotation
             && !isRotatingPassword
     }
@@ -896,6 +899,16 @@ struct CloudAccountView: View {
     private var passwordRotationSheet: some View {
         NavigationStack {
             Form {
+                Section {
+                    SecureField("当前密码", text: $currentPasswordForRotation)
+                        .textContentType(UITextContentType.password)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("验证身份")
+                } footer: {
+                    Text("修改密码前需要验证当前密码；连续输错会被服务端限流。")
+                }
                 Section {
                     SecureField("新密码（至少 \(Self.minRotationPasswordLength) 位）", text: $newPasswordForRotation)
                         .textContentType(UITextContentType.newPassword)
@@ -919,7 +932,7 @@ struct CloudAccountView: View {
                         Text("密码至少 \(Self.minRotationPasswordLength) 位。")
                             .foregroundStyle(Color(Design.Palette.error))
                     } else {
-                        Text("修改后，其他设备上的登录会话会失效，需要用新密码重新登录；使用 API Key 连接的设备需另行重新签发 API Key。密码派生密钥账号会用新密码重新加密云端同步数据；已配置独立恢复密钥的账号继续使用原同步密钥。")
+                        Text("修改后，所有设备上的登录会话都会失效，本机将自动用新密码重新登录；API Key 会同时轮换，使用旧 API Key 连接的设备需改用新密钥。密码派生密钥账号会用新密码重新加密云端同步数据；已配置独立恢复密钥的账号继续使用原同步密钥。")
                     }
                 }
 
@@ -1013,11 +1026,17 @@ struct CloudAccountView: View {
         rotationError = nil
         defer { isRotatingPassword = false }
         do {
-            _ = try await CloudBackendClient.shared.changePasswordAndRotateKey(newPassword: newPasswordForRotation)
+            _ = try await CloudBackendClient.shared.changePasswordAndRotateKey(
+                newPassword: newPasswordForRotation,
+                currentPassword: currentPasswordForRotation
+            )
+            currentPasswordForRotation = ""
+            newPasswordForRotation = ""
+            confirmPasswordForRotation = ""
             appState.refreshAll()
             refreshSyncKeyStatus()
             showSecuritySheet = false
-            statusBanner = "密码已修改，同步数据已重新加密"
+            statusBanner = "密码已修改，API Key 已轮换，同步数据已重新加密"
         } catch {
             rotationError = "修改失败：\(error.localizedDescription)"
         }

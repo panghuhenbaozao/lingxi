@@ -715,11 +715,19 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     }
 
     public func signInWithApple(identityToken: Data, user: String) async throws -> AuthSession {
-        let payload: [String: Any] = [
+        try await signInWithApple(identityToken: identityToken, user: user, nonce: nil)
+    }
+
+    /// Apple 登录（P0-6）：携带原始 nonce（服务端校验 sha256(nonce) 与 identityToken 的 nonce claim 一致）。
+    public func signInWithApple(identityToken: Data, user: String, nonce: String?) async throws -> AuthSession {
+        var payload: [String: Any] = [
             "identityToken": identityToken.base64EncodedString(),
             "user": user,
             "deviceID": SyncInfra.deviceIdentity().deviceID
         ]
+        if let nonce, !nonce.isEmpty {
+            payload["nonce"] = nonce
+        }
         let dict = try await requestJSON(method: "POST", path: "/api/v1/auth/apple", body: payload, requireAuth: false)
         return try persistAuthResponse(dict, isLocalOnly: false)
     }
@@ -768,28 +776,74 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return fresh
     }
 
-    /// 构造带设备标识的 Cloudflare Apple iCloud Passkey 网页认证 URL（供主 App `ASWebAuthenticationSession` 打开）。
+    /// 构造带 PKCE (S256) 与一次性 state 的 Cloudflare Apple iCloud Passkey 网页认证 URL（供主 App `ASWebAuthenticationSession` 打开）。
+    /// 生成并持久化待完成的 state / codeVerifier / deviceID，回调只允许携带短时一次性授权码。
     public func applePasskeyAuthURL() -> URL? {
-        let base = CloudBackendConfig.load().normalizedBaseURL
-        let devID = SyncInfra.deviceIdentity().deviceID
-        var comps = URLComponents(string: base + "/auth/apple-passkey")
-        comps?.queryItems = [URLQueryItem(name: "deviceID", value: devID)]
-        return comps?.url
-    }
-
-    /// 解析 `lingxi://auth-callback?payload=...` 回调并落地真实的 Cloudflare 云端会话。
-    @discardableResult
-    public func completeApplePasskeyCallback(url: URL) throws -> AuthSession {
-        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let payloadStr = comps.queryItems?.first(where: { $0.name == "payload" })?.value,
-              let jsonData = Self.base64URLDecode(payloadStr),
-              let dict = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
-            throw CloudBackendError.badRequest("Apple 通行密钥回调数据无效，请重新验证")
+        let base = (testingConfiguration ?? CloudBackendConfig.load()).normalizedBaseURL
+        guard !base.isEmpty,
+              let baseComps = URLComponents(string: base),
+              let scheme = baseComps.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = baseComps.host, !host.isEmpty,
+              baseComps.query == nil, baseComps.fragment == nil else {
+            return nil
         }
-        return try persistAuthResponse(dict, isLocalOnly: false)
+        let devID = SyncInfra.deviceIdentity().deviceID
+        guard AuthHardening.isValidDeviceID(devID) else { return nil }
+        let state = AuthHardening.makeState()
+        let verifier = AuthHardening.makeCodeVerifier()
+        let challenge = AuthHardening.codeChallenge(for: verifier)
+        var comps = URLComponents(string: base + "/auth/apple-passkey")
+        comps?.queryItems = [
+            URLQueryItem(name: "deviceID", value: devID),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256")
+        ]
+        guard let url = comps?.url else { return nil }
+        let pending = AuthHardening.PendingPasskeyAuth(
+            state: state,
+            codeVerifier: verifier,
+            deviceID: devID,
+            baseURL: base,
+            createdAt: Date()
+        )
+        CloudCredentialStore.savePendingPasskeyAuth(pending)
+        return url
     }
 
-    /// Face ID / 触控 ID 通过后，使用本机持久 P-256 硬件私钥签名直连 Cloudflare `/api/v1/auth/apple-device`。
+    /// 解析 `lingxi://auth-callback?code=...&state=...` 一次性授权码回调并兑换真实云端会话。
+    /// 伪造 payload、参数异常、state 不匹配或 pending 过期均在本地直接拒绝，绝不发起网络请求。
+    @discardableResult
+    public func completeApplePasskeyCallback(url: URL) async throws -> AuthSession {
+        let pending = CloudCredentialStore.loadPendingPasskeyAuth()
+        let callback = try AuthHardening.parsePasskeyCallbackURL(url, pending: pending)
+        guard let pending else {
+            throw CloudBackendError.badRequest("未找到待完成的 Apple 通行密钥登录请求，请重新发起登录")
+        }
+        guard AuthHardening.isValidCodeVerifier(pending.codeVerifier), AuthHardening.isValidDeviceID(pending.deviceID) else {
+            throw CloudBackendError.badRequest("待完成的 Apple 通行密钥登录请求数据无效，请重新发起登录")
+        }
+        let payload: [String: Any] = [
+            "code": callback.code,
+            "state": callback.state,
+            "deviceID": pending.deviceID,
+            "codeVerifier": pending.codeVerifier
+        ]
+        let dict = try await requestJSON(
+            method: "POST",
+            path: "/api/v1/auth/passkey/exchange",
+            body: payload,
+            requireAuth: false,
+            allowRetryOn401: false
+        )
+        try AuthHardening.validateExchangeResponse(dict, pending: pending)
+        let session = try persistAuthResponse(dict, isLocalOnly: false)
+        CloudCredentialStore.clearPendingPasskeyAuth()
+        return session
+    }
+
+    /// Face ID / 触控 ID 通过后：先向 `/api/v1/auth/apple-device/challenge` 申请一次性挑战（含服务端 nonce），
+    /// 再用本机持久 P-256 硬件私钥签名 `lingxi-apple-device.v1|<hardwareID>|<nonce>|<timestamp>` 并提交 `/api/v1/auth/apple-device`。
     @discardableResult
     public func signInWithAppleHardwareKey(
         username: String = "Apple 用户",
@@ -800,24 +854,37 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         // CryptoKit x963Representation 为 65 字节未压缩点 (0x04 || X || Y)，与 WebCrypto ECDSA "raw" 公钥完全同构
         let pubX963 = privKey.publicKey.x963Representation
         let digest = SHA256.hash(data: pubX963)
-        let hardwareID = digest.map { String(format: "%02x", $0) }.joined().prefix(32)
-        let ts = Int(Date().timeIntervalSince1970)
-        let msg = Data("\(hardwareID)|\(ts)".utf8)
-        let sig = try privKey.signature(for: msg)
+        let hardwareID = String(digest.map { String(format: "%02x", $0) }.joined().prefix(32))
         // rawRepresentation 为 64 字节 IEEE P1363 (R || S)，WebCrypto verify 原生支持
         let cleanName = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        var payload: [String: Any] = [
-            "hardwareID": String(hardwareID),
-            "publicKeyRawB64": Self.base64URLEncode(pubX963),
-            "signatureB64": Self.base64URLEncode(sig.rawRepresentation),
-            "timestamp": ts,
-            "username": cleanName.isEmpty ? "Apple 用户" : cleanName,
-            "deviceID": SyncInfra.deviceIdentity().deviceID
-        ]
-        if let email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            payload["email"] = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
+        let deviceID = SyncInfra.deviceIdentity().deviceID
         do {
+            let challenge = try await requestJSON(
+                method: "POST",
+                path: "/api/v1/auth/apple-device/challenge",
+                body: ["hardwareID": hardwareID],
+                requireAuth: false
+            )
+            guard let challengeID = challenge["challengeID"] as? String, !challengeID.isEmpty,
+                  let nonce = challenge["nonce"] as? String, !nonce.isEmpty else {
+                throw CloudBackendError.serverError("服务端未返回有效的硬件登录挑战")
+            }
+            let ts = Int(Date().timeIntervalSince1970)
+            let msg = AuthHardening.hardwareChallengeMessage(hardwareID: hardwareID, nonce: nonce, timestamp: ts)
+            let sig = try privKey.signature(for: msg)
+            var payload: [String: Any] = [
+                "hardwareID": hardwareID,
+                "publicKeyRawB64": Self.base64URLEncode(pubX963),
+                "signatureB64": Self.base64URLEncode(sig.rawRepresentation),
+                "timestamp": ts,
+                "challengeID": challengeID,
+                "nonce": nonce,
+                "username": cleanName.isEmpty ? "Apple 用户" : cleanName,
+                "deviceID": deviceID
+            ]
+            if let email, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                payload["email"] = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
             let dict = try await requestJSON(method: "POST", path: "/api/v1/auth/apple-device", body: payload, requireAuth: false)
             return try persistAuthResponse(dict, isLocalOnly: false)
         } catch let err as CloudBackendError {
@@ -955,7 +1022,34 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return newKey
     }
 
+    /// 登出：若持有真实云端 Bearer 会话，先尽力调用 `/api/v1/auth/logout` 撤销当前 sid 会话（不自动续期/重试），
+    /// 无论网络成败都清理本机凭证与配置；纯本机 `lx_local_` 或未登录态绝不发起任何网络请求。
     public func signOut() async {
+        await revokeCurrentCloudSessionIfNeeded(path: "/api/v1/auth/logout")
+        clearLocalSignOutState()
+    }
+
+    /// 登出全部设备：尽力调用 `/api/v1/auth/logout-all` 撤销账号全部会话后清理本机凭证与配置。
+    public func signOutAllDevices() async {
+        await revokeCurrentCloudSessionIfNeeded(path: "/api/v1/auth/logout-all")
+        clearLocalSignOutState()
+    }
+
+    private func revokeCurrentCloudSessionIfNeeded(path: String) async {
+        guard let session = currentSession,
+              !session.accessToken.isEmpty,
+              !session.accessToken.hasPrefix("lx_local_") else { return }
+        _ = try? await requestJSON(
+            method: "POST",
+            path: path,
+            body: [:],
+            requireAuth: true,
+            allowRetryOn401: false,
+            skipRefresh: true
+        )
+    }
+
+    private func clearLocalSignOutState() {
         CloudCredentialStore.clearAll()
         var cfg = CloudBackendConfig.load()
         cfg.userID = ""
@@ -1586,12 +1680,16 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         try await requestJSON(method: "GET", path: "/api/v1/health", body: nil, requireAuth: false)
     }
 
-    /// 修改账号密码并重新加密同步数据。
+    /// 修改账号密码并重新加密同步数据（P0-6）。
+    /// - 必须验证当前密码；服务端成功后吊销全部会话并轮换 API Key，客户端保存新 API Key 后用新密码重新登录获取新 sid 会话。
     /// - 密码派生账号（兼容既有账号）：轮换服务端 e2eeSalt，用新密码+新盐经 PBKDF2 派生新主密钥并全量重加密。
     /// - 已配置独立随机/导入恢复密钥的账号：请求服务端 `rotateE2EESalt: false` 以保留原盐与原主密钥；
     ///   若自建 Python 后端仍强制换盐（返回的新盐不同），则按换盐处理：先在旧盐下全量拉取合并，
     ///   再切到新盐用同一主密钥全量重加密推送，其他设备需重新登录以获取新盐。
-    public func changePasswordAndRotateKey(newPassword: String) async throws -> String {
+    public func changePasswordAndRotateKey(newPassword: String, currentPassword: String) async throws -> String {
+        guard !currentPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CloudBackendError.badRequest("请输入当前密码以验证身份")
+        }
         guard newPassword.count >= 8 else {
             throw CloudBackendError.badRequest("新密码长度不能少于 8 位")
         }
@@ -1613,13 +1711,40 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         let dict = try await requestJSON(
             method: "POST",
             path: "/api/v1/auth/password/change",
-            body: ["newPassword": newPassword, "rotateE2EESalt": !keepsIndependentKey],
-            requireAuth: true
+            body: [
+                "currentPassword": currentPassword,
+                "newPassword": newPassword,
+                "rotateE2EESalt": !keepsIndependentKey
+            ],
+            requireAuth: true,
+            allowRetryOn401: false
         )
         let newSalt = (dict["newE2eeSalt"] as? String) ?? (dict["e2eeSalt"] as? String) ?? ""
         let reportedSalt = newSalt.isEmpty ? oldSalt : newSalt
+        // 2. 服务端已吊销该账号全部会话并轮换 API Key：先保存新 API Key / 前缀，再用新密码重新登录换取新 sid 会话。
+        if let rawAPIKey = dict["apiKey"] as? String, !rawAPIKey.isEmpty {
+            CloudCredentialStore.saveAPIKey(rawAPIKey)
+        }
+        if let apiKeyPrefix = dict["apiKeyPrefix"] as? String, !apiKeyPrefix.isEmpty {
+            var keyCfg = CloudBackendConfig.load()
+            keyCfg.apiKeyPrefix = apiKeyPrefix
+            keyCfg.save()
+        }
+        let reloginAccount = oldCfg.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? oldCfg.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            : oldCfg.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        var reloginError: Error?
+        if !reloginAccount.isEmpty {
+            do {
+                _ = try await login(account: reloginAccount, password: newPassword, allowOfflineFallback: false)
+            } catch {
+                // 密码已在服务端生效、旧会话已全部吊销：即使重新登录暂时失败（如网络抖动），仍继续完成本地盐与主密钥迁移。
+                reloginError = error
+            }
+        }
         if keepsIndependentKey && reportedSalt == oldSalt {
             // 服务端保留了盐：主密钥与盐均未变化，无需重加密，其他设备无需重新登录。
+            if let reloginError { throw reloginError }
             return newSalt
         }
         if !newSalt.isEmpty {
@@ -1630,10 +1755,13 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 // 仅密码派生账号随密码/盐轮换主密钥；独立恢复密钥账号在强制换盐时保留原主密钥。
                 installPasswordDerivedMasterSecretIfPersisted(password: newPassword, cfg: cfg)
             }
-            // 2. 清空同步账本游标，用当前主密钥（+当前盐）全量重加密推送所有本地+刚拉回的数据
+            // 3. 清空同步账本游标，用当前主密钥（+当前盐）全量重加密推送所有本地+刚拉回的数据
             SyncLedgerStore().save(SyncLedger())
-            _ = try await syncAllImportantDataAndHabits()
+            if reloginError == nil {
+                _ = try await syncAllImportantDataAndHabits()
+            }
         }
+        if let reloginError { throw reloginError }
         return newSalt
     }
 
@@ -1690,14 +1818,15 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         body: [String: Any]?,
         requireAuth: Bool,
         allowRetryOn401: Bool = true,
-        originatedFromSync: Bool = false
+        originatedFromSync: Bool = false,
+        skipRefresh: Bool = false
     ) async throws -> [String: Any] {
         // 同步派生的刷新请求与同步本身共享门禁；显式账号操作保持原行为。
         var requiresSyncPrivacy: Bool {
             originatedFromSync || path.hasPrefix("/api/v1/sync/") || (path == "/api/v1/auth/refresh" && refreshRequiresSyncPrivacy)
         }
         if requiresSyncPrivacy { try enforceSyncPrivacy() }
-        if requireAuth, path != "/api/v1/auth/refresh", let session = currentSession, session.needsRefresh, !session.accessToken.hasPrefix("lx_local_") {
+        if requireAuth, !skipRefresh, path != "/api/v1/auth/refresh", let session = currentSession, session.needsRefresh, !session.accessToken.hasPrefix("lx_local_") {
             _ = try? await refreshSessionIfNeeded(originatedFromSync: requiresSyncPrivacy)
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
         }
@@ -1791,7 +1920,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             return jsonObj
         }
 
-        if httpCode == 401, requireAuth, allowRetryOn401, let session = currentSession, !session.refreshToken.isEmpty, !session.refreshToken.hasPrefix("lx_local_") {
+        if httpCode == 401, requireAuth, allowRetryOn401, !skipRefresh, let session = currentSession, !session.refreshToken.isEmpty, !session.refreshToken.hasPrefix("lx_local_") {
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
             let payload: [String: Any] = ["refreshToken": session.refreshToken]
             if let refreshedDict = try? await requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, allowRetryOn401: false, originatedFromSync: requiresSyncPrivacy),

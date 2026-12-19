@@ -218,7 +218,7 @@ final class V5FeaturePart1Tests: XCTestCase {
         XCTAssertTrue(singleChars.contains(where: { $0.word == "你" }), "点击单个音节应返回对应高频单字")
     }
 
-    func testV5DualThemeContrastAndApplePasskeyCallback() throws {
+    func testV5DualThemeContrastAndApplePasskeyCallback() async throws {
         // 1. 全部 12 套精校主题必须满足 WCAG AA 键帽文字可读对比度 (>= 4.5:1)
         XCTAssertEqual(KeyboardThemePreset.presets.count, 12)
         for preset in KeyboardThemePreset.presets {
@@ -240,7 +240,18 @@ final class V5FeaturePart1Tests: XCTestCase {
         XCTAssertTrue(nightPreset.isDark, "浅色自定义调色绝不能污染深色模式")
         XCTAssertNotEqual(nightPreset.canvasTop.hex.uppercased(), "#E5EEF8")
 
-        // 3. Apple iCloud Passkey 回调 URL 解析校验
+        // 3. P0-7：Apple iCloud Passkey 回调不再接受 payload 令牌；伪造回调必须在本地被拒绝且不改动会话/配置
+        CloudCredentialStore.clearAll()
+        CloudCredentialStore.clearPendingPasskeyAuth()
+        let savedCfg = CloudBackendConfig.load()
+        defer {
+            savedCfg.save()
+            CloudCredentialStore.clearAll()
+        }
+        var sentinelCfg = CloudBackendConfig()
+        sentinelCfg.userID = "sentinel-user-p0-7"
+        sentinelCfg.e2eeSalt = "sentinel-salt-p0-7"
+        sentinelCfg.save()
         let mockAuthObj: [String: Any] = [
             "userID": "apple-passkey-u1",
             "email": "apple_test@icloud.lingxi.ime",
@@ -256,10 +267,32 @@ final class V5FeaturePart1Tests: XCTestCase {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
         let url = try XCTUnwrap(URL(string: "lingxi://auth-callback?payload=\(b64u)"))
-        let session = try CloudBackendClient.shared.completeApplePasskeyCallback(url: url)
-        XCTAssertEqual(session.userID, "apple-passkey-u1")
-        XCTAssertFalse(CloudBackendConfig.load().isLocalOnlyAccount)
-        // 清理测试会话避免污染后续测试
+        // 无 pending 时也必须因 payload 被拒绝（即使伪造 pending 也拒绝，不发起网络请求）。
+        let forgedPending = AuthHardening.PendingPasskeyAuth(
+            state: AuthHardening.makeState(),
+            codeVerifier: AuthHardening.makeCodeVerifier(),
+            deviceID: "ios-test-device",
+            baseURL: CloudBackendConfig.defaultCloudServerURL,
+            createdAt: Date()
+        )
+        XCTAssertThrowsError(try AuthHardening.parsePasskeyCallbackURL(url, pending: forgedPending)) { error in
+            guard let backendError = error as? CloudBackendError, case .badRequest = backendError else {
+                return XCTFail("伪造 payload 回调应被 badRequest 拒绝，实际：\(error)")
+            }
+        }
+        do {
+            _ = try await CloudBackendClient.shared.completeApplePasskeyCallback(url: url)
+            XCTFail("伪造 payload 回调绝不能建立会话")
+        } catch {
+            // 预期：本地拒绝
+        }
+        XCTAssertNil(CloudCredentialStore.loadSession(), "伪造回调不得写入会话")
+        XCTAssertNil(CloudCredentialStore.loadPendingPasskeyAuth())
+        let afterCfg = CloudBackendConfig.load()
+        XCTAssertEqual(afterCfg.userID, "sentinel-user-p0-7", "伪造回调不得改动账号配置")
+        XCTAssertEqual(afterCfg.e2eeSalt, "sentinel-salt-p0-7", "伪造回调不得改动 E2EE 盐")
+        XCTAssertFalse(afterCfg.isLocalOnlyAccount)
+        // 清理测试会话避免污染后续测试（defer 会恢复原配置并清空凭证）
         CloudCredentialStore.clearAll()
     }
 

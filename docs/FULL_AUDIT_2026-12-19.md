@@ -145,7 +145,14 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
   - 默认关闭 AI 地理上下文；首次使用披露接收方、字段、触发时机；
   - 真机抓包覆盖关闭/未授权/普通调用/自动深链四类场景。
 
-### P0-6 Passkey/Apple 回调直接信任 Base64 会话 JSON
+### P0-6 Passkey/Apple 回调直接信任 Base64 会话 JSON（已在源码层修复，2026-12-20）
+
+> **处理状态**：Provider 5.3.0 已在源码层完成，待 staging/生产部署（D1 `0003_auth_hardening.sql`）与真机验证。
+> - 通行密钥：`/api/v1/auth/passkey/challenge` 要求 `mode`/`state`/`codeChallenge`/`deviceID`；register/verify 校验 `clientDataJSON` 的 `type`/`challenge`/`origin`、`rpIdHash`、UP+UV 位与 `signCount` 单调递增；register/verify **不再返回访问令牌**，只返回 2 分钟一次性 `authCode`；网页回调改为 `lingxi://auth-callback?code=...&state=...`。
+> - 新增 `POST /api/v1/auth/passkey/exchange`：校验 `code` 哈希、一次性消费、`state`、`deviceID` 与 PKCE S256 `codeVerifier`，返回 `issuer=lingxi-cloud`、`audience=lingxi-ios-app`、`nonce=state`、`accountStatus=active` 的标准会话。
+> - Swift `AuthHardening`：`lingxi://auth-callback` 严格只接受 `code`+`state`（拒绝 `payload`、未知/重复/空参数、错误 scheme/host/path/fragment、缺失/过期 pending、state 不匹配），并在本地拒绝时不发起任何网络请求；`completeApplePasskeyCallback` 改为 `async` 并校验交换响应绑定字段；`CloudCredentialStore` 暂存 pending state/verifier（成功后清除）。
+> - Sign in with Apple：`APPLE_CLIENT_ID` 缺失时 503 `APPLE_CLIENT_ID_NOT_CONFIGURED`（不再跳过 aud）；必须提供 `nonce` 且 `sha256(nonce)` 与令牌 `nonce` 声明一致；Swift `signInWithApple(identityToken:user:nonce:)` 支持传递 nonce。部署工作流在 staging/production 强制校验 `APPLE_CLIENT_ID`。
+> - 测试：`Tests/test_backend_contract.py` 新增 Apple nonce/aud、passkey 注册/兑换/重放/过期/UV/signCount 用例；`Tests/test_worker_auth_hardening.mjs`（7 项 Node 行为测试）；`Tests/AuthHardeningP0Tests.swift`；旧 `payload` 回调测试改为断言拒绝且不改会话。Worker/Python `python -m unittest Tests.test_backend_contract` 25/25、`python Server/lingxi_server.py --self-test`、`node --test Tests/*.mjs` 60/60、Swift 静态检查 283 文件通过。
 
 - **风险**（确认）：
   - `lingxi://auth-callback?payload=<base64url JSON>` 无 state/nonce/PKCE/来源绑定，客户端解码后直接 `persistAuthResponse`；攻击者可构造自己会话的深链使受害者切换账户，或截获回调 URL 取得令牌；
@@ -156,7 +163,15 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
   - 旧码、重复码、伪造码、跨设备码全部失败；优先 Universal Links/Associated Domains；
   - 测试：手工构造 `lingxi://auth-callback?payload=...` 不会改变已存会话；过期/异地 state 被拒绝。
 
-### P0-7 会话吊销与硬件认证缺少即时重放防护
+### P0-7 会话吊销与硬件认证缺少即时重放防护（已在源码层修复，2026-12-20）
+
+> **处理状态**：与 P0-6 一并在 Worker/Python 5.3.0 与 Swift 客户端修复，待部署与真机验证。
+> - 会话：访问令牌携带 `sid = auth_sessions.token_id`（Worker `lxt` 载荷 `{sub,dev,sid,iat,exp}`；Python HS256 JWT 载荷 `{iss,sub,sid,iat,exp,jti}`）；`resolveAuth`/`authenticate_request` 校验签名、过期、`auth_sessions` 行存在且未过期并匹配 `device_id`，缺失/吊销/不匹配一律 401。新增 `POST /api/v1/auth/logout`（仅吊销当前 sid）与 `POST /api/v1/auth/logout-all`（吊销用户全部会话）；`refresh` 轮换会话并使旧访问令牌立即 401；客户端 `signOut()` 对真实 Bearer 会话尽力调用 logout 后清本地，纯本地/未登录不发起网络请求，并新增 `signOutAllDevices()`。
+> - 硬件密钥：新增 `POST /api/v1/auth/apple-device/challenge` 签发 2 分钟一次性随机 `nonce`（`device_challenges` 表）；`/api/v1/auth/apple-device` 要求 `challengeID`+`nonce`，时间窗 ±300s，原子消费挑战（`UPDATE ... WHERE used=0` 且 `changes===1`），签名消息为 `lingxi-apple-device.v1|<hardwareID>|<nonce>|<timestamp>`，重放/伪造/过期/硬件不匹配返回 401 `INVALID_CHALLENGE`。Swift 先取挑战再签名提交。
+> - 改密：`POST /api/v1/auth/password/change` 必须提供 `currentPassword` 并校验当前哈希（错误/缺失 401 `STEP_UP_REQUIRED`），新密码 ≥8 位，轮换 `api_key_hash/api_key_prefix` 并返回新 `apiKey`/`apiKeyPrefix`，吊销全部会话；`rotateE2EESalt` 仅在显式 true 时换盐（否则保留）。客户端 `changePasswordAndRotateKey(newPassword:currentPassword:)` 保存新 API Key、用新密码重新登录后再做盐/主密钥迁移与全量重加密；`CloudAccountView` 修改密码表单新增“当前密码”并更新说明。
+> - WebAuthn：UP+UV（`flags & 0x04`）、`mode` 绑定、`signCount` 单调递增（0 视为未启用计数）、challenge/state/device 绑定与一次性消费；Worker/Python 行为一致。
+> - Apple：强制 `APPLE_CLIENT_ID`（缺失 503 `APPLE_CLIENT_ID_NOT_CONFIGURED`）与 nonce 绑定；部署工作流要求 `APPLE_CLIENT_ID_PROD` / staging `vars.APPLE_CLIENT_ID`。
+> - 测试：`Tests/test_backend_contract.py` 新增 hardware challenge/replay、password step-up/API key rotation/salt preservation、logout/logout-all、refresh rotation；`Tests/test_worker_auth_hardening.mjs` 覆盖 Node 行为；Swift `AuthHardeningP0Tests` 与静态检查通过。残留：Worker 仍为内存限流、Python L3 签名为可选增强（P1-8/P1-10 跟踪）；未在 Windows 运行 Xcode/XCTest，未在 wrangler 远端模式执行契约测试。
 
 - **风险**（确认）：
   - access token 仅校验签名/过期，不查 `auth_sessions`；改密/logout-all 不吊销 access token，最长 24h 仍有效；缺少服务端 logout 端点，客户端 `signOut()` 仅清本地；
@@ -251,7 +266,7 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 
 ### 阶段 0：立即遏制与生产事实核验
 
-- 进度：P0-1 的生产暴露已处理并复测通过；P0-2 同步主密钥 fail-closed、P0-3 relay E2EE、P0-4 AI 隐私出口、P0-5 语音/深链/位置均已在源码层修复，但 P0-2/P0-3 尚未应用到生产 D1/Worker，P0-5 尚待真机/Xcode 验证。
+- 进度：P0-1 的生产暴露已处理并复测通过；P0-2 同步主密钥 fail-closed、P0-3 relay E2EE、P0-4 AI 隐私出口、P0-5 语音/深链/位置、P0-6 回调一次性授权码与 Apple nonce/aud、P0-7 会话吊销/硬件挑战/WebAuthn UV 均已在源码层修复；但 P0-2/P0-3/P0-6/P0-7 尚未应用到生产 D1/Worker（需先应用 `0002`/`0003` 迁移并发布 5.3.0），P0-5/P0-6/P0-7 尚待真机/Xcode 验证。
 - 目标：把未知生产状态与最危险的明文/未授权外发路径降到可控范围。
 - 交付：生产双入口 deployment/version/commit/route/Access/secret 清单；只读探测证据；临时禁用 relay 明文、云端语音 fallback、自动录音/视觉深链与同步回退；发布批准记录记录当前 HEAD/未提交改动/回滚方案。
 - 退出条件：双入口满足 P0 探测门槛；匿名管理/relay 被拒；无法证明的旧部分被禁用；无未审计签名发布。

@@ -179,6 +179,9 @@ final class V5FeaturePart2Tests: XCTestCase {
         var localRelay = ClipboardRelayConfig()
         localRelay.syncTransportMode = .localNoop
         localRelay.save()
+        // P0-7：旧版 lingxi://auth-callback?payload=<base64 JSON> 伪造回调必须被本地拒绝：
+        // 绝不建立真实云端会话，也不得把 localNoop 同步传输层升级为 e2eeCloud。
+        CloudCredentialStore.clearPendingPasskeyAuth()
         let mockAuthObj: [String: Any] = [
             "userID": "cloud-u-514",
             "email": "china@lingxi.ime",
@@ -194,10 +197,27 @@ final class V5FeaturePart2Tests: XCTestCase {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
         let cbURL = try XCTUnwrap(URL(string: "lingxi://auth-callback?payload=\(b64u)"))
-        _ = try strictClient.completeApplePasskeyCallback(url: cbURL)
-        XCTAssertTrue(strictClient.isRealCloudAuthenticated)
-        XCTAssertFalse(strictClient.isLocalOfflineSession)
-        XCTAssertEqual(ClipboardRelayConfig.load().syncTransportMode, .e2eeCloud, "云端真登录后必须自动将旧版 localNoop 升级为 e2eeCloud")
+        let forgedPending = AuthHardening.PendingPasskeyAuth(
+            state: AuthHardening.makeState(),
+            codeVerifier: AuthHardening.makeCodeVerifier(),
+            deviceID: "ios-test-device",
+            baseURL: "http://127.0.0.1:1",
+            createdAt: Date()
+        )
+        XCTAssertThrowsError(try AuthHardening.parsePasskeyCallbackURL(cbURL, pending: forgedPending)) { error in
+            guard let backendError = error as? CloudBackendError, case .badRequest = backendError else {
+                return XCTFail("伪造 payload 回调应被 badRequest 拒绝，实际：\(error)")
+            }
+        }
+        do {
+            _ = try await strictClient.completeApplePasskeyCallback(url: cbURL)
+            XCTFail("伪造 payload 回调绝不能完成登录")
+        } catch {
+            // 预期：本地直接拒绝，不发起任何网络请求
+        }
+        XCTAssertFalse(strictClient.isRealCloudAuthenticated, "伪造回调不得标记真实云端已登录")
+        XCTAssertNil(CloudCredentialStore.loadSession(), "伪造回调不得写入会话")
+        XCTAssertEqual(ClipboardRelayConfig.load().syncTransportMode, .localNoop, "伪造回调不得升级 localNoop 同步传输层")
 
         // 6. workers.dev 带路径或末尾斜杠的旧配置也应自动迁移至 lingxi-ime.pages.dev
         let workersWithPath = Data("{\"serverBaseURL\":\"https://lingxi-cloud.1455952.workers.dev/\"}".utf8)
