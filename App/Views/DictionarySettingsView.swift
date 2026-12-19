@@ -337,7 +337,7 @@ private struct LexiconAndLocationHubView: View {
             } header: {
                 Text("地名")
             } footer: {
-                Text("开启定位后自动学习附近 5 公里的路名、商圈和车站，位置数据只保存在本机。")
+                Text("开启定位后，会调用 Apple 系统服务（CoreLocation / CLGeocoder / MapKit）解析地址并学习附近 5 公里的路名、商圈和车站；解析结果只保存在本机，不上传到灵犀账号或服务器。默认不会把位置带进 AI 请求；仅当你手动开启「AI 写作参考所在城市和时段」后，城市/区县、附近地标词和时段才会随 AI 请求发送给你配置的 AI 服务商。")
             }
         }
         .listStyle(.insetGrouped)
@@ -371,7 +371,7 @@ private struct DataSyncAndBackupHubView: View {
                     LXNavRow(
                         icon: appState.isCloudAuthenticated ? "icloud.fill" : "icloud",
                         title: "灵犀云端账号",
-                        subtitle: appState.isCloudAuthenticated ? "已登录 · 端到端加密同步" : "未登录 · 国内直连，无需代理",
+                        subtitle: appState.isCloudAuthenticated ? "已登录 · 内容加密同步" : "未登录 · 国内直连，无需代理",
                         badge: appState.isCloudAuthenticated ? "在线" : nil,
                         tint: appState.isCloudAuthenticated ? Color(Design.Palette.success) : Color(Design.Palette.accent)
                     )

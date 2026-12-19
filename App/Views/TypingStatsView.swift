@@ -607,7 +607,7 @@ struct TypingStatsView: View {
                 CloudAccountView()
             } label: {
                 LXNavRow(icon: "lock.icloud", title: "在多台设备间同步",
-                         subtitle: "统计离线可用；登录后可端到端加密同步")
+                         subtitle: "统计离线可用；登录并配置同步主密钥后可加密同步")
             }
         } header: {
             Text("数据与隐私")

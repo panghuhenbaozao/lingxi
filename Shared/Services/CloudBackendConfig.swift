@@ -34,6 +34,8 @@ public struct CloudBackendConfig: Codable, Equatable {
     public var avatarThemeIndex: Int = 0
     public var apiKeyPrefix: String = ""
     public var e2eeSalt: String = ""
+    /// 同步主密钥来源（nil 表示尚未配置）。用于 UI 准确显示当前密钥状态与密码派生密钥的局限性。
+    public var syncKeySource: String?
     /// true 表示当前为 iPhone 端侧离线加密账号（无需电脑服务器即可注册、设头像与本地同步，接入服务器后可随时升级云同步）
     public var isLocalOnlyAccount: Bool = false
     /// 第六部分合规铁律：分析功能默认关闭（零收集），由用户显式授权开启并与登录解耦
@@ -61,6 +63,7 @@ public struct CloudBackendConfig: Codable, Equatable {
         avatarThemeIndex = try c.decodeIfPresent(Int.self, forKey: .avatarThemeIndex) ?? 0
         apiKeyPrefix = try c.decodeIfPresent(String.self, forKey: .apiKeyPrefix) ?? ""
         e2eeSalt = try c.decodeIfPresent(String.self, forKey: .e2eeSalt) ?? ""
+        syncKeySource = try c.decodeIfPresent(String.self, forKey: .syncKeySource)
         isLocalOnlyAccount = try c.decodeIfPresent(Bool.self, forKey: .isLocalOnlyAccount) ?? false
         habitAnalysisEnabled = try c.decodeIfPresent(Bool.self, forKey: .habitAnalysisEnabled) ?? false
         autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? true
@@ -93,6 +96,16 @@ public struct CloudBackendConfig: Codable, Equatable {
 public enum CloudCredentialStore {
     private static let serviceName = "com.lingxi.ime.cloud"
     private static let fallbackFileName = "lingxi_cloud_credentials.json"
+
+    /// 同步主密钥（256 位客户端主密钥）来源标记；仅用于 UI 展示与流程判断，不参与密钥派生。
+    public enum SyncMasterKeySource: String, Codable {
+        /// 密码经 PBKDF2 派生（仅兼容既有账号；原始密码会提交给服务端，不等同于独立恢复密钥）
+        case passwordDerived = "password_pbkdf2"
+        /// 本机随机生成的 256 位主密钥（可导出/导入恢复密钥）
+        case randomRecoveryKey = "random_recovery_key"
+        /// 由用户导入的恢复密钥
+        case importedRecoveryKey = "imported_recovery_key"
+    }
 
     private struct FallbackSecrets: Codable {
         var session: AuthSession?
@@ -158,7 +171,9 @@ public enum CloudCredentialStore {
         return loadFallback().apiKey
     }
 
-    /// 端侧零知识 E2EE 主密钥材料（由用户口令经 PBKDF2-HMAC-SHA256 派生，仅存于本机钥匙串，绝不上传服务端）。
+    /// 客户端同步主密钥材料（256 位）：可能由密码经 PBKDF2-HMAC-SHA256 派生（兼容既有账号），
+    /// 或由本机随机生成 / 从恢复密钥导入。仅存于本机钥匙串（不可用时回退受保护容器），绝不上传服务端。
+    /// 它只保护同步内容机密性；命名空间、键名、Lamport 时钟、设备标识与时间戳等同步元数据仍对服务端可见。
     public static func saveE2EEMasterSecret(_ secret: Data?) {
         if let secret, !secret.isEmpty {
             if writeKeychain(account: "e2ee_master_secret", data: secret) {
@@ -214,7 +229,9 @@ public enum CloudCredentialStore {
         return nil
     }
 
-    /// 纯函数：使用 PBKDF2-HMAC-SHA256 (100,000 轮) 从用户密码与账户盐派生 32 字节端侧主密钥材料。
+    /// 纯函数：使用 PBKDF2-HMAC-SHA256 (100,000 轮) 从用户密码与账户盐派生 32 字节主密钥材料。
+    /// 仅用于兼容既有密码账号：盐由服务端提供且密码在登录时会提交给服务端，因此该路径不能承诺
+    /// “服务器看不到密码”；无密码会话应改用本机随机生成的 256 位主密钥（恢复密钥导入/导出）。
     public static func deriveClientMasterSecret(password: String, salt: String, rounds: UInt32 = 100_000) -> Data? {
         let pwData = Data(password.utf8)
         let saltData = Data(("lingxi-zk-e2ee|" + salt).utf8)

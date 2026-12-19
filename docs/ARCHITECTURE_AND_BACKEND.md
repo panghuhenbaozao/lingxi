@@ -8,7 +8,7 @@
 
 1. **离线默认零联网、显式授权按需直连**：日常打字解码、词库自学习、模糊音、保险箱 100% 在端侧完成，跨进程状态通过 App Group (`group.com.lingxi.ime`) 共享；仅在用户显式开启「允许完全访问」并主动点击 AI / 边打边译 / 截屏识图时直连用户配置的大模型端点，且支持端侧 `AIPrivacyShield` 敏感信息自动脱敏。
 2. **离线是默认态且永远完整可用**：对标 **HeliBoard (`Helium314/HeliBoard`)**，未登录状态下全拼/双拼/九键/笔画、词库、皮肤、加密备份、局域网双机同步、本地统计 100% 完整可用。
-3. **同步零知识 (E2EE)**：对标 **Bitwarden / Vaultwarden (`dani-garcia/vaultwarden`)**，端侧采用 `SyncCrypto` (`PBKDF2-HMAC-SHA256` 端侧主密钥 + `HKDF-SHA256` + `AES-256-GCM` / `ChaCha20-Poly1305`) 封装 `"LXE2"` 密文信封（兼容历史 `"LXE1"`），服务端仅存取密文 blob，数学上无法解密用户词库或短语。
+3. **同步内容加密 (E2EE)**：对标 **Bitwarden / Vaultwarden (`dani-garcia/vaultwarden`)**，端侧采用客户端持有的同步主密钥（随机 256 位或兼容密码账号的 PBKDF2 派生；缺少主密钥时 fail closed）+ `HKDF-SHA256` + `AES-256-GCM` / `ChaCha20-Poly1305` 封装 `"LXE2"` 密文信封（`"LXE1"` 仅显式历史迁移只读），服务端仅存取密文 blob，但仍可见命名空间、键名、时间与设备等元数据。
 4. **同步与分析物理分离**：对标 **Atuin (`atuinsh/atuin`)** 与 **Wakapi (`muety/wakapi`)**，同步通道 (`sync_records` + `sync_state`) 与分析通道 (`typing_habit_events` + `user_typing_profiles`) 分表、分接口、分权限，分析通道需显式授权 (`consent_records`) 且永不含任何打字原文。
 
 ---
@@ -51,7 +51,7 @@
 ### 1. 三套 `SyncService` 可插拔实现
 - **`LocalNoopSyncService`**（[SyncInfra.swift](file:///D:/Lingxi/Shared/Services/SyncInfra.swift)）：默认纯本地离线实现。
 - **`LANSyncService`**（[CrossDeviceSyncAndRelay.swift](file:///D:/Lingxi/Shared/Services/CrossDeviceSyncAndRelay.swift)）：M2 局域网同 Wi-Fi 双机直连同步，基于 Apple 原生 `Network.framework` (`NWListener` / `NWConnection`) + 6 位配对码派生的 `ChaCha20-Poly1305` 加密通道，无需经过任何云端服务器。
-- **`CloudBackendClient`**（[CloudBackendClient.swift](file:///D:/Lingxi/Shared/Services/CloudBackendClient.swift)）：M3 零知识 E2EE 云同步，基于 `(lamport_ts, device_id)` 全序 LWW 寄存器合并与 `sync_state` 每设备增量水位线，覆盖 10 大核心命名空间（`settings`, `theme`, `phrases`, `quickPhrases`, `recentEmojis`, `typingStats`, `lexicon`, `aiUsage`, `writingLibrary`, `fillCards`）。
+- **`CloudBackendClient`**（[CloudBackendClient.swift](file:///D:/Lingxi/Shared/Services/CloudBackendClient.swift)）：M3 E2EE 内容加密云同步，基于 `(lamport_ts, device_id)` 全序 LWW 寄存器合并与 `sync_state` 每设备增量水位线，覆盖 10 大核心命名空间（`settings`, `theme`, `phrases`, `quickPhrases`, `recentEmojis`, `typingStats`, `lexicon`, `aiUsage`, `writingLibrary`, `fillCards`）。
 
 ### 2. 纵深五层安全体系 (STRIDE 威胁建模落地)
 - **L1 端侧**：
@@ -80,11 +80,11 @@
 | 1 | `users` | 用户主表：`id`, `apple_sub`, `email`, `kdf_salt`, `kdf_params`, `plan`, `analytics_opt_in`, `opt_in_at`, `api_key_hash`, `e2ee_salt` |
 | 2 | `devices` | 设备表：`id, user_id, name, platform, app_ver, last_seen` |
 | 3 | `auth_sessions` | 多设备会话刷新令牌表：`token_id, user_id, device_id, refresh_token_hash, expires_at` |
-| 4 | `sync_records` (`sync_items`) | 零知识 E2EE 同步表：主键 `(user_id, namespace, record_key)`，存 `ciphertext_b64, nonce, lamport_ts, device_id, tombstone` |
+| 4 | `sync_records` (`sync_items`) | E2EE 内容加密同步表：主键 `(user_id, namespace, record_key)`，存 `ciphertext_b64, nonce, lamport_ts, device_id, tombstone`（服务端仍可见上述元数据） |
 | 5 | `sync_state` | 每设备增量同步水位线：主键 `(user_id, device_id)`，存 `last_seen_lamport` |
 | 6 | `consent_records` | PIPL/GDPR 不可变授权审计流水：`id, user_id, scope, granted, at, ip, policy_version` |
 | 7 | `typing_habit_events` (`typing_sessions`) | 分析通道事件表（与同步表物理隔离，**无任何原文字段**）：存 `committed_chars, delete_count, confusion_json, active_hour` |
 | 8 | `ai_api_usage_logs` | AI 与边打边译 API 调用指标表：`feature, provider, target_lang, formal_tone, latency_ms` |
 | 9 | `user_typing_profiles` (`typing_profiles`) | 实时物化打字画像表：`avg_cpm, hourly_rhythm_json, confusion_matrix_json, lexicon_domain_json, habit_tags_json, tuning_recommendations_json` |
 | 10 | `api_clients` & `b2b_audit_logs` | B 端企业客户凭证 (`lxb_live_...`, `scopes`, `rate_limit`) 与 180 天不可变查询审计日志 |
-| 11 | `clipboard_relays` | 跨设备 6 位匹配码实时剪贴板接力表：`pair_code, content, content_kind, extracted_code, expires_at` |
+| 11 | `clipboard_relays_v2` | 高熵通道密钥鉴权 + 强制 `LXRL2` 密文的跨设备剪贴板接力表：`channel_id, item_id, ciphertext, sender_device, created_at, expires_at`；不存 `pair_code`/明文/验证码 |

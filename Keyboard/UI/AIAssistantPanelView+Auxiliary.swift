@@ -244,10 +244,10 @@ extension AIAssistantPanelView {
                 ? "✨ 尚未填写 AI API Key。点下方按钮直达「灵犀 App → 助手 → 添加 AI 服务」填好即可使用。"
                 : "✨ 免费侧载沙盒隔离：先在灵犀 App 的「配置交接」复制配置，再到键盘快捷设置接收并确认。"
         } else if !inputDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let shieldTag = config.privacyShieldEnabled ? " · 🛡️ 隐私脱敏已开启" : ""
+            let shieldTag = config.privacyShieldEnabled ? " · 🛡️ 文字脱敏已开启" : ""
             outputTextView.text = "✓ 已就绪（\(config.activeServiceName) · \(config.activeModelName)\(shieldTag)）\n点「发送」直接问 AI，或点上方技能胶囊一键生成。"
         } else {
-            let shieldLine = config.privacyShieldEnabled ? "\n• 🛡️ AI 隐私脱敏护盾已开启：手机/证件/邮箱发往模型前本机自动脱敏" : ""
+            let shieldLine = config.privacyShieldEnabled ? "\n• 🛡️ AI 文字脱敏护盾已开启：文字提示词与系统上下文发往模型前本机自动脱敏（图片/音频需另行确认）" : ""
             outputTextView.text = "✓ 已就绪（\(config.activeServiceName) · \(config.activeModelName)）\n• 点上方输入框可直接打字问 AI，或点「粘贴」放入内容\n• 回答正文支持长按自由选词复制，也支持一键「复制 / 插入」\n• 点右侧「历史」可随时翻阅历史回答并自动拉高阅读空间\(shieldLine)"
         }
         refreshPermissionBarVisibility()

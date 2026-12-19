@@ -308,7 +308,7 @@ enum PersonalUnderstandingStore {
     /// inspect configuration/keychain or pretend to classify arbitrary private facts.
     private static func containsCredential(_ text: String) -> Bool {
         let upper = text.uppercased()
-        if ["LXBRIDGE1:", "LXRECEIPT1:", "LXRECEIPT2:", "LXRL1:"].contains(where: { upper.contains($0) }) {
+        if ["LXBRIDGE1:", "LXRECEIPT1:", "LXRECEIPT2:", "LXRL1:", "LXRL2:", "LXR2."].contains(where: { upper.contains($0) }) {
             return true
         }
         if upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY-----") { return true }

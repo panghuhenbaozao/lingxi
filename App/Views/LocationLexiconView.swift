@@ -2,7 +2,9 @@ import CoreLocation
 import SwiftUI
 import UIKit
 
-/// 实时位置与周边地名学习（v6）：位置只存本机，用于提升本地地名的打字命中率。
+/// 实时位置与周边地名学习（v6）：位置结果只在本机 App Group 保存，用于提升本地地名的打字命中率。
+/// 地址解析与周边地标由 Apple 系统服务（CoreLocation / CLGeocoder / MapKit）处理；
+/// 仅当用户显式开启「AI 写作参考所在城市和时段」（默认关闭）时，城市/区县、附近地标词与时段才会随 AI 请求发送给用户配置的 AI 服务商。
 struct LocationLexiconView: View {
     @EnvironmentObject private var appState: AppState
     @State private var showClearConfirm = false
@@ -10,6 +12,7 @@ struct LocationLexiconView: View {
     @State private var manualCityInput: String = ""
     @State private var selectedCategory: String = "全部"
     @State private var toast: String?
+    @State private var showAIGeoConsent = false
     @FocusState private var cityFocused: Bool
 
     private let quickCities = ["北京", "上海", "广州", "深圳", "杭州", "成都", "南京", "苏州", "西安", "青岛", "济南", "临沂"]
@@ -47,6 +50,14 @@ struct LocationLexiconView: View {
             }
         } message: {
             Text("已学会的周边地名会被清空，下次定位时重新学习。全国内置地名不受影响。")
+        }
+        .alert("开启 AI 位置上下文？", isPresented: $showAIGeoConsent) {
+            Button("取消", role: .cancel) {}
+            Button("确认开启") {
+                appState.settings.aiGeoContextEnabled = true
+            }
+        } message: {
+            Text(aiGeoConsentMessage)
         }
         .navigationTitle("实时地名词库")
         .navigationBarTitleDisplayMode(.inline)
@@ -149,20 +160,44 @@ struct LocationLexiconView: View {
             }
             .padding(.vertical, 6)
         } footer: {
-            Text("出差或旅行时，每次打开灵犀都会在后台安静地刷新当地地名。位置信息只保存在本机，不会上传。")
+            Text("出差或旅行时，每次打开灵犀都会在后台安静地刷新当地地名。位置解析会调用 Apple 系统服务（CoreLocation / CLGeocoder / MapKit）处理坐标与查询；解析结果只保存在本机，不会上传到灵犀账号或服务器。")
         }
     }
 
     // MARK: - 2. 开关与用法
 
+    /// AI 位置上下文开关：首次开启前必须确认；关闭立即生效。
+    private var aiGeoContextBinding: Binding<Bool> {
+        Binding(
+            get: { appState.settings.aiGeoContextEnabled },
+            set: { newValue in
+                if newValue {
+                    showAIGeoConsent = true
+                } else {
+                    appState.settings.aiGeoContextEnabled = false
+                }
+            }
+        )
+    }
+
+    private var aiGeoConsentMessage: String {
+        let provider = AIConfig.load().outboundProviderLabel
+        return "开启后，在调用 AI（润色、翻译、写作等）时，会把当前城市/区县、附近地标词和当前时段附加到 AI 请求中，发送给你配置的 AI 服务商：\(provider)。不会发送精确经纬度或门牌号。关闭后立即停止附加。"
+    }
+
     private var switchesSection: some View {
         Section {
             LXToggleRow("打字时优先本地地名", subtitle: "当前城市和附近的地名排在候选前面", isOn: $appState.settings.geoLocationBoostEnabled)
-            LXToggleRow("AI 写作参考所在城市和时段", isOn: $appState.settings.aiGeoContextEnabled)
+            LXToggleRow("AI 写作参考所在城市和时段", subtitle: "开启后会把当前城市/区县、附近地标词和时段随 AI 请求发送给你配置的 AI 服务商（不含精确经纬度），默认关闭", isOn: aiGeoContextBinding)
         } header: {
             Text("用在哪里")
         } footer: {
-            Text("键盘里输入 vwz 或 vdz 可以直接发出当前位置；快捷短语里可用 {{当前城市}}、{{当前区县}}、{{当前位置}}。")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("位置解析：CoreLocation 获取坐标后，会交给 Apple 系统服务 CLGeocoder 解析地址、MapKit 扫描附近地标，相关坐标与查询会发送给 Apple 系统服务。")
+                Text("本机保存：解析出的城市、区县、附近地标词与时段只保存在本机 App Group，不会上传到灵犀账号或灵犀服务器。")
+                Text("AI 位置上下文：仅当开启「AI 写作参考所在城市和时段」时，调用 AI 才会把城市/区县、附近地标词和时段附加到 AI 请求并发送给你配置的 AI 服务商，不包含精确经纬度；该开关默认关闭，首次开启需确认。")
+                Text("键盘里输入 vwz 或 vdz 可以直接发出当前位置；快捷短语里可用 {{当前城市}}、{{当前区县}}、{{当前位置}}。")
+            }
         }
     }
 

@@ -17,7 +17,7 @@ public enum SyncTransportMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .localNoop: return "LocalNoop · 默认纯离线"
         case .lan: return "LAN · 局域网双机直连 (M2)"
-        case .e2eeCloud: return "E2EE Cloud · 零知识云同步 (M3)"
+        case .e2eeCloud: return "E2EE Cloud · 内容加密云同步 (M3)"
         }
     }
 
@@ -28,7 +28,7 @@ public enum SyncTransportMode: String, Codable, CaseIterable, Identifiable {
         case .lan:
             return "同 Wi-Fi 双机通过 NWListener + 6 位配对码 ChaCha20-Poly1305 直连互导"
         case .e2eeCloud:
-            return "端侧 LXE2 零知识密文封装，服务端数学不可解，支持官方云与自托管"
+            return "端侧 LXE2 内容加密封装（客户端持有主密钥，缺少密钥时拒绝上传），支持官方云与自托管"
         }
     }
 
@@ -53,7 +53,7 @@ public enum OpenCorePlanTier: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .free: return "Community Free · 永久免费开源版"
         case .selfHosted: return "Self-Hosted · 极客自托管版"
-        case .pro: return "Lingxi Pro · 零知识云端增强版"
+        case .pro: return "Lingxi Pro · 内容加密云端增强版"
         case .enterprise: return "Enterprise B2B · 企业画像授权版"
         }
     }
@@ -74,7 +74,7 @@ public enum OpenCorePlanTier: String, Codable, CaseIterable, Identifiable {
         case .selfHosted:
             return "同步协议完全公开，支持 Docker / Python 一键自建 Server，无限设备 E2EE 同步与私有 Web 控制台。"
         case .pro:
-            return "官方托管高可用零知识 E2EE 云同步、跨屏实时剪贴板秒传、多端实时打字习惯画像与 AI 调优。"
+            return "官方托管高可用 E2EE 内容加密云同步、跨屏实时剪贴板秒传、多端实时打字习惯画像与 AI 调优。"
         case .enterprise:
             return "面向 B 端客户签发 lxb_live_... 凭证，经用户显式授权后查询脱敏群体打字画像，含 180 天不可变审计。"
         }
@@ -85,36 +85,55 @@ public enum OpenCorePlanTier: String, Codable, CaseIterable, Identifiable {
 
 public struct RelayedClipboardItem: Codable, Equatable, Identifiable {
     public let id: Int
-    public let pairCode: String
+    /// 客户端生成的 32 位小写十六进制随机 ID，参与 LXRL2 AAD 绑定。
+    public let itemId: String
+    /// 服务端只存储/转发的 `LXRL2:` AES-256-GCM 密文（含 12 字节 nonce 与 16 字节 tag）。
+    public let ciphertext: String
+    public let senderDevice: String
+    public let createdAt: Int
+    public let expiresAt: Int
+    /// 以下字段仅在客户端解密后填充，不参与服务端传输。
     public let contentText: String
     public let category: String
     public let extractedCode: String?
-    public let senderDevice: String
-    public let createdAt: Int
 
-    public init(id: Int, pairCode: String, contentText: String, category: String, extractedCode: String?, senderDevice: String, createdAt: Int) {
+    public init(
+        id: Int,
+        itemId: String,
+        ciphertext: String,
+        senderDevice: String,
+        createdAt: Int,
+        expiresAt: Int,
+        contentText: String = "",
+        category: String = "text",
+        extractedCode: String? = nil
+    ) {
         self.id = id
-        self.pairCode = pairCode
+        self.itemId = itemId
+        self.ciphertext = ciphertext
+        self.senderDevice = senderDevice
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
         self.contentText = contentText
         self.category = category
         self.extractedCode = extractedCode
-        self.senderDevice = senderDevice
-        self.createdAt = createdAt
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(Int.self, forKey: .id) ?? 0
-        pairCode = try c.decodeIfPresent(String.self, forKey: .pairCode) ?? ""
+        itemId = try c.decodeIfPresent(String.self, forKey: .itemId) ?? ""
+        ciphertext = try c.decodeIfPresent(String.self, forKey: .ciphertext) ?? ""
+        senderDevice = try c.decodeIfPresent(String.self, forKey: .senderDevice) ?? ""
+        createdAt = try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? Int(Date().timeIntervalSince1970)
+        expiresAt = try c.decodeIfPresent(Int.self, forKey: .expiresAt) ?? 0
         contentText = try c.decodeIfPresent(String.self, forKey: .contentText) ?? ""
         category = try c.decodeIfPresent(String.self, forKey: .category) ?? "text"
         extractedCode = try c.decodeIfPresent(String.self, forKey: .extractedCode)
-        senderDevice = try c.decodeIfPresent(String.self, forKey: .senderDevice) ?? "Remote"
-        createdAt = try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? Int(Date().timeIntervalSince1970)
     }
 }
 
-/// 灵犀 8.0 · 电脑浏览器 E2EE 反向键盘信封协议（嵌套在 `LXRL1:` 端到端加密载荷内部，云端零明文）。
+/// 灵犀 8.0 · 电脑浏览器 E2EE 反向键盘信封协议（嵌套在 `LXRL2:` 端到端加密载荷内部，云端零明文）。
 public enum ReverseKeyboardEnvelope {
     public static let prefix = "LXKB1:"
     public static let deviceLabel = "⌨️ 电脑反向键盘"
@@ -130,38 +149,160 @@ public enum ReverseKeyboardEnvelope {
     }
 }
 
-/// 跨屏剪贴板可选端到端加密信封（由匹配码经 HKDF-SHA256 派生 AES-256-GCM 密钥，前缀 `LXRL1:`；明文自动直通兼容网页端）
+/// 跨屏剪贴板 v2 端到端加密信封（高熵 32 字节通道密钥 + HKDF-SHA256 + AES-256-GCM + AAD 绑定；强制加密，无明文回退）
 public enum ClipboardRelayCrypto {
-    public static let prefix = "LXRL1:"
+    public static let prefix = "LXRL2:"
+    public static let pairingTokenPrefix = "LXR2"
+    public static let channelDomain = "lingxi-relay-channel.v2|"
+    public static let aadPrefix = "LXRL2-AAD|v2"
+    public static let hkdfSaltText = "lingxi-relay-kdf-salt.v2"
+    public static let hkdfInfoText = "lingxi-relay-aes256gcm.v2"
+    public static let channelSecretBytes = 32
+    public static let maxPlaintextBytes = 8192
+    public static let maxCiphertextChars = 16384
+    public static let defaultTTLSeconds = 600
 
-    private static func deriveKey(pairCode: String) -> SymmetricKey {
-        SyncCrypto.deriveSyncKey(from: Data(("lingxi-relay-e2ee.v1|" + pairCode).utf8))
+    public enum RelayCryptoError: Error, Equatable {
+        case invalidSecret
+        case invalidBinding
+        case plaintextTooLarge
+        case sealFailed
     }
 
-    public static func seal(_ text: String, pairCode: String) throws -> String {
-        guard !text.hasPrefix(prefix) else { return text }
-        let key = deriveKey(pairCode: pairCode)
-        let sealed = try SyncCrypto.seal(Data(text.utf8), key: key)
-        return prefix + sealed.base64EncodedString()
+    public static func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
-    public static func open(_ payload: String, pairCode: String) -> String {
-        guard payload.hasPrefix(prefix) else { return payload }
-        let b64 = String(payload.dropFirst(prefix.count))
-        guard let raw = Data(base64Encoded: b64) else { return payload }
-        let key = deriveKey(pairCode: pairCode)
-        guard let plain = try? SyncCrypto.open(raw, key: key),
-              let text = String(data: plain, encoding: .utf8) else {
-            return payload
+    public static func base64URLDecode(_ text: String) -> Data? {
+        guard !text.isEmpty else { return nil }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        guard text.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        let remainder = text.count % 4
+        if remainder == 1 { return nil }
+        var padded = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        if remainder > 0 { padded += String(repeating: "=", count: 4 - remainder) }
+        guard let data = Data(base64Encoded: padded), base64URLEncode(data) == text else { return nil }
+        return data
+    }
+
+    /// 生成 32 字节高熵通道密钥（base64url 无填充，43 字符）
+    public static func generateChannelSecret() -> String {
+        let key = SymmetricKey(size: .bits256)
+        let data = key.withUnsafeBytes { Data($0) }
+        return base64URLEncode(data)
+    }
+
+    public static func isValidChannelSecret(_ secret: String) -> Bool {
+        guard let data = base64URLDecode(secret), data.count == channelSecretBytes else { return false }
+        return true
+    }
+
+    /// 生成 16 字节随机 itemId（32 位小写十六进制）
+    public static func generateItemId() -> String {
+        let key = SymmetricKey(size: .bits128)
+        let bytes = key.withUnsafeBytes { Data($0) }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func isValidItemId(_ itemId: String) -> Bool {
+        guard itemId.utf8.count == 32 else { return false }
+        return itemId.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    public static func isValidSenderDevice(_ senderDevice: String) -> Bool {
+        guard !senderDevice.isEmpty, senderDevice.count <= 64, !senderDevice.contains("|") else { return false }
+        return !senderDevice.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    public static func parsePairingToken(_ token: String) -> (pairCode: String, secret: String)? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.components(separatedBy: ".")
+        guard parts.count == 3, parts[0] == pairingTokenPrefix,
+              ClipboardRelayService.isValidPairCode(parts[1]),
+              isValidChannelSecret(parts[2]) else { return nil }
+        return (parts[1], parts[2])
+    }
+
+    public static func makePairingToken(pairCode: String, secret: String) -> String? {
+        guard ClipboardRelayService.isValidPairCode(pairCode), isValidChannelSecret(secret) else { return nil }
+        return "\(pairingTokenPrefix).\(pairCode).\(secret)"
+    }
+
+    /// channelId = base64url(SHA-256("lingxi-relay-channel.v2|" || secretRawBytes))
+    public static func channelId(forSecret secret: String) -> String? {
+        guard let secretBytes = base64URLDecode(secret), secretBytes.count == channelSecretBytes else { return nil }
+        var input = Data(channelDomain.utf8)
+        input.append(secretBytes)
+        let digest = SHA256.hash(data: input)
+        return base64URLEncode(Data(digest))
+    }
+
+    /// HKDF-SHA256(IKM=32 字节通道密钥, salt="lingxi-relay-kdf-salt.v2", info="lingxi-relay-aes256gcm.v2")
+    public static func deriveKey(secret: String) -> SymmetricKey? {
+        guard let secretBytes = base64URLDecode(secret), secretBytes.count == channelSecretBytes else { return nil }
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: secretBytes),
+            salt: Data(hkdfSaltText.utf8),
+            info: Data(hkdfInfoText.utf8),
+            outputByteCount: 32
+        )
+    }
+
+    /// AAD = "LXRL2-AAD|v2|ch=<channelId>|item=<itemId>|sender=<senderDevice>|exp=<expiresAt>"
+    public static func buildAAD(channelId: String, itemId: String, senderDevice: String, expiresAt: Int) -> Data {
+        Data("\(aadPrefix)|ch=\(channelId)|item=\(itemId)|sender=\(senderDevice)|exp=\(expiresAt)".utf8)
+    }
+
+    public static func seal(_ text: String, secret: String, itemId: String, senderDevice: String, expiresAt: Int) throws -> String {
+        guard let channelId = channelId(forSecret: secret), let key = deriveKey(secret: secret) else {
+            throw RelayCryptoError.invalidSecret
         }
+        guard isValidItemId(itemId), isValidSenderDevice(senderDevice), expiresAt > 0 else {
+            throw RelayCryptoError.invalidBinding
+        }
+        let plaintext = Data(text.utf8)
+        guard plaintext.count <= maxPlaintextBytes else { throw RelayCryptoError.plaintextTooLarge }
+        let aad = buildAAD(channelId: channelId, itemId: itemId, senderDevice: senderDevice, expiresAt: expiresAt)
+        let nonce = AES.GCM.Nonce()
+        guard let sealed = try? AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad),
+              let combined = sealed.combined else {
+            throw RelayCryptoError.sealFailed
+        }
+        return prefix + combined.base64EncodedString()
+    }
+
+    /// 解密并校验 LXRL2 密文与 AAD 绑定；任何失败返回 nil（绝不回退为明文）。
+    public static func open(_ payload: String, secret: String, itemId: String, senderDevice: String, expiresAt: Int) -> String? {
+        guard payload.hasPrefix(prefix),
+              let channelId = channelId(forSecret: secret),
+              let key = deriveKey(secret: secret),
+              isValidItemId(itemId),
+              isValidSenderDevice(senderDevice),
+              expiresAt > 0 else { return nil }
+        let b64 = String(payload.dropFirst(prefix.count))
+        guard b64.utf8.count <= maxCiphertextChars,
+              let raw = Data(base64Encoded: b64),
+              raw.count >= 12 + 16 + 1,
+              raw.count <= 12 + maxPlaintextBytes + 16,
+              raw.base64EncodedString() == b64,
+              let box = try? AES.GCM.SealedBox(combined: raw) else { return nil }
+        let aad = buildAAD(channelId: channelId, itemId: itemId, senderDevice: senderDevice, expiresAt: expiresAt)
+        guard let plain = try? AES.GCM.open(box, using: key, authenticating: aad),
+              let text = String(data: plain, encoding: .utf8) else { return nil }
         return text
     }
 
-    public static func openForImport(_ payload: String, pairCode: String) -> String? {
-        guard payload.utf8.count <= 128 * 1024 else { return nil }
-        let text = open(payload.trimmingCharacters(in: .whitespacesAndNewlines), pairCode: pairCode)
-        guard !text.hasPrefix(prefix), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !text.contains(SideloadConfigBridge.tokenPrefix), !text.contains(KeyboardConfigTransfer.receiptPrefix),
+    public static func openForImport(_ payload: String, secret: String, itemId: String, senderDevice: String, expiresAt: Int) -> String? {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count <= 128 * 1024,
+              let text = open(trimmed, secret: secret, itemId: itemId, senderDevice: senderDevice, expiresAt: expiresAt),
+              !text.hasPrefix(prefix),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !text.contains(SideloadConfigBridge.tokenPrefix),
+              !text.contains(KeyboardConfigTransfer.receiptPrefix),
               !ClipboardClassifier.isSensitiveContent(text) else { return nil }
         return text
     }
@@ -172,11 +313,11 @@ public struct ClipboardRelayConfig: Codable, Equatable {
     /// 会互相收到对方的剪贴板内容，因此读取时自动换成本机随机码。
     public static let legacySharedPairCode = "886699"
 
-    /// 新安装默认生成随机匹配码，不再共用固定值
+    /// 新安装默认生成随机匹配码，不再共用固定值（仅作显示/局域网互传配对码，绝不作为云端通道密钥）
     public var pairCode: String = ClipboardRelayService.generateSixDigitCode()
+    /// 32 字节高熵通道密钥（base64url 无填充）；用于派生 channelId 与 AES-256-GCM 密钥
+    public var channelSecret: String = ClipboardRelayCrypto.generateChannelSecret()
     public var autoRelayEnabled: Bool = true
-    /// 可选：手机对手机接力开启后，正文使用匹配码派生的 AES-256-GCM 密文 (`LXRL1:`) 中转
-    public var relayEncryptEnabled: Bool = false
     public var lastPulledID: Int = 0
     public var syncTransportMode: SyncTransportMode = .e2eeCloud
     public var planTier: OpenCorePlanTier = .free
@@ -190,30 +331,59 @@ public struct ClipboardRelayConfig: Codable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pairCode = try c.decodeIfPresent(String.self, forKey: .pairCode) ?? ClipboardRelayService.generateSixDigitCode()
+        channelSecret = try c.decodeIfPresent(String.self, forKey: .channelSecret) ?? ""
         autoRelayEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoRelayEnabled) ?? true
-        relayEncryptEnabled = try c.decodeIfPresent(Bool.self, forKey: .relayEncryptEnabled) ?? false
         lastPulledID = try c.decodeIfPresent(Int.self, forKey: .lastPulledID) ?? 0
         syncTransportMode = try c.decodeIfPresent(SyncTransportMode.self, forKey: .syncTransportMode) ?? .e2eeCloud
         planTier = try c.decodeIfPresent(OpenCorePlanTier.self, forKey: .planTier) ?? .free
         lanPeerHost = try c.decodeIfPresent(String.self, forKey: .lanPeerHost) ?? "127.0.0.1"
         lanPort = try c.decodeIfPresent(Int.self, forKey: .lanPort) ?? 18787
+        // 旧版 relayEncryptEnabled 字段被忽略：v2 始终强制端到端加密，不存在明文回退。
+    }
+
+    /// 配对令牌：`LXR2.<pairCode>.<channelSecret>`；仅整串令牌可建立高熵通道，6 位码不能单独使用。
+    public var pairingToken: String {
+        ClipboardRelayCrypto.makePairingToken(pairCode: pairCode, secret: channelSecret) ?? ""
+    }
+
+    public var hasValidChannelSecret: Bool {
+        ClipboardRelayCrypto.isValidChannelSecret(channelSecret)
+    }
+
+    /// 生成新的 6 位显示码与高熵通道密钥（旧令牌立即失效）
+    public mutating func rotateChannel() {
+        pairCode = ClipboardRelayService.generateSixDigitCode()
+        channelSecret = ClipboardRelayCrypto.generateChannelSecret()
+        lastPulledID = 0
     }
 
     public static func load() -> ClipboardRelayConfig {
         guard let stored = AppGroup.readJSON(ClipboardRelayConfig.self, from: fileName) else {
-            // 首次使用：生成随机码并立即保存，保证 App 与键盘读到同一个码
+            // 首次使用：生成随机码与高熵通道密钥并立即保存，保证 App 与键盘读到同一配置
             let fresh = ClipboardRelayConfig()
             fresh.save()
             return fresh
         }
-        if needsPrivatePairCode(stored.pairCode) {
-            var migrated = stored
+        var migrated = stored
+        var changed = false
+        if needsPrivatePairCode(migrated.pairCode) {
             migrated.pairCode = ClipboardRelayService.generateSixDigitCode()
-            migrated.lastPulledID = 0
-            // 只有写入成功才换码（例如键盘未开完全访问时写不进共享目录），避免每次读取都得到不同的码
-            if migrated.save() { return migrated }
+            changed = true
         }
-        return stored
+        if !migrated.hasValidChannelSecret {
+            migrated.channelSecret = ClipboardRelayCrypto.generateChannelSecret()
+            changed = true
+        }
+        if changed {
+            migrated.lastPulledID = 0
+            // 只有写入成功才以迁移结果为准（例如键盘未开完全访问时写不进共享目录）
+            if migrated.save() { return migrated }
+            // 写入失败但旧码是共用/无效码时必须返回内存迁移结果，绝不退回共用通道；
+            // 仅通道密钥缺失时返回旧配置，由服务层 fail-closed 提示重新生成，避免每次读取换新密钥。
+            if needsPrivatePairCode(stored.pairCode) { return migrated }
+            return stored
+        }
+        return migrated
     }
 
     /// 空码或旧版共用码都需要换成本机私有码
@@ -271,23 +441,36 @@ public final class ClipboardRelayService {
         code.utf8.count == 6 && code.utf8.allSatisfy { (48...57).contains($0) }
     }
 
-    private static func importable(_ item: RelayedClipboardItem, pairCode: String) -> RelayedClipboardItem? {
-        guard item.pairCode == pairCode, item.id > 0,
-              let opened = ClipboardRelayCrypto.openForImport(item.contentText, pairCode: pairCode) else { return nil }
+    private static func importable(_ item: RelayedClipboardItem, secret: String) -> RelayedClipboardItem? {
+        guard item.id > 0,
+              let opened = ClipboardRelayCrypto.openForImport(
+                  item.ciphertext,
+                  secret: secret,
+                  itemId: item.itemId,
+                  senderDevice: item.senderDevice,
+                  expiresAt: item.expiresAt
+              ) else { return nil }
         let unwrapped = ReverseKeyboardEnvelope.unwrap(opened)
         let text = unwrapped.text
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !ClipboardClassifier.isSensitiveContent(text) else { return nil }
         let deviceLabel = unwrapped.isReverseKeyboard ? ReverseKeyboardEnvelope.deviceLabel : item.senderDevice
-        return RelayedClipboardItem(id: item.id, pairCode: pairCode, contentText: text,
+        return RelayedClipboardItem(
+            id: item.id,
+            itemId: item.itemId,
+            ciphertext: item.ciphertext,
+            senderDevice: deviceLabel,
+            createdAt: item.createdAt,
+            expiresAt: item.expiresAt,
+            contentText: text,
             category: ClipboardClassifier.classify(text).rawValue,
-            extractedCode: ClipboardClassifier.extractVerificationCode(from: text),
-            senderDevice: deviceLabel, createdAt: item.createdAt)
+            extractedCode: ClipboardClassifier.extractVerificationCode(from: text)
+        )
     }
 
-    /// 秒传文本或验证码到 6 位匹配码通道（端侧先过 L1 敏感形态拦截）
+    /// 强制端到端加密秒传文本或验证码到高熵配对通道（无明文回退；端侧先过 L1 敏感形态拦截）
     @discardableResult
-    public func push(text: String, pairCode: String, senderDevice: String = "iPhone") async throws -> RelayedClipboardItem {
+    public func push(text: String, channelSecret: String, senderDevice: String = "iPhone") async throws -> RelayedClipboardItem {
         try Self.enforceRelayPrivacy()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -296,9 +479,29 @@ public final class ClipboardRelayService {
         guard !ClipboardClassifier.isSensitiveContent(trimmed) else {
             throw CloudBackendError.badRequest("L1 安全防线：检测到身份证号/银行卡/私钥/密码，已自动拦截跨屏传输")
         }
-        let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.isValidPairCode(code) else {
-            throw CloudBackendError.badRequest("请输入 6 位跨屏匹配码")
+        let secret = channelSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ClipboardRelayCrypto.isValidChannelSecret(secret) else {
+            throw CloudBackendError.badRequest("配对令牌无效，请重新生成并配对")
+        }
+        let sender = senderDevice.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ClipboardRelayCrypto.isValidSenderDevice(sender) else {
+            throw CloudBackendError.badRequest("发送设备名称无效")
+        }
+        let itemId = ClipboardRelayCrypto.generateItemId()
+        let expiresAt = Int(Date().timeIntervalSince1970) + ClipboardRelayCrypto.defaultTTLSeconds
+        let wireText: String
+        do {
+            wireText = try ClipboardRelayCrypto.seal(
+                trimmed,
+                secret: secret,
+                itemId: itemId,
+                senderDevice: sender,
+                expiresAt: expiresAt
+            )
+        } catch ClipboardRelayCrypto.RelayCryptoError.plaintextTooLarge {
+            throw CloudBackendError.badRequest("跨屏传输文本不得超过 8192 字节")
+        } catch {
+            throw CloudBackendError.badRequest("端到端加密失败，已取消发送")
         }
 
         let baseURL = CloudBackendConfig.load().normalizedBaseURL
@@ -308,33 +511,38 @@ public final class ClipboardRelayService {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let relayCfg = ClipboardRelayConfig.load()
-        let wireText = relayCfg.relayEncryptEnabled
-            ? (try ClipboardRelayCrypto.seal(trimmed, pairCode: code))
-            : trimmed
+        req.setValue(secret, forHTTPHeaderField: "X-Relay-Channel-Secret")
         req.httpBody = try JSONSerialization.data(withJSONObject: [
-            "pairCode": code,
-            "contentText": wireText,
-            "senderDevice": senderDevice
+            "itemId": itemId,
+            "ciphertext": wireText,
+            "senderDevice": sender,
+            "expiresAt": expiresAt
         ])
 
         try Self.enforceRelayPrivacy()
         NetworkAuditTracker.record(.relay)
         let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let http = resp as? HTTPURLResponse else {
+            throw CloudBackendError.serverError("跨屏秒传失败，请检查后端连接")
+        }
+        if http.statusCode == 401 {
+            throw CloudBackendError.unauthorized("配对令牌无效或已失效，请重新生成并配对")
+        }
+        guard (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("跨屏秒传失败，请检查后端连接")
         }
         let decodedItem = try JSONDecoder().decode(RelayedClipboardItem.self, from: data)
         let rawItem = RelayedClipboardItem(
             id: decodedItem.id,
-            pairCode: decodedItem.pairCode.isEmpty ? code : decodedItem.pairCode,
-            contentText: decodedItem.contentText.isEmpty ? wireText : decodedItem.contentText,
-            category: decodedItem.category,
-            extractedCode: decodedItem.extractedCode,
-            senderDevice: decodedItem.senderDevice.isEmpty ? senderDevice : decodedItem.senderDevice,
-            createdAt: decodedItem.createdAt
+            itemId: decodedItem.itemId,
+            ciphertext: decodedItem.ciphertext,
+            senderDevice: decodedItem.senderDevice,
+            createdAt: decodedItem.createdAt,
+            expiresAt: decodedItem.expiresAt
         )
-        guard let item = Self.importable(rawItem, pairCode: code) else {
+        guard rawItem.itemId == itemId, rawItem.ciphertext == wireText,
+              rawItem.senderDevice == sender, rawItem.expiresAt == expiresAt,
+              let item = Self.importable(rawItem, secret: secret) else {
             throw CloudBackendError.badRequest("接力内容校验或解密失败，未保存")
         }
         let sourceTag = item.senderDevice == ReverseKeyboardEnvelope.deviceLabel
@@ -344,33 +552,43 @@ public final class ClipboardRelayService {
         return item
     }
 
-    /// 从 6 位匹配码通道拉取跨端剪贴板/验证码，并自动写入本地 ClipboardStore 供键盘顶栏全栏接管展示
-    public func pullLatest(pairCode: String) async throws -> [RelayedClipboardItem] {
+    /// 从高熵配对通道拉取跨端剪贴板/验证码（仅 LXRL2 密文，全部解密校验后写入本地 ClipboardStore）
+    public func pullLatest(channelSecret: String) async throws -> [RelayedClipboardItem] {
         try Self.enforceRelayPrivacy()
-        let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.isValidPairCode(code) else { throw CloudBackendError.badRequest("请输入 6 位数字匹配码") }
+        let secret = channelSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ClipboardRelayCrypto.isValidChannelSecret(secret) else {
+            throw CloudBackendError.badRequest("配对令牌无效，请重新生成并配对")
+        }
         let baseURL = CloudBackendConfig.load().normalizedBaseURL
-        guard let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: baseURL + "/api/v1/relay/clipboard?code=\(encoded)") else {
+        guard let url = URL(string: baseURL + "/api/v1/relay/clipboard") else {
             throw CloudBackendError.invalidURL
         }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(secret, forHTTPHeaderField: "X-Relay-Channel-Secret")
         try Self.enforceRelayPrivacy()
         NetworkAuditTracker.record(.relay)
-        let (data, resp) = try await session.data(from: url)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw CloudBackendError.serverError("拉取跨屏剪贴板失败")
+        }
+        if http.statusCode == 401 {
+            throw CloudBackendError.unauthorized("配对令牌无效或已失效，请重新生成并配对")
+        }
+        guard (200...299).contains(http.statusCode) else {
             throw CloudBackendError.serverError("拉取跨屏剪贴板失败")
         }
         struct Wrapper: Decodable {
             let items: [RelayedClipboardItem]
         }
         let wrapper = try JSONDecoder().decode(Wrapper.self, from: data)
-        let decryptedItems = wrapper.items.compactMap { Self.importable($0, pairCode: code) }.sorted { $0.id > $1.id }
+        let decryptedItems = wrapper.items.compactMap { Self.importable($0, secret: secret) }.sorted { $0.id > $1.id }
         if !wrapper.items.isEmpty && decryptedItems.isEmpty {
             throw CloudBackendError.badRequest("接力内容校验或解密失败，未保存")
         }
         var relayCfg = ClipboardRelayConfig.load()
-        guard relayCfg.pairCode == code else {
-            throw CloudBackendError.badRequest("匹配码已变化，未保存旧通道内容，请重新接收")
+        guard relayCfg.channelSecret == secret else {
+            throw CloudBackendError.badRequest("配对令牌已变化，未保存旧通道内容，请重新接收")
         }
         if let newest = decryptedItems.first {
             // 手动接收可恢复已删除的旧记录，但不能倒退实时接收游标。
@@ -388,24 +606,24 @@ public final class ClipboardRelayService {
         return decryptedItems
     }
 
-    /// 实时接收并保存到本地记录与顶栏待展示队列，不修改系统剪贴板。
+    /// 实时接收并保存到本地记录与顶栏待展示队列，不修改系统剪贴板（密钥仅走请求头，绝不进入 URL）。
     public func subscribeRealtimeStream(
-        pairCode: String,
+        channelSecret: String,
         onUpdate: @escaping @MainActor ([RelayedClipboardItem]) -> Void
     ) -> Task<Void, Never> {
-        let code = pairCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = channelSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         let streamSession = self.sseSession
         return Task {
-            while !Task.isCancelled && Self.isValidPairCode(code) {
+            while !Task.isCancelled && ClipboardRelayCrypto.isValidChannelSecret(secret) {
                 // 每次重连重新裁决；无痕拒绝应终止任务，而非进入网络失败重试。
                 do { try Self.enforceRelayPrivacy() } catch { return }
                 let baseURL = CloudBackendConfig.load().normalizedBaseURL
-                guard let encoded = code.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                      let url = URL(string: baseURL + "/api/v1/relay/stream?code=\(encoded)") else {
+                guard let url = URL(string: baseURL + "/api/v1/relay/stream") else {
                     break
                 }
                 var req = URLRequest(url: url)
                 req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                req.setValue(secret, forHTTPHeaderField: "X-Relay-Channel-Secret")
                 req.timeoutInterval = 30
                 do {
                     NetworkAuditTracker.record(.relay)
@@ -426,9 +644,9 @@ public final class ClipboardRelayService {
                               let parsed = try? JSONDecoder().decode(SSEWrapper.self, from: data),
                               !parsed.items.isEmpty else { continue }
 
-                        let opened = parsed.items.compactMap { Self.importable($0, pairCode: code) }.sorted { $0.id > $1.id }
+                        let opened = parsed.items.compactMap { Self.importable($0, secret: secret) }.sorted { $0.id > $1.id }
                         var relayCfg = ClipboardRelayConfig.load()
-                        guard relayCfg.autoRelayEnabled, relayCfg.pairCode == code else { return }
+                        guard relayCfg.autoRelayEnabled, relayCfg.channelSecret == secret else { return }
                         if let newest = opened.first, newest.id > relayCfg.lastPulledID {
                             let sourceTag = newest.senderDevice == ReverseKeyboardEnvelope.deviceLabel
                                 ? ClipboardItem.reverseKeyboardSourceTag

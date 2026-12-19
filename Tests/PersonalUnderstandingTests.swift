@@ -406,6 +406,7 @@ final class PersonalUnderstandingTests: PrivacyIsolatedTestCase {
         let before = try Data(contentsOf: fileURL)
         let values = [
             "LXBRIDGE1:fixture", "LXRECEIPT1:fixture", "LXRECEIPT2:fixture", "LXRL1:fixture",
+            "LXRL2:fixture", "LXR2.123456.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
             "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----",
             "password=fixture-only", "密码：fixture-only", "api_key: fixture-only",
             "access_token=fixture-only", "Authorization: Bearer fixture-token-only",

@@ -6,7 +6,7 @@
 --   3. consent_records —— 不可变隐私授权审计流水 (个保法/GDPR 双合规)
 --   4. typing_habit_events / ai_api_usage_logs / user_typing_profiles —— 物理分离的分析通道
 --   5. api_clients / b2b_audit_logs —— B 端企业 API 接入、Scope 白名单、计费与 180 天审计日志
---   6. clipboard_relays —— 6 位匹配码免登录跨设备实时剪贴板接力（对标微信输入法跨屏剪贴板）
+--   6. clipboard_relays_v2 —— 高熵通道密钥鉴权 + 强制 LXRL2 端到端密文跨设备剪贴板接力
 --   7. community_lexicons —— M4 词库社区 TSV 词包订阅仓库（对标 HeliBoard / WowType）
 -- ============================================================================
 
@@ -197,20 +197,27 @@ CREATE TABLE IF NOT EXISTS b2b_audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_b2b_audit_time ON b2b_audit_logs(created_at DESC);
 
--- 11. 跨设备实时剪贴板接力表 (6 位匹配码免登录秒传，对标微信输入法跨屏剪贴板)
-CREATE TABLE IF NOT EXISTS clipboard_relays (
+-- 11. 跨设备实时剪贴板接力表 v2 (高熵通道密钥鉴权 + 强制 LXRL2 AES-256-GCM 密文)
+-- 服务端只保存 channel_id 哈希、客户端 item_id、密文与 AAD 元数据；不存 pair_code、不存明文、不提取验证码。
+CREATE TABLE IF NOT EXISTS clipboard_relays_v2 (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    pair_code       TEXT NOT NULL,              -- 6 位数字匹配码，如 839204
-    content_text    TEXT NOT NULL,              -- 剪贴板文本或端到端密文
-    category        TEXT NOT NULL DEFAULT 'text',
-    extracted_code  TEXT,                       -- 若包含验证码则自动提取
-    sender_device   TEXT NOT NULL DEFAULT 'PC/Web',
+    channel_id      TEXT NOT NULL,              -- base64url(SHA-256("lingxi-relay-channel.v2|" || secretRawBytes))
+    item_id         TEXT NOT NULL,              -- 客户端随机 16 字节（32 位小写 hex），参与 AAD 绑定
+    ciphertext      TEXT NOT NULL,              -- 仅 LXRL2: base64(nonce||ciphertext||tag)
+    sender_device   TEXT NOT NULL DEFAULT 'Web/iPhone',
     created_at      INTEGER NOT NULL,
-    expires_at      INTEGER NOT NULL            -- 默认 10 分钟后自动过期清理
+    expires_at      INTEGER NOT NULL,           -- 到期后在任何 relay 访问/定时清扫时物理 DELETE
+    UNIQUE(channel_id, item_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_relay_code_time
-    ON clipboard_relays(pair_code, id DESC);
+CREATE INDEX IF NOT EXISTS idx_relay_v2_channel_time
+    ON clipboard_relays_v2(channel_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_relay_v2_expires
+    ON clipboard_relays_v2(expires_at);
+
+-- 旧版明文表（pair_code/content_text/extracted_code）已停用，启动时清理历史明文数据。
+DROP INDEX IF EXISTS idx_relay_code_time;
+DROP TABLE IF EXISTS clipboard_relays;
 
 -- 12. Apple 通行密钥 (WebAuthn/Passkey) 凭证表与一次性挑战表（对齐 Cloudflare Worker 端同名表）
 CREATE TABLE IF NOT EXISTS passkey_credentials (

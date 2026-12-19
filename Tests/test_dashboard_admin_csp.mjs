@@ -562,7 +562,113 @@ test("正常登录：lx_cf_token 正常持久化，且不写入任何管理员�
   assert.equal(meCall.headers.Authorization, "Bearer lxt.web-token");
 });
 
+// ---------------------------------------------------------------- relay 测试工具（LXRL2 互通向量）
+
+const RELAY_SECRET = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+const RELAY_TOKEN = `LXR2.294817.${RELAY_SECRET}`;
+
+function parseRelayToken(raw) {
+  const parts = String(raw).trim().split(".");
+  assert.equal(parts[0], "LXR2");
+  const b64 = parts[2].replace(/-/g, "+").replace(/_/g, "/") + "==";
+  return { pairCode: parts[1], secret: parts[2], secretBytes: new Uint8Array(Buffer.from(b64, "base64")) };
+}
+
+function bytesToB64u(bytes) {
+  return Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function deriveRelayKey(secretBytes) {
+  const enc = new TextEncoder();
+  const baseKey = await webcrypto.subtle.importKey("raw", secretBytes, "HKDF", false, ["deriveKey"]);
+  return webcrypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode("lingxi-relay-kdf-salt.v2"), info: enc.encode("lingxi-relay-aes256gcm.v2") },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["decrypt"]
+  );
+}
+
+async function relayChannelId(secretBytes) {
+  const enc = new TextEncoder();
+  const dom = enc.encode("lingxi-relay-channel.v2|");
+  const buf = new Uint8Array(dom.length + secretBytes.length);
+  buf.set(dom, 0);
+  buf.set(secretBytes, dom.length);
+  return bytesToB64u(new Uint8Array(await webcrypto.subtle.digest("SHA-256", buf)));
+}
+
+async function openRelayCiphertext(item, tokenInfo) {
+  assert.ok(item.ciphertext.startsWith("LXRL2:"));
+  const raw = new Uint8Array(Buffer.from(item.ciphertext.slice(6), "base64"));
+  const iv = raw.slice(0, 12);
+  const body = raw.slice(12);
+  const channelId = await relayChannelId(tokenInfo.secretBytes);
+  const key = await deriveRelayKey(tokenInfo.secretBytes);
+  const aad = new TextEncoder().encode(`LXRL2-AAD|v2|ch=${channelId}|item=${item.itemId}|sender=${item.senderDevice}|exp=${item.expiresAt}`);
+  const plain = await webcrypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, body);
+  return new TextDecoder().decode(plain);
+}
+
 // ================================================================ 事件绑定
+
+test("看板 relay：配对令牌校验、强制 LXRL2 加密、密钥只走请求头、流式 fetch 不再用 EventSource", async () => {
+  const html = await renderDashboard();
+  assert.ok(!html.includes("relay-e2ee"), "不得保留 E2EE 开关或明文回退");
+  assert.ok(!html.includes("LXRL1"), "看板不应再出现旧 LXRL1 协议");
+  assert.ok(!/EventSource\s*\(/.test(html), "看板不得使用无法设置请求头的 EventSource");
+  assert.ok(html.includes('id="relay-token"'), "看板应提供配对令牌输入框");
+
+  const storage = createStorage();
+  const routes = [
+    OPEN_ROUTE,
+    {
+      match: (url, method) => method === "POST" && url.startsWith("/api/v1/relay/clipboard"),
+      respond: () => stubResponse(201, { ok: true, id: 1 })
+    },
+    {
+      match: (url, method) => method === "GET" && url.startsWith("/api/v1/relay/clipboard"),
+      respond: () => stubResponse(200, { items: [] })
+    },
+    {
+      match: (url, method) => method === "GET" && url.startsWith("/api/v1/relay/stream"),
+      respond: () => ({ ok: false, status: 401, json: async () => ({ error: { code: "UNAUTHORIZED" } }), text: async () => "{}" })
+    }
+  ];
+  const { document, calls } = await runDashboard({ html, storage, routes, promptImpl: () => null });
+  await waitFor(() => document.byId.get("k-users").textContent === "3 / 2", { label: "KPI 渲染" });
+  const tokenEl = document.byId.get("relay-token");
+  const txtEl = document.byId.get("relay-txt");
+
+  // 6 位码不能单独作为桥接凭据
+  tokenEl.value = "294817";
+  document.dispatch("click", makeEvent(findByAction(document, "pushRelay")));
+  txtEl.value = "普通文本";
+  document.dispatch("click", makeEvent(findByAction(document, "pushRelay")));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.filter((c) => c.method === "POST" && c.url.startsWith("/api/v1/relay/clipboard")).length, 0, "仅 6 位码不得发起 relay 请求");
+
+  // 合法令牌：加密发送、AAD 正确可自解、服务端只看到密文
+  tokenEl.value = RELAY_TOKEN;
+  txtEl.value = "看板测试消息";
+  document.dispatch("click", makeEvent(findByAction(document, "pushRelay")));
+  await waitFor(() => calls.some((c) => c.method === "POST" && c.url.startsWith("/api/v1/relay/clipboard")), { label: "relay POST" });
+  const post = calls.find((c) => c.method === "POST" && c.url.startsWith("/api/v1/relay/clipboard"));
+  assert.equal(post.headers["X-Relay-Channel-Secret"], RELAY_SECRET);
+  assert.ok(!post.url.includes(RELAY_SECRET), "通道密钥不得出现在 URL");
+  const body = JSON.parse(post.body);
+  assert.ok(!post.body.includes("看板测试消息"), "发送请求体不得含明文");
+  assert.equal(await openRelayCiphertext(body, parseRelayToken(RELAY_TOKEN)), "看板测试消息");
+
+  // 连接实时通道：fetch + ReadableStream + 请求头鉴权
+  document.dispatch("click", makeEvent(findByAction(document, "connectSSE")));
+  await waitFor(() => calls.some((c) => c.url === "/api/v1/relay/stream"), { label: "relay stream 请求" });
+  const streamCall = calls.find((c) => c.url === "/api/v1/relay/stream");
+  assert.equal(streamCall.headers["X-Relay-Channel-Secret"], RELAY_SECRET, "实时流也必须用请求头携带密钥");
+  assert.equal(streamCall.headers.Accept, "text/event-stream");
+  assert.ok(!streamCall.url.includes("code="), "SSE URL 不得携带配对码或密钥");
+});
 
 test("事件绑定：tab 切换、data-action 委托、input/keydown 均通过 addEventListener 生效", async () => {
   const html = await renderDashboard();
@@ -606,16 +712,29 @@ test("事件绑定：tab 切换、data-action 委托、input/keydown 均通过 a
   profQ.dispatch("input", makeEvent(profQ));
   assert.match(document.byId.get("prof-tb").innerHTML, /demo/, "input 事件应触发画像重渲染");
 
-  // 4) keydown 事件（反向键盘 Enter 发送）
+  // 4) keydown 事件（反向键盘 Enter 发送，强制 LXRL2 E2EE）
   const rkb = document.byId.get("rkb-input");
   assert.equal(rkb.listenerCount("keydown"), 1, "反向键盘应通过 addEventListener 绑定 keydown");
-  document.byId.get("relay-code").value = "123456";
-  document.byId.get("relay-e2ee").checked = false; // 关闭 E2EE，直接观察 LXKB1 明文载荷
+  assert.equal(document.byId.get("relay-e2ee"), undefined, "已移除明文/E2EE 开关：dashboard 始终强制加密");
+  document.byId.get("relay-token").value = RELAY_TOKEN;
   rkb.value = "反向键盘内容";
   rkb.dispatch("keydown", makeEvent(rkb, { key: "Enter" }));
   await waitFor(() => calls.some((c) => c.method === "POST" && c.url === "/api/v1/relay/clipboard"), { label: "反向键盘发送请求" });
   const pushCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/relay/clipboard");
-  assert.match(pushCall.body, /LXKB1:/, "Enter 应触发反向键盘发送");
+  assert.equal(pushCall.headers["X-Relay-Channel-Secret"], RELAY_SECRET, "通道密钥必须走请求头");
+  assert.ok(!pushCall.url.includes(RELAY_SECRET), "通道密钥不得进入 URL");
+  const pushBody = JSON.parse(pushCall.body);
+  assert.ok(pushBody.ciphertext.startsWith("LXRL2:"), "Enter 应以 LXRL2 密文发送");
+  assert.ok(!pushCall.body.includes("LXKB1:"), "请求体不得出现明文反向键盘载荷");
+  assert.ok(!pushCall.body.includes("反向键盘内容"), "请求体不得出现明文内容");
+  assert.match(pushBody.itemId, /^[0-9a-f]{32}$/);
+  assert.equal(pushBody.senderDevice, "反向键盘");
+
+  // 浏览器必须能解开自己发出的 LXRL2 密文（验证 HKDF/AAD 布局与 Worker/Python 互通）
+  const worker = await importWorker();
+  const tokenInfo = parseRelayToken(RELAY_TOKEN);
+  const opened = await openRelayCiphertext(pushBody, tokenInfo);
+  assert.equal(opened, "LXKB1:反向键盘内容");
 
   // Shift+Enter 不应发送
   const sentCount = () => calls.filter((c) => c.method === "POST" && c.url === "/api/v1/relay/clipboard").length;

@@ -100,7 +100,8 @@ enum ClipboardClassifier {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.contains(SideloadConfigBridge.tokenPrefix)
             || trimmed.contains(KeyboardConfigTransfer.receiptPrefix)
-            || trimmed.contains(KeyboardDataReceipt.prefix) {
+            || trimmed.contains(KeyboardDataReceipt.prefix)
+            || trimmed.uppercased().contains(ClipboardRelayCrypto.pairingTokenPrefix + ".") {
             return true
         }
         guard !trimmed.isEmpty else { return false }

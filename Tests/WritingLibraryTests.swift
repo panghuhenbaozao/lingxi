@@ -108,20 +108,57 @@ final class WritingLibraryTests: XCTestCase {
         XCTAssertTrue(ClipboardRelayService.isValidPairCode("123456"))
         XCTAssertFalse(ClipboardRelayService.isValidPairCode("1234"))
         XCTAssertFalse(ClipboardRelayService.isValidPairCode("１２３４５６"))
-        XCTAssertNil(ClipboardRelayCrypto.openForImport("LXRL1:broken", pairCode: "123456"))
-        XCTAssertNil(ClipboardRelayCrypto.openForImport("LXBRIDGE1:private", pairCode: "123456"))
+        let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        let itemId = "00112233445566778899aabbccddeeff"
+        XCTAssertNil(ClipboardRelayCrypto.openForImport("LXRL1:broken", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport("LXRL2:broken", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport("LXBRIDGE1:private", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport("网页端明文消息", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
+        XCTAssertFalse(ClipboardRelayCrypto.isValidChannelSecret("123456"))
     }
 
     func testRelayHandlesEnvelopeWhitespaceWithoutImportingWrongKeyOrEmbeddedTokens() throws {
-        let sealed = try ClipboardRelayCrypto.seal("普通项目消息", pairCode: "123456")
-        XCTAssertEqual(ClipboardRelayCrypto.openForImport(" \n" + sealed + "\n ", pairCode: "123456"), "普通项目消息")
-        XCTAssertNil(ClipboardRelayCrypto.openForImport(sealed, pairCode: "654321"))
-        XCTAssertNil(ClipboardRelayCrypto.openForImport("说明：LXBRIDGE1:private", pairCode: "123456"))
+        let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        let itemId = "00112233445566778899aabbccddeeff"
+        let expiresAt = 1_700_000_600
+        let sealed = try ClipboardRelayCrypto.seal("普通项目消息", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: expiresAt)
+        XCTAssertTrue(sealed.hasPrefix(ClipboardRelayCrypto.prefix))
+        XCTAssertEqual(ClipboardRelayCrypto.openForImport(" \n" + sealed + "\n ", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: expiresAt), "普通项目消息")
+        let wrongSecret = ClipboardRelayCrypto.generateChannelSecret()
+        XCTAssertNil(ClipboardRelayCrypto.openForImport(sealed, secret: wrongSecret, itemId: itemId, senderDevice: "iPhone", expiresAt: expiresAt))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport(sealed, secret: secret, itemId: "ffeeddccbbaa99887766554433221100", senderDevice: "iPhone", expiresAt: expiresAt))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport(sealed, secret: secret, itemId: itemId, senderDevice: "Mac", expiresAt: expiresAt))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport(sealed, secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: expiresAt + 1))
+        XCTAssertNil(ClipboardRelayCrypto.openForImport("说明：LXBRIDGE1:private", secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: expiresAt))
+    }
+
+    func testRelayPairingTokenChannelIdAndCrossLanguageVector() throws {
+        let secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        let token = try XCTUnwrap(ClipboardRelayCrypto.makePairingToken(pairCode: "123456", secret: secret))
+        XCTAssertTrue(token.hasPrefix("LXR2.123456."))
+        let parsed = try XCTUnwrap(ClipboardRelayCrypto.parsePairingToken("  " + token + "\n"))
+        XCTAssertEqual(parsed.pairCode, "123456")
+        XCTAssertEqual(parsed.secret, secret)
+        XCTAssertNil(ClipboardRelayCrypto.parsePairingToken("LXR2.12345." + secret))
+        XCTAssertNil(ClipboardRelayCrypto.parsePairingToken("LXR1.123456." + secret))
+        XCTAssertNil(ClipboardRelayCrypto.channelId(forSecret: "123456"))
+        XCTAssertEqual(ClipboardRelayCrypto.channelId(forSecret: secret), "Xir-o1foZrKmCKnNSRB1qKsOM_itQLhi8OhWQXSKBQg")
+
+        // Python/Node 生成的同一测试向量：Swift 必须能解开，证明 HKDF/AAD/LXRL2 字节布局一致
+        let vector = "LXRL2:AAECAwQFBgcICQoLqm+NddVRhLTk1M31osaWpWSnowmN7QsEWvXsc8v/Qw8YZo/NQ8c="
+        let itemId = "00112233445566778899aabbccddeeff"
+        XCTAssertEqual(ClipboardRelayCrypto.open(vector, secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_600), "跨屏验证码 654321")
+        XCTAssertNil(ClipboardRelayCrypto.open(vector, secret: secret, itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_601))
+        XCTAssertNil(ClipboardRelayCrypto.open(vector, secret: secret, itemId: itemId, senderDevice: "Mac", expiresAt: 1_700_000_600))
+        XCTAssertNil(ClipboardRelayCrypto.open(vector, secret: ClipboardRelayCrypto.generateChannelSecret(), itemId: itemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
     }
 
     func testEmbeddedConfigurationTokensNeverEnterOrdinaryClipboardOrRelayUpload() {
         XCTAssertTrue(ClipboardClassifier.isSensitiveContent("请导入：" + SideloadConfigBridge.tokenPrefix + "private"))
         XCTAssertTrue(ClipboardClassifier.isSensitiveContent("回执\n" + KeyboardConfigTransfer.receiptPrefix + "private"))
+        let relayToken = ClipboardRelayCrypto.makePairingToken(pairCode: "123456", secret: ClipboardRelayCrypto.generateChannelSecret()) ?? ""
+        XCTAssertTrue(ClipboardClassifier.isSensitiveContent(relayToken), "高熵配对令牌不得进入剪贴板历史或 AI 上下文")
+        XCTAssertTrue(ClipboardClassifier.isSensitiveContent("LXRL2:AAECAwQFBgcICQoL"), "LXRL2 密文不应被当普通剪贴板内容保存")
         XCTAssertFalse(ClipboardClassifier.isSensitiveContent("普通项目消息"))
     }
 

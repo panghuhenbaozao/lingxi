@@ -171,14 +171,16 @@ final class FlagshipFeaturePart3Tests: XCTestCase {
         let c2 = AIClient(timeout: 45)
         XCTAssertTrue(c1 !== c2)
 
-        // 3. 跨屏接力密文前缀拦截与敏感内容防写入校验
-        let sealed = try ClipboardRelayCrypto.seal("验证码 668899", pairCode: "123456")
+        // 3. 跨屏接力 LXRL2 密文校验：错密钥/AAD 篡改一律返回 nil（fail closed，绝不回退明文）
+        let relaySecret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        let relayItemId = "00112233445566778899aabbccddeeff"
+        let sealed = try ClipboardRelayCrypto.seal("验证码 668899", secret: relaySecret, itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600)
         XCTAssertTrue(sealed.hasPrefix(ClipboardRelayCrypto.prefix))
-        let wrongOpen = ClipboardRelayCrypto.open(sealed, pairCode: "654321")
-        XCTAssertTrue(wrongOpen.hasPrefix(ClipboardRelayCrypto.prefix), "错码解不开时保留密文前缀以便客户端拦截不污染剪贴板")
-        let rightOpen = ClipboardRelayCrypto.open(sealed, pairCode: "123456")
+        XCTAssertNil(ClipboardRelayCrypto.open(sealed, secret: ClipboardRelayCrypto.generateChannelSecret(), itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
+        XCTAssertNil(ClipboardRelayCrypto.open(sealed, secret: relaySecret, itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_601))
+        let rightOpen = ClipboardRelayCrypto.open(sealed, secret: relaySecret, itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600)
         XCTAssertEqual(rightOpen, "验证码 668899")
-        XCTAssertFalse(rightOpen.hasPrefix(ClipboardRelayCrypto.prefix))
+        XCTAssertFalse(rightOpen?.hasPrefix(ClipboardRelayCrypto.prefix) ?? true)
     }
 
     func testV67EmbeddedStreamErrorParsingAndPinyinThreadSafety() throws {

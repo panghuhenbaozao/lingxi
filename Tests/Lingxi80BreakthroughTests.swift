@@ -193,11 +193,13 @@ final class Lingxi80BreakthroughTests: XCTestCase {
     }
 
     func testReverseKeyboardEnvelopeAndZeroSecretRecipePack() throws {
-        let code = "654321"
+        let secret = ClipboardRelayCrypto.generateChannelSecret()
+        let itemId = ClipboardRelayCrypto.generateItemId()
+        let expiresAt = Int(Date().timeIntervalSince1970) + 600
         let wrapped = ReverseKeyboardEnvelope.wrap("从电脑机械键盘直接发给 iPhone 光标")
-        let sealed = try ClipboardRelayCrypto.seal(wrapped, pairCode: code)
+        let sealed = try ClipboardRelayCrypto.seal(wrapped, secret: secret, itemId: itemId, senderDevice: "反向键盘", expiresAt: expiresAt)
         XCTAssertTrue(sealed.hasPrefix(ClipboardRelayCrypto.prefix))
-        let opened = try XCTUnwrap(ClipboardRelayCrypto.openForImport(sealed, pairCode: code))
+        let opened = try XCTUnwrap(ClipboardRelayCrypto.openForImport(sealed, secret: secret, itemId: itemId, senderDevice: "反向键盘", expiresAt: expiresAt))
         let unwrapped = ReverseKeyboardEnvelope.unwrap(opened)
         XCTAssertTrue(unwrapped.isReverseKeyboard)
         XCTAssertEqual(unwrapped.text, "从电脑机械键盘直接发给 iPhone 光标")

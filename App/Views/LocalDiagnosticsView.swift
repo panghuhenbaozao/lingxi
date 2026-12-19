@@ -231,7 +231,7 @@ struct LocalDiagnosticsView: View {
                                 Text(entry.host)
                                     .font(.footnote.weight(.semibold))
                                 Spacer()
-                                Text(entry.redactedCount > 0 ? "已拦截 \(entry.redactedCount) 处" : "无敏感词")
+                                Text(entry.redactedCount > 0 ? "已拦截 \(entry.redactedCount) 处" : (entry.textRedacted ? "无敏感词" : "文字未脱敏"))
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(entry.redactedCount > 0 ? Color(Design.Palette.success) : Color(Design.Palette.stone))
                             }
@@ -240,7 +240,20 @@ struct LocalDiagnosticsView: View {
                                     .font(.caption)
                                     .foregroundStyle(Color(Design.Palette.accent))
                             }
-                            Text(entry.sanitizedPreview)
+                            if entry.imageUnredacted || entry.audioUnredacted || entry.personalContextIncluded {
+                                HStack(spacing: 6) {
+                                    if entry.imageUnredacted {
+                                        LXTag(text: "图片像素未脱敏", tint: Color(Design.Palette.warning), filled: true)
+                                    }
+                                    if entry.audioUnredacted {
+                                        LXTag(text: "原始音频未脱敏", tint: Color(Design.Palette.warning), filled: true)
+                                    }
+                                    if entry.personalContextIncluded {
+                                        LXTag(text: entry.textRedacted ? "个人上下文已随文字脱敏" : "含个人上下文", tint: Color(Design.Palette.slate))
+                                    }
+                                }
+                            }
+                            Text(entry.sanitizedPreview.isEmpty ? "（无文本预览）" : entry.sanitizedPreview)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(Color(Design.Palette.stone))
                                 .lineLimit(2)

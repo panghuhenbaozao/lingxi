@@ -288,12 +288,14 @@ final class FlagshipFeaturePart1Tests: XCTestCase {
         XCTAssertEqual(customMatch?.command, "帮我委婉拒绝加班")
         XCTAssertEqual(customMatch?.triggerPrefix, "!ai")
 
-        // 5. 跨屏剪贴板端到端加密信封（LXRL1: AES-256-GCM 往返 + 错码拒解 + 明文直通兼容）
-        let sealedRelay = try ClipboardRelayCrypto.seal("跨屏验证码 654321", pairCode: "294817")
+        // 5. 跨屏剪贴板端到端加密信封（LXRL2: 高熵密钥 HKDF+AES-256-GCM 往返 + AAD 绑定 + 明文拒绝）
+        let relaySecret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        let relayItemId = "00112233445566778899aabbccddeeff"
+        let sealedRelay = try ClipboardRelayCrypto.seal("跨屏验证码 654321", secret: relaySecret, itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600)
         XCTAssertTrue(sealedRelay.hasPrefix(ClipboardRelayCrypto.prefix))
         XCTAssertFalse(sealedRelay.contains("654321"))
-        XCTAssertEqual(ClipboardRelayCrypto.open(sealedRelay, pairCode: "294817"), "跨屏验证码 654321")
-        XCTAssertNotEqual(ClipboardRelayCrypto.open(sealedRelay, pairCode: "999999"), "跨屏验证码 654321")
-        XCTAssertEqual(ClipboardRelayCrypto.open("网页端明文消息", pairCode: "294817"), "网页端明文消息")
+        XCTAssertEqual(ClipboardRelayCrypto.open(sealedRelay, secret: relaySecret, itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600), "跨屏验证码 654321")
+        XCTAssertNil(ClipboardRelayCrypto.open(sealedRelay, secret: ClipboardRelayCrypto.generateChannelSecret(), itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
+        XCTAssertNil(ClipboardRelayCrypto.open("网页端明文消息", secret: relaySecret, itemId: relayItemId, senderDevice: "iPhone", expiresAt: 1_700_000_600))
     }
 }

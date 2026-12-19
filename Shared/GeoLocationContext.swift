@@ -1,6 +1,11 @@
 import Foundation
 
-// MARK: - 实时地理位置感知与周边 POI 自学习上下文（100% 本机 App Group，绝不上云）
+// MARK: - 实时地理位置感知与周边 POI 自学习上下文
+// 隐私边界说明（P0-5）：
+// - 位置结果（省/市/区县/街道、附近地标词、拼音与权重）写入 App Group `lingxi_geo_context.json`，仅在本机保存，不上传到灵犀账号或灵犀服务器。
+// - 解析地址与扫描周边地标时，会调用 Apple 系统服务 CoreLocation / CLGeocoder / MapKit，相关坐标与查询请求会发送给 Apple 系统服务。
+// - 仅当用户在「实时地名词库」中显式开启「AI 写作参考所在城市和时段」后（默认关闭，首次开启需确认），
+//   `aiTimeLocationPromptSuffix(now:)` 产出的城市/区县、附近地标词与时段才会附加到 AI 系统提示，并随请求发送给用户配置的 AI 服务商；不会发送精确经纬度或门牌号。
 
 struct GeoPOIEntry: Codable, Identifiable, Equatable, Hashable {
     var id: String { "\(word)|\(pinyin)" }
@@ -28,7 +33,7 @@ struct GeoPOIEntry: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-/// 本机实时地理位置与周边高频地标词库快照（由主 App CoreLocation + MapKit 静默采集，键盘零延迟读取）。
+/// 本机实时地理位置与周边高频地标词库快照（由主 App 调用 CoreLocation 定位并经 CLGeocoder / MapKit 解析，结果仅存本机 App Group，键盘零延迟读取）。
 struct GeoLocationContext: Codable, Equatable {
     var province: String = ""
     var city: String = ""
@@ -191,7 +196,8 @@ struct GeoLocationContext: Codable, Equatable {
         return Array((sortedExact + sortedPrefix).prefix(limit))
     }
 
-    /// 为 AI 助手提供脱敏时空上下文（仅包含城市/区县与当前时段，不暴露精确门牌或经纬度）。
+    /// 为 AI 助手提供脱敏时空上下文（仅包含城市/区县、附近地标词与当前时段，不暴露精确门牌或经纬度）。
+    /// 仅在用户显式开启 `LingxiSettings.aiGeoContextEnabled`（默认关闭）时，才会由 AI 请求系统提示拼接并发送给用户配置的 AI 服务商。
     func aiTimeLocationPromptSuffix(now: Date = Date()) -> String {
         guard isPopulated else { return "" }
         let cal = Calendar(identifier: .gregorian)

@@ -65,6 +65,21 @@ enum NetworkAuditTracker {
     }
 }
 
+/// 一次 AI 外发请求实际携带的载荷范围：仅文本 / 文本+图片像素 / 原始音频。
+enum OutboundPayloadScope: String, Equatable {
+    case text
+    case textAndImage
+    case audio
+
+    var displayName: String {
+        switch self {
+        case .text: return "文本"
+        case .textAndImage: return "文本+图片"
+        case .audio: return "原始音频"
+        }
+    }
+}
+
 /// 灵犀 8.0 · 玻璃盒出网脱敏审计条目（纯内存环形缓冲，绝不落盘、绝不保存原始敏感明文）：
 /// 让用户亲眼验证「实际发往外网的到底是什么、拦下了哪些敏感信息」。
 struct OutboundPrivacyAuditEntry: Identifiable, Equatable {
@@ -77,6 +92,15 @@ struct OutboundPrivacyAuditEntry: Identifiable, Equatable {
     let categories: [String]
     let sanitizedPreview: String
     let payloadBytes: Int
+    let payloadScope: OutboundPayloadScope
+    /// 文本提示词/系统上下文是否经过护盾脱敏
+    let textRedacted: Bool
+    /// 图片像素原样发送（无本地像素脱敏/遮挡）
+    let imageUnredacted: Bool
+    /// 原始音频原样发送（无法在发送前脱敏）
+    let audioUnredacted: Bool
+    /// 请求是否附带了人设/知识卡/习惯/记忆/位置等个人上下文
+    let personalContextIncluded: Bool
 
     init(
         id: UUID = UUID(),
@@ -87,7 +111,12 @@ struct OutboundPrivacyAuditEntry: Identifiable, Equatable {
         redactedCount: Int,
         categories: [String],
         sanitizedPreview: String,
-        payloadBytes: Int
+        payloadBytes: Int,
+        payloadScope: OutboundPayloadScope = .text,
+        textRedacted: Bool = false,
+        imageUnredacted: Bool = false,
+        audioUnredacted: Bool = false,
+        personalContextIncluded: Bool = false
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -98,6 +127,11 @@ struct OutboundPrivacyAuditEntry: Identifiable, Equatable {
         self.categories = categories
         self.sanitizedPreview = sanitizedPreview
         self.payloadBytes = payloadBytes
+        self.payloadScope = payloadScope
+        self.textRedacted = textRedacted
+        self.imageUnredacted = imageUnredacted
+        self.audioUnredacted = audioUnredacted
+        self.personalContextIncluded = personalContextIncluded
     }
 }
 
@@ -112,7 +146,13 @@ enum OutboundPrivacyAuditTrail {
         shieldEnabled: Bool,
         redactedCategories: [String],
         sanitizedText: String,
-        isIncognito: Bool
+        isIncognito: Bool,
+        customTerms: [String] = [],
+        payloadScope: OutboundPayloadScope = .text,
+        textRedacted: Bool? = nil,
+        imageUnredacted: Bool = false,
+        audioUnredacted: Bool = false,
+        personalContextIncluded: Bool = false
     ) {
         let host = URLComponents(string: endpointURL)?.host ?? "external"
         let uniqueCats = Array(Set(redactedCategories)).sorted()
@@ -120,7 +160,9 @@ enum OutboundPrivacyAuditTrail {
         if isIncognito {
             preview = "[无痕模式已隐藏文本预览]"
         } else {
-            let singleLine = Redactor.redact(sanitizedText)
+            // 预览永不留存原始敏感串：先按护盾规则（含自定义私密词）脱敏，再过 Redactor 兜底密钥/证件/手机号。
+            let shieldSafe = AIPrivacyShield.sanitize(sanitizedText, customTerms: customTerms).sanitizedText
+            let singleLine = Redactor.redact(shieldSafe)
                 .replacingOccurrences(of: "\r\n", with: " ")
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,7 +175,12 @@ enum OutboundPrivacyAuditTrail {
             redactedCount: redactedCategories.count,
             categories: uniqueCats,
             sanitizedPreview: preview,
-            payloadBytes: sanitizedText.utf8.count
+            payloadBytes: sanitizedText.utf8.count,
+            payloadScope: payloadScope,
+            textRedacted: textRedacted ?? shieldEnabled,
+            imageUnredacted: imageUnredacted,
+            audioUnredacted: audioUnredacted,
+            personalContextIncluded: personalContextIncluded
         )
         lock.lock()
         ring.insert(entry, at: 0)

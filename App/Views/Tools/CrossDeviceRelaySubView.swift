@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - L2 工具子页 1：跨屏剪贴板接力 (6 位码)
+// MARK: - L2 工具子页 1：跨屏剪贴板接力 (高熵配对令牌 LXR2)
 
 struct CrossDeviceRelaySubView: View {
     @EnvironmentObject private var appState: AppState
@@ -13,9 +13,11 @@ struct CrossDeviceRelaySubView: View {
 
     private var isRelaying: Bool { isPushing || isPulling }
 
+    /// 只有高熵通道密钥有效时才允许云端接力；6 位码仅作显示与局域网互传，不能单独建立通道
     private var isCodeValid: Bool {
         relayConfig.pairCode.count == 6 && !relayConfig.pairCode.contains(where: { !$0.isNumber })
     }
+    private var isTokenValid: Bool { relayConfig.hasValidChannelSecret && !relayConfig.pairingToken.isEmpty }
 
     private var dashboardURL: String {
         "\(appState.cloudConfig.normalizedBaseURL)/dashboard"
@@ -30,7 +32,7 @@ struct CrossDeviceRelaySubView: View {
                         Text("跨屏剪贴板与电脑反向键盘")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(Design.Palette.ink))
-                        Text("输入同一个 6 位码，电脑浏览器既可秒传文字，也可直接当外接键盘按 Enter 端到端加密打字，实时落入手机顶栏「落入光标」。敏感证件号与密码自动拦截。")
+                        Text("复制下方配对令牌到电脑浏览器，即可秒传文字或直接当外接键盘按 Enter 端到端加密打字，实时落入手机顶栏「落入光标」。全程强制加密，敏感证件号与密码自动拦截。")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                             .fixedSize(horizontal: false, vertical: true)
@@ -40,48 +42,69 @@ struct CrossDeviceRelaySubView: View {
             }
 
             Section {
-                HStack(spacing: 10) {
-                    TextField("000000", text: $relayConfig.pairCode)
-                        .keyboardType(.numberPad)
-                        .focused($codeFocused)
-                        .font(.title.weight(.bold).monospaced())
-                        .kerning(6)
-                        .foregroundStyle(isCodeValid ? Color(Design.Palette.ink) : Color(Design.Palette.error))
-                        .onChange(of: relayConfig.pairCode) { newValue in
-                            let digits = String(newValue.filter(\.isNumber).prefix(6))
-                            if digits != newValue { relayConfig.pairCode = digits }
-                            if digits.count == 6 { relayConfig.save() }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Text("配对码")
+                            .font(.caption)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                            .frame(width: 52, alignment: .leading)
+                        TextField("000000", text: $relayConfig.pairCode)
+                            .keyboardType(.numberPad)
+                            .focused($codeFocused)
+                            .font(.title3.weight(.bold).monospaced())
+                            .kerning(4)
+                            .foregroundStyle(isCodeValid ? Color(Design.Palette.ink) : Color(Design.Palette.error))
+                            .onChange(of: relayConfig.pairCode) { newValue in
+                                let digits = String(newValue.filter(\.isNumber).prefix(6))
+                                if digits != newValue { relayConfig.pairCode = digits }
+                                if digits.count == 6 { relayConfig.save() }
+                            }
+                            .accessibilityLabel("配对码")
+
+                        Button {
+                            relayConfig.rotateChannel()
+                            relayConfig.save()
+                            relayToast = "已换成新的配对码与通道密钥"
+                        } label: {
+                            Label("换码", systemImage: "arrow.clockwise")
                         }
-                        .accessibilityLabel("6 位匹配码")
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        UIPasteboard.general.string = relayConfig.pairCode
-                        relayToast = "已复制匹配码"
-                    } label: {
-                        Image(systemName: "doc.on.doc")
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false))
                     }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: false))
-                    .disabled(!isCodeValid)
-                    .accessibilityLabel("复制匹配码")
 
-                    Button {
-                        relayConfig.pairCode = ClipboardRelayService.generateSixDigitCode()
-                        relayConfig.save()
-                        relayToast = "已换成新的匹配码"
-                    } label: {
-                        Label("换码", systemImage: "arrow.clockwise")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("配对令牌（电脑端粘贴用）")
+                            .font(.caption)
+                            .foregroundStyle(Color(Design.Palette.stone))
+                        Text(relayConfig.pairingToken)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(Color(Design.Palette.charcoal))
+                            .lineLimit(3)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: Design.Radius.input, style: .continuous))
+                        Button {
+                            UIPasteboard.general.string = relayConfig.pairingToken
+                            relayToast = "已复制配对令牌，粘贴到电脑浏览器即可配对"
+                        } label: {
+                            Label("复制配对令牌", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
+                        .disabled(!isTokenValid)
                     }
-                    .buttonStyle(LXCapsuleButtonStyle(prominent: false))
                 }
                 .padding(.vertical, 4)
             } header: {
-                Text("匹配码")
+                Text("配对令牌")
             } footer: {
                 if !isCodeValid {
-                    Text("匹配码需要是 6 位数字。")
+                    Text("配对码需要是 6 位数字。")
                         .foregroundStyle(Color(Design.Palette.error))
+                } else if !isTokenValid {
+                    Text("通道密钥缺失，请点「换码」重新生成配对令牌。")
+                        .foregroundStyle(Color(Design.Palette.error))
+                } else {
+                    Text("配对令牌包含高熵通道密钥，仅保存在本机；请勿分享给他人。")
                 }
             }
 
@@ -115,7 +138,7 @@ struct CrossDeviceRelaySubView: View {
                     }
                     .buttonStyle(LXCapsuleButtonStyle(prominent: false, wide: true))
                 }
-                .disabled(isRelaying || !isCodeValid)
+                .disabled(isRelaying || !isTokenValid)
                 .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
 
                 LXToggleRow(
@@ -151,7 +174,7 @@ struct CrossDeviceRelaySubView: View {
                     }
                     .padding(10)
                     .background(Color(Design.Palette.surface), in: RoundedRectangle(cornerRadius: Design.Radius.input, style: .continuous))
-                    stepRow(2, "输入和手机上相同的 6 位匹配码")
+                    stepRow(2, "在「跨屏剪贴板」粘贴手机上复制的配对令牌（LXR2 开头）")
                     stepRow(3, "用「电脑反向键盘」按 Enter 直接加密推送，或在手机点「接收」后在键盘顶栏点「落入光标」一键上屏")
                 }
                 .padding(.vertical, 4)
@@ -200,14 +223,14 @@ struct CrossDeviceRelaySubView: View {
         relayConfig.save()
         Task {
             do {
-                let item = try await ClipboardRelayService.shared.push(text: content, pairCode: relayConfig.pairCode)
+                let item = try await ClipboardRelayService.shared.push(text: content, channelSecret: relayConfig.channelSecret)
                 await MainActor.run {
                     isPushing = false
                     appState.refreshAll()
                     if let code = item.extractedCode {
-                        relayToast = "已发送到匹配码 \(item.pairCode)（识别到验证码 \(code)）"
+                        relayToast = "已加密发送到配对通道 \(relayConfig.pairCode)（识别到验证码 \(code)）"
                     } else {
-                        relayToast = "已发送到匹配码 \(item.pairCode)"
+                        relayToast = "已加密发送到配对通道 \(relayConfig.pairCode)"
                     }
                 }
             } catch {
@@ -224,20 +247,18 @@ struct CrossDeviceRelaySubView: View {
         relayConfig.save()
         Task {
             do {
-                let items = try await ClipboardRelayService.shared.pullLatest(pairCode: relayConfig.pairCode)
+                let items = try await ClipboardRelayService.shared.pullLatest(channelSecret: relayConfig.channelSecret)
                 await MainActor.run {
                     isPulling = false
                     appState.refreshAll()
                     if let first = items.first {
-                        if first.contentText.hasPrefix(ClipboardRelayCrypto.prefix) {
-                            relayToast = "收到加密剪贴板但 6 位匹配码不匹配，未能解密"
-                        } else if appState.clipboardItems.contains(where: { $0.text == first.contentText }) {
+                        if appState.clipboardItems.contains(where: { $0.text == first.contentText }) {
                             relayToast = "已加入剪贴板记录，点记录可复制：「\(first.contentText.prefix(24))」"
                         } else {
                             relayToast = "已收到内容，但未保存在本机。请检查存储空间后重试接收。"
                         }
                     } else {
-                        relayToast = "匹配码 \(relayConfig.pairCode) 上还没有内容"
+                        relayToast = "配对通道 \(relayConfig.pairCode) 上还没有内容"
                     }
                 }
             } catch {

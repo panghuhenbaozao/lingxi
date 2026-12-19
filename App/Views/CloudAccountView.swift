@@ -35,7 +35,24 @@ struct CloudAccountView: View {
     /// 同步看板汇总：需要打开词库并读取约 10 个文件，只在进入页面与同步完成后计算
     @State private var namespaceSummaries: [CloudBackendClient.NamespaceSyncSummary] = []
 
+    // 同步主密钥（客户端持有的 E2EE 主密钥）
+    @State private var syncKeyStatus: CloudBackendClient.SyncKeyStatus = .notConfigured
+    @State private var syncKeySheet: SyncKeySheet?
+    @State private var importRecoveryKeyInput: String = ""
+    @State private var importRecoveryKeyError: String?
+    @State private var isUpdatingSyncKey: Bool = false
+    @State private var recoveryKeyCopied: Bool = false
+    @State private var displayedRecoveryKey: String?
+    @State private var showRegenerateSyncKeyConfirm: Bool = false
+
     private static let minRotationPasswordLength = 8
+
+    private enum SyncKeySheet: String, Identifiable {
+        case showRecoveryKey
+        case importRecoveryKey
+
+        var id: String { rawValue }
+    }
 
     private var isSignedIn: Bool { appState.isCloudAuthenticated }
 
@@ -62,6 +79,7 @@ struct CloudAccountView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showSignInSheet, onDismiss: {
             namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+            refreshSyncKeyStatus()
         }) {
             AppleStyleSignInSheet()
         }
@@ -71,6 +89,16 @@ struct CloudAccountView: View {
             rotationError = nil
         }) {
             passwordRotationSheet
+        }
+        .sheet(item: $syncKeySheet, onDismiss: {
+            // 恢复密钥只在展示页内短暂持有，关闭后立即从视图状态清除。
+            displayedRecoveryKey = nil
+            recoveryKeyCopied = false
+        }) { sheet in
+            syncKeySheetView(sheet)
+        }
+        .onChange(of: appState.isCloudAuthenticated) { _ in
+            refreshSyncKeyStatus()
         }
         .onChange(of: selectedAvatarItem) { newItem in
             guard let newItem else { return }
@@ -90,6 +118,7 @@ struct CloudAccountView: View {
         }
         .task {
             namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+            refreshSyncKeyStatus()
             await appState.refreshHabitProfile()
         }
         .confirmationDialog("清除全部习惯画像？", isPresented: $showClearHabitConfirm, titleVisibility: .visible) {
@@ -208,7 +237,12 @@ struct CloudAccountView: View {
             Text(appState.cloudConfig.email.isEmpty ? "已通过 API Key 连接" : appState.cloudConfig.email)
                 .font(.subheadline)
                 .foregroundStyle(Color(Design.Palette.stone))
-            LXTag(text: "云端在线 · 端到端加密", icon: "icloud.fill", tint: Color(Design.Palette.success), filled: true)
+            LXTag(
+                text: syncKeyStatus.isConfigured ? "云端在线 · 内容加密同步" : "云端在线 · 同步密钥未配置",
+                icon: syncKeyStatus.isConfigured ? "lock.fill" : "exclamationmark.triangle.fill",
+                tint: syncKeyStatus.isConfigured ? Color(Design.Palette.success) : Color(Design.Palette.warning),
+                filled: true
+            )
 
             if appState.userAvatarImage == nil {
                 HStack(spacing: 12) {
@@ -259,7 +293,7 @@ struct CloudAccountView: View {
             Text("还没有登录")
                 .font(.title3.bold())
                 .foregroundStyle(Color(Design.Palette.ink))
-            Text("不登录也能使用全部打字功能。登录后可以在多台设备间加密同步词库、外观和设置。")
+            Text("不登录也能使用全部打字功能。登录并配置同步主密钥后，可以在多台设备间加密同步词库、外观和设置。")
                 .font(.footnote)
                 .foregroundStyle(Color(Design.Palette.stone))
                 .multilineTextAlignment(.center)
@@ -282,7 +316,7 @@ struct CloudAccountView: View {
         return Section {
             LXToggleRow(
                 "自动同步",
-                subtitle: "数据变化后自动加密上传，其他设备会收到更新",
+                subtitle: "配置同步主密钥后，数据变化会自动加密上传，其他设备会收到更新",
                 isOn: $appState.cloudConfig.autoSyncEnabled
             )
 
@@ -318,6 +352,8 @@ struct CloudAccountView: View {
                 }
             }
             .padding(.vertical, 4)
+
+            syncKeyRow
 
             Button {
                 Task { await triggerSyncNow() }
@@ -361,7 +397,248 @@ struct CloudAccountView: View {
         } header: {
             Text("云同步")
         } footer: {
-            Text("同步内容在本机加密后才上传，服务器看不到。AI 的 API 密钥和本地保险箱不参与同步，只留在这台设备上。")
+            Text("同步内容在本机用客户端同步密钥加密后才上传，服务器只保存密文与同步元数据（如数据类别、键名、时间、设备标识），看不到词条、短语和设置等具体内容。AI 的 API 密钥和本地保险箱不参与同步，只留在这台设备上。")
+        }
+    }
+
+    // MARK: - 2.1 同步主密钥（客户端持有的 E2EE 主密钥）
+
+    private var syncKeyStatusTitle: String {
+        switch syncKeyStatus {
+        case .notConfigured: return "未配置（同步已暂停）"
+        case .passwordDerived: return "由登录密码派生"
+        case .randomRecoveryKey: return "本机随机主密钥"
+        case .importedRecoveryKey: return "已导入恢复密钥"
+        case .configuredUnknownSource: return "已配置"
+        }
+    }
+
+    private var syncKeyStatusTint: Color {
+        syncKeyStatus.isConfigured ? Color(Design.Palette.success) : Color(Design.Palette.warning)
+    }
+
+    @ViewBuilder
+    private var syncKeyRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                LXIconTile(icon: syncKeyStatus.isConfigured ? "key.fill" : "key", tint: syncKeyStatusTint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("同步主密钥")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.ink))
+                    Text(syncKeyStatusTitle)
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                }
+                Spacer(minLength: 6)
+                LXTag(
+                    text: syncKeyStatus.isConfigured ? "已配置" : "未配置",
+                    tint: syncKeyStatusTint,
+                    filled: syncKeyStatus.isConfigured
+                )
+            }
+
+            switch syncKeyStatus {
+            case .notConfigured:
+                Text("当前登录方式没有独立的同步主密钥。为避免把可由服务器材料推导的密钥用于加密，同步在上传任何内容前会被拒绝。请生成一个随机 256 位主密钥（离线保存恢复密钥），或导入已有恢复密钥。")
+                    .font(.caption)
+                    .foregroundStyle(Color(Design.Palette.stone))
+                    .fixedSize(horizontal: false, vertical: true)
+            case .passwordDerived:
+                Text("兼容旧密码账号：主密钥由登录密码经 PBKDF2 派生。密码登录时原始密码仍会提交给服务器，因此不等同于独立恢复密钥；建议改用本机随机主密钥。")
+                    .font(.caption)
+                    .foregroundStyle(Color(Design.Palette.stone))
+                    .fixedSize(horizontal: false, vertical: true)
+            case .randomRecoveryKey, .importedRecoveryKey, .configuredUnknownSource:
+                Text("主密钥只保存在这台设备的安全存储中，从不上传服务器。换机或重装前请先导出并离线保存恢复密钥。")
+                    .font(.caption)
+                    .foregroundStyle(Color(Design.Palette.stone))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if syncKeyStatus.isConfigured {
+                HStack(spacing: 8) {
+                    if syncKeyStatus == .randomRecoveryKey || syncKeyStatus == .importedRecoveryKey || syncKeyStatus == .configuredUnknownSource {
+                        Button("查看恢复密钥") {
+                            presentExistingRecoveryKey()
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                        .disabled(isUpdatingSyncKey)
+                    } else {
+                        Button("生成随机主密钥") {
+                            showRegenerateSyncKeyConfirm = true
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: true))
+                        .disabled(isUpdatingSyncKey)
+                    }
+                    Button("导入恢复密钥") {
+                        importRecoveryKeyInput = ""
+                        importRecoveryKeyError = nil
+                        syncKeySheet = .importRecoveryKey
+                    }
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                    .disabled(isUpdatingSyncKey)
+                }
+                .font(.footnote)
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await generateSyncMasterKey() }
+                    } label: {
+                        Text("生成随机主密钥")
+                    }
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: true))
+                    .disabled(isUpdatingSyncKey)
+
+                    Button("导入恢复密钥") {
+                        importRecoveryKeyInput = ""
+                        importRecoveryKeyError = nil
+                        syncKeySheet = .importRecoveryKey
+                    }
+                    .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                    .disabled(isUpdatingSyncKey)
+                }
+                .font(.footnote)
+            }
+        }
+        .padding(.vertical, 4)
+        .alert("生成新的随机主密钥？", isPresented: $showRegenerateSyncKeyConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("继续生成", role: .destructive) {
+                Task { await generateSyncMasterKey() }
+            }
+        } message: {
+            Text("现有云端同步内容是用旧密钥加密的，换成新密钥后将无法解密；需要其他设备导入新恢复密钥。请先保存旧恢复密钥。")
+        }
+    }
+
+    private func refreshSyncKeyStatus() {
+        syncKeyStatus = CloudBackendClient.shared.syncKeyStatus
+    }
+
+    private func generateSyncMasterKey() async {
+        guard !isUpdatingSyncKey else { return }
+        isUpdatingSyncKey = true
+        defer { isUpdatingSyncKey = false }
+        do {
+            let recoveryKey = try await CloudBackendClient.shared.generateRandomSyncMasterKey()
+            displayedRecoveryKey = recoveryKey
+            recoveryKeyCopied = false
+            refreshSyncKeyStatus()
+            syncKeySheet = .showRecoveryKey
+        } catch {
+            errorBanner = "生成同步主密钥失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func presentExistingRecoveryKey() {
+        guard let key = CloudBackendClient.shared.exportSyncRecoveryKey() else {
+            errorBanner = "这台设备上没有可导出的同步主密钥"
+            refreshSyncKeyStatus()
+            return
+        }
+        displayedRecoveryKey = key
+        recoveryKeyCopied = false
+        syncKeySheet = .showRecoveryKey
+    }
+
+    private func importSyncMasterKey() async {
+        guard !isUpdatingSyncKey else { return }
+        let raw = importRecoveryKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            importRecoveryKeyError = "请粘贴或输入恢复密钥（LXS1-...）。"
+            return
+        }
+        isUpdatingSyncKey = true
+        importRecoveryKeyError = nil
+        defer { isUpdatingSyncKey = false }
+        do {
+            try await CloudBackendClient.shared.importSyncMasterKey(recoveryKey: raw)
+            refreshSyncKeyStatus()
+            importRecoveryKeyInput = ""
+            syncKeySheet = nil
+            statusBanner = "已导入同步主密钥"
+        } catch {
+            importRecoveryKeyError = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder
+    private func syncKeySheetView(_ sheet: SyncKeySheet) -> some View {
+        NavigationStack {
+            Form {
+                switch sheet {
+                case .showRecoveryKey:
+                    Section {
+                        Text(displayedRecoveryKey ?? "")
+                            .font(.footnote.monospaced())
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 4)
+                        Button {
+                            guard let key = displayedRecoveryKey, !key.isEmpty else { return }
+                            // 恢复密钥属于机密：仅本机、限时自动清除、不进入剪贴板历史
+                            ConcealedPasteboard.copy(key)
+                            recoveryKeyCopied = true
+                            statusBanner = "已复制恢复密钥，\(Int(ConcealedPasteboard.defaultLifetime)) 秒后自动从剪贴板清除"
+                        } label: {
+                            Label(recoveryKeyCopied ? "已复制，可再次复制" : "复制恢复密钥", systemImage: "doc.on.doc")
+                        }
+                    } header: {
+                        Text("同步恢复密钥")
+                    } footer: {
+                        Text("请立刻抄写或保存到离线密码管理器。任何拿到恢复密钥的人都能解密你的云端同步内容；丢失恢复密钥后，其他设备无法解密你之后上传的数据。")
+                    }
+                case .importRecoveryKey:
+                    Section {
+                        TextField("LXS1-XXXX-XXXX-...", text: $importRecoveryKeyInput)
+                            .font(.footnote.monospaced())
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .onSubmit {
+                                Task { await importSyncMasterKey() }
+                            }
+                    } header: {
+                        Text("导入恢复密钥")
+                    } footer: {
+                        Text("输入在另一台设备上生成或保存的 LXS1 恢复密钥。导入后会用该密钥解密并加密同步内容；与当前云端数据不匹配的记录会保持无法解密状态，不会自动覆盖。")
+                    }
+                    if let importRecoveryKeyError {
+                        Section {
+                            Text(importRecoveryKeyError)
+                                .font(.footnote)
+                                .foregroundStyle(Color(Design.Palette.error))
+                        }
+                    }
+                    Section {
+                        Button {
+                            Task { await importSyncMasterKey() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isUpdatingSyncKey {
+                                    ProgressView().controlSize(.small).tint(Color.white)
+                                }
+                                Text(isUpdatingSyncKey ? "正在导入…" : "确认导入")
+                            }
+                        }
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: true, wide: true))
+                        .disabled(isUpdatingSyncKey || importRecoveryKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    }
+                }
+            }
+            .navigationTitle(sheet == .showRecoveryKey ? "保存恢复密钥" : "导入恢复密钥")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        syncKeySheet = nil
+                    }
+                    .disabled(isUpdatingSyncKey)
+                }
+            }
+            .interactiveDismissDisabled(isUpdatingSyncKey)
         }
     }
 
@@ -642,7 +919,7 @@ struct CloudAccountView: View {
                         Text("密码至少 \(Self.minRotationPasswordLength) 位。")
                             .foregroundStyle(Color(Design.Palette.error))
                     } else {
-                        Text("修改后，云端的同步数据会用新密码重新加密。其他设备需要用新密码重新登录。")
+                        Text("修改后，其他设备上的登录会话会失效，需要用新密码重新登录；使用 API Key 连接的设备需另行重新签发 API Key。密码派生密钥账号会用新密码重新加密云端同步数据；已配置独立恢复密钥的账号继续使用原同步密钥。")
                     }
                 }
 
@@ -738,8 +1015,9 @@ struct CloudAccountView: View {
         do {
             _ = try await CloudBackendClient.shared.changePasswordAndRotateKey(newPassword: newPasswordForRotation)
             appState.refreshAll()
+            refreshSyncKeyStatus()
             showSecuritySheet = false
-            statusBanner = "密码已修改，同步数据已用新密码重新加密"
+            statusBanner = "密码已修改，同步数据已重新加密"
         } catch {
             rotationError = "修改失败：\(error.localizedDescription)"
         }

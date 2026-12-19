@@ -12,6 +12,16 @@ struct LingxiApp: App {
                 .environmentObject(appState)
                 .onOpenURL { url in
                     guard url.scheme == "lingxi" else { return }
+                    // P0-5：语音转换 / 截屏识图 / 语音预热三类深链必须先严格校验参数，
+                    // 有副作用的动作一律经 AppState 排队并由应用内确认弹窗确认后才执行。
+                    if DeepLinkPolicy.isSupportedHost(url.host) {
+                        if let action = DeepLinkPolicy.parse(url) {
+                            appState.handleDeepLinkAction(action)
+                        } else {
+                            appState.globalErrorMessage = "外部链接参数无效，已忽略请求"
+                        }
+                        return
+                    }
                     switch url.host {
                     case "keyboard-receipt":
                         appState.requestedTab = 0
@@ -63,30 +73,6 @@ struct LingxiApp: App {
                         appState.requestedTab = 2
                     case "permissions":
                         appState.showPermissionsCenter = true
-                    case "voice-warmup":
-                        appState.requestedTab = 0
-                        appState.voiceEngineBannerMessage = "正在准备键盘内的语音输入…"
-                        Task {
-                            try? await Task.sleep(nanoseconds: 150_000_000)
-                            let res = await BackgroundVoiceEngine.shared.warmUp()
-                            await MainActor.run {
-                                appState.voiceEngineBannerMessage = res.message
-                            }
-                        }
-                    case "voice-translate":
-                        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-                        let autoStart = comps?.queryItems?.contains(where: { $0.name == "autostart" && $0.value == "1" }) == true
-                        let modeRaw = comps?.queryItems?.first(where: { $0.name == "mode" })?.value
-                        appState.voiceTranslatorInitialMode = modeRaw.flatMap { VoiceTranslateMode(rawValue: $0) }
-                        appState.voiceTranslatorAutoStart = autoStart
-                        appState.showVoiceTranslator = true
-                    case "screenshot-ai":
-                        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-                        let auto = comps?.queryItems?.contains(where: { $0.name == "auto" && $0.value == "1" }) == true
-                        let delID = comps?.queryItems?.first(where: { $0.name == "deleteId" })?.value
-                        appState.screenshotAutoAnalyze = auto
-                        appState.pendingDeleteScreenshotAssetID = delID
-                        appState.showScreenshotVision = true
                     default:
                         break
                     }
@@ -99,12 +85,12 @@ struct LingxiApp: App {
                         appState.scheduleAutoSyncIfNeeded()
                         LiveLocationLexiconService.shared.autoRefreshIfStale()
                         let relayCfg = ClipboardRelayConfig.load()
-                        if relayCfg.autoRelayEnabled, !relayCfg.pairCode.isEmpty {
+                        if relayCfg.autoRelayEnabled, relayCfg.hasValidChannelSecret {
                             Task {
-                                if let items = try? await ClipboardRelayService.shared.pullLatest(pairCode: relayCfg.pairCode),
+                                if let items = try? await ClipboardRelayService.shared.pullLatest(channelSecret: relayCfg.channelSecret),
                                    let newest = items.first,
                                    newest.id > relayCfg.lastPulledID,
-                                   !newest.contentText.hasPrefix(ClipboardRelayCrypto.prefix),
+                                   !newest.contentText.isEmpty,
                                    !ClipboardClassifier.isSensitiveContent(newest.contentText) {
                                     await MainActor.run {
                                         appState.reloadClipboard()

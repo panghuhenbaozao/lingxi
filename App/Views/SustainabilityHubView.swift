@@ -15,7 +15,7 @@ private extension SyncTransportMode {
         switch self {
         case .localNoop: return "不联网，所有数据只存在这台设备上"
         case .lan: return "不经过服务器，两台设备输入相同的 6 位配对码即可互传"
-        case .e2eeCloud: return "登录后在多台设备间自动同步，内容端到端加密，服务器看不到"
+        case .e2eeCloud: return "登录并配置同步主密钥后自动同步，内容端到端加密（服务器仍可见同步元数据）"
         }
     }
 }
@@ -429,7 +429,7 @@ struct SustainabilityHubView: View {
                     Text("这里要填另一台设备的地址，不能填本机（127.0.0.1）。")
                         .foregroundStyle(Color(Design.Palette.error))
                 }
-                Text("配对码与「跨屏剪贴板接力」共用，改这里两边都会变。")
+                Text("6 位配对码只用于局域网互传；云端跨屏剪贴板接力使用独立的配对令牌（LXR2.…，含高熵通道密钥）。")
             }
         }
     }
@@ -622,7 +622,7 @@ struct SustainabilityHubView: View {
             VStack(alignment: .leading, spacing: 10) {
                 promiseRow(icon: "keyboard", text: "键盘本身永不联网，平时打字只在本机运行")
                 promiseRow(icon: "checkmark.seal", text: "不登录也能使用全部打字功能，没有功能阉割")
-                promiseRow(icon: "lock", text: "云同步端到端加密，服务器看不到你的词库")
+                promiseRow(icon: "lock", text: "云同步内容端到端加密（配置主密钥后），服务器看不到你的词库内容")
                 promiseRow(icon: "chevron.left.forwardslash.chevron.right", text: "输入引擎、键盘和同步协议以 MIT 协议永久开源")
             }
             .padding(.vertical, 6)

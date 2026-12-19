@@ -4,8 +4,11 @@ import MapKit
 
 /// 主 App 实时地理位置与周边 POI 自动学习服务：
 /// - 使用系统原生 CoreLocation 获取当前真实省/市/区县/街道与兴趣点
-/// - 使用 Apple 原生 MapKit (MKLocalSearch) 静默扫描当前 4.5km 内的高频地标（商圈/交通/医院/高校/小区/路名）
-/// - 自动生成标准拼音并写入 App Group (`lingxi_geo_context.json`)，键盘零延迟生效，100% 留存本机绝不上云。
+/// - 使用 Apple 原生 MapKit (MKLocalSearch) 扫描当前 4.5km 内的高频地标（商圈/交通/医院/高校/小区/路名）
+/// - 自动生成标准拼音并写入 App Group (`lingxi_geo_context.json`)，键盘零延迟生效；这些结果仅保存在本机，不上传到灵犀账号或灵犀服务器
+/// - 地图解析依赖 Apple 系统服务：坐标会交给 CLGeocoder 反向地理编码，周边地标查询会发给 MapKit（Apple 系统服务）
+/// - 仅当用户显式开启「AI 写作参考所在城市和时段」（`LingxiSettings.aiGeoContextEnabled`，默认关闭，首次开启需确认）时，
+///   城市/区县、附近地标词与时段才会附加到 AI 请求并发送给用户配置的 AI 服务商；不发送精确经纬度
 @MainActor
 final class LiveLocationLexiconService: NSObject, ObservableObject, CLLocationManagerDelegate {
     static let shared = LiveLocationLexiconService()

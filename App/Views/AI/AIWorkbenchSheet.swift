@@ -37,6 +37,10 @@ struct AIWorkbenchSheet: View {
     @State private var chatError: String?
     @State private var isRunning = false
     @State private var activeTask: Task<Void, Never>?
+    /// 隐私护盾开启时，带图提问会先经过一次性确认，避免静默发送未脱敏的图片像素。
+    @State private var showUnredactedImageConfirm = false
+    @State private var unredactedImageProviderLabel = ""
+    @State private var pendingVisionSend: (text: String, image: UIImage)?
     @StateObject private var speaker = AISpeechSpeaker()
 
     // MARK: Tab 1 - 博弈军师
@@ -402,7 +406,7 @@ struct AIWorkbenchSheet: View {
                 Spacer()
 
                 if appState.aiConfig.privacyShieldEnabled {
-                    LXTag(text: "脱敏护盾", icon: "checkmark.shield.fill", tint: Color(Design.Palette.success), filled: true)
+                    LXTag(text: "文字脱敏护盾", icon: "checkmark.shield.fill", tint: Color(Design.Palette.success), filled: true)
                 }
             }
             .padding(.horizontal, 16)
@@ -562,11 +566,19 @@ struct AIWorkbenchSheet: View {
                             Text("已附带 1 张图片")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color(Design.Palette.ink))
-                            let visionCapable = ScreenshotOCRService.modelLikelySupportsVision(
-                                modelID: appState.aiConfig.resolvedVisionModel(),
-                                provider: appState.aiConfig.provider
+                            let attachmentVisionRoute = AITaskRouter.resolve(
+                                config: effectiveChatConfig,
+                                task: .vision,
+                                preferDeep: false,
+                                override: activeSkillRoute ?? activeThreadRoute
                             )
-                            Text(visionCapable ? "将直连视觉模型识别" : "当前模型为纯文本，将自动本机 OCR 提取文字后再提问")
+                            let visionCapable = ScreenshotOCRService.modelLikelySupportsVision(
+                                modelID: attachmentVisionRoute.model ?? attachmentVisionRoute.config.resolvedVisionModel(),
+                                provider: attachmentVisionRoute.config.provider
+                            )
+                            Text(visionCapable
+                                 ? (attachmentVisionRoute.config.privacyShieldEnabled ? "护盾开启：图片像素不脱敏，发送前会再次确认" : "将直连视觉模型识别")
+                                 : "当前模型为纯文本，将自动本机 OCR 提取文字后再提问")
                                 .font(.caption2)
                                 .foregroundStyle(Color(Design.Palette.stone))
                                 .lineLimit(1)
@@ -640,6 +652,31 @@ struct AIWorkbenchSheet: View {
                 .padding(.vertical, 10)
                 .background(.regularMaterial)
             }
+        }
+        .confirmationDialog(
+            "隐私护盾已开启：是否发送未脱敏的原图？",
+            isPresented: $showUnredactedImageConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("发送原图（图片像素不脱敏）") {
+                guard let pending = pendingVisionSend else { return }
+                pendingVisionSend = nil
+                dispatchChatMessage(pending.text, image: pending.image, unredactedImageConfirmed: true, forceOCRFallback: false)
+            }
+            Button("改用本机 OCR 文字") {
+                guard let pending = pendingVisionSend else { return }
+                pendingVisionSend = nil
+                dispatchChatMessage(pending.text, image: pending.image, unredactedImageConfirmed: false, forceOCRFallback: true)
+            }
+            Button("取消", role: .cancel) {
+                if let pending = pendingVisionSend, draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    draftInput = pending.text
+                }
+                pendingVisionSend = nil
+                feedback = "已取消发送原图，图片未离开设备"
+            }
+        } message: {
+            Text("图片像素无法在本机脱敏或遮挡。继续发送会把完整原图交给 \(unredactedImageProviderLabel)。文字提示词与系统上下文仍会经过护盾脱敏。")
         }
     }
 
@@ -837,9 +874,37 @@ struct AIWorkbenchSheet: View {
     }
 
     private func sendChatMessage(_ text: String) {
+        let pendingImage = attachedImage
+        guard let img = pendingImage else {
+            dispatchChatMessage(text, image: nil, unredactedImageConfirmed: false, forceOCRFallback: false)
+            return
+        }
+        // 护盾开启时，图片像素无法本地脱敏：不静默发送，先让用户确认接收方，或改用本机 OCR 文字。
+        let cfg = effectiveChatConfig
+        let requestRoute = activeSkillRoute ?? activeThreadRoute
+        let visionResolution = AITaskRouter.resolve(config: cfg, task: .vision, preferDeep: false, override: requestRoute)
+        let visionModel = visionResolution.model ?? visionResolution.config.resolvedVisionModel()
+        let supportsNativeVision = ScreenshotOCRService.modelLikelySupportsVision(
+            modelID: visionModel,
+            provider: visionResolution.config.provider
+        )
+        if supportsNativeVision && visionResolution.config.privacyShieldEnabled {
+            pendingVisionSend = (text: text, image: img)
+            unredactedImageProviderLabel = visionResolution.config.outboundProviderLabel
+            showUnredactedImageConfirm = true
+            return
+        }
+        dispatchChatMessage(text, image: img, unredactedImageConfirmed: false, forceOCRFallback: false)
+    }
+
+    private func dispatchChatMessage(
+        _ text: String,
+        image pendingImage: UIImage?,
+        unredactedImageConfirmed: Bool,
+        forceOCRFallback: Bool
+    ) {
         chatError = nil
         let skill = activeSkillDescriptor
-        let pendingImage = attachedImage
         attachedImage = nil
         attachedPhotoItem = nil
 
@@ -871,7 +936,7 @@ struct AIWorkbenchSheet: View {
                 if let img = pendingImage,
                    let jpeg = img.jpegData(compressionQuality: 0.78) {
                     let visionModel = visionResolution.model ?? visionResolution.config.resolvedVisionModel()
-                    if ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: visionResolution.config.provider) {
+                    if !forceOCRFallback && ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: visionResolution.config.provider) {
                         usedModelName = visionModel
                         for try await ev in client.streamVisionEvents(
                             imageData: jpeg,
@@ -882,6 +947,7 @@ struct AIWorkbenchSheet: View {
                             featureTag: "workbench_vision",
                             thinkingOverride: cfg.thinkingMode,
                             routeOverride: requestRoute,
+                            confirmUnredactedImage: unredactedImageConfirmed,
                             onRoute: { trace.record($0) }
                         ) {
                             if Task.isCancelled { break }
@@ -1790,7 +1856,7 @@ struct SystemPromptInspectorSheet: View {
                         LXTag(text: "技能: \(skillTitle)", tint: Color(Design.Palette.accent), filled: true)
                         LXTag(text: "对象: \(config.activeScenePersona.shortTitle)")
                         LXTag(text: "命中知识卡: \(activeCardsCount) 张")
-                        LXTag(text: config.privacyShieldEnabled ? "隐私脱敏: 已开启" : "隐私脱敏: 未开", tint: config.privacyShieldEnabled ? Color(Design.Palette.success) : Color(Design.Palette.slate), filled: config.privacyShieldEnabled)
+                        LXTag(text: config.privacyShieldEnabled ? "文字脱敏: 已开启（不含图片/音频）" : "文字脱敏: 未开", tint: config.privacyShieldEnabled ? Color(Design.Palette.success) : Color(Design.Palette.slate), filled: config.privacyShieldEnabled)
                         LXTag(text: "共 \(mergedPrompt.count) 字")
                     }
 

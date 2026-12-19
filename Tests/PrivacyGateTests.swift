@@ -79,6 +79,7 @@ final class PrivacyGateTests: XCTestCase {
         var context = permissive
         context.isTypingStatsEnabled = false
         XCTAssertEqual(PrivacyGate.evaluate(.recordTypingStats, in: context), .denied(.statisticsDisabled))
+        XCTAssertEqual(PrivacyGate.evaluate(.recordTypingHabit, in: context), .denied(.statisticsDisabled))
         XCTAssertEqual(PrivacyGate.evaluate(.learnWord, in: context), .allowed)
         XCTAssertEqual(PrivacyGate.evaluate(.persistDraft, in: context), .allowed)
     }

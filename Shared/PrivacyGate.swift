@@ -119,9 +119,13 @@ enum PrivacyGate {
         case .recordAIHistory, .recordAIUsage:
             if context.isIncognito { return .denied(.incognito) }
             return context.isAIConfigured ? .allowed : .denied(.aiNotConfigured)
-        case .learnWord, .recordTypingHabit, .recordRecentEmoji, .persistDraft, .readClipboard, .writeClipboard, .recordClipboardHistory:
+        case .learnWord, .recordRecentEmoji, .persistDraft, .readClipboard, .writeClipboard, .recordClipboardHistory:
             if context.isIncognito { return .denied(.incognito) }
             return context.isFullAccess ? .allowed : .denied(.noFullAccess)
+        case .recordTypingHabit:
+            if context.isIncognito { return .denied(.incognito) }
+            guard context.isFullAccess else { return .denied(.noFullAccess) }
+            return context.isTypingStatsEnabled ? .allowed : .denied(.statisticsDisabled)
         case .readClipboardHistory:
             if context.isIncognito { return .denied(.incognito) }
             return .allowed
@@ -181,6 +185,53 @@ enum PrivacyGate {
         case .aiNotConfigured: return "还没有配置可用的 AI 服务。"
         case .cloudSyncDisabled: return "加密同步未开启。"
         }
+    }
+}
+
+/// 输入侧隐私策略：键盘草稿、翻译原文、撤销缓冲与习惯计数的统一纯函数门控。
+/// 与 `PrivacyGate` 配合使用，便于在无 UIKit 宿主下回归测试。
+extension PrivacyGate {
+    /// 密码框与无痕模式下禁止采集/保留任何输入侧临时文本（AI 草稿、翻译原文、撤销文本、删除内容）。
+    static func allowsEphemeralTextBuffer(isSecureField: Bool, isIncognito: Bool) -> Bool {
+        !isSecureField && !isIncognito
+    }
+
+    /// 会话打字习惯计数与落盘：只由 `.recordTypingHabit`（含打字统计开关）和输入隐私状态决定。
+    /// `userLearningEnabled` 仅控制词库/个性化学习，不应关闭独立的每日打字统计。
+    static func allowsTypingHabitTracking(
+        isFullAccess: Bool,
+        isIncognito: Bool,
+        isSecureField: Bool,
+        isTypingStatsEnabled: Bool,
+        userLearningEnabled _: Bool
+    ) -> Bool {
+        allows(
+            .recordTypingHabit,
+            in: PrivacyContext(
+                isFullAccess: isFullAccess,
+                isIncognito: isIncognito,
+                isSecureField: isSecureField,
+                isTypingStatsEnabled: isTypingStatsEnabled
+            )
+        )
+    }
+
+    /// 词库学习 / 快速撤销学习回滚：必须通过 `.learnWord` 且允许个人学习。
+    static func allowsPersonalLearningMutation(
+        isFullAccess: Bool,
+        isIncognito: Bool,
+        isSecureField: Bool,
+        userLearningEnabled: Bool
+    ) -> Bool {
+        guard userLearningEnabled else { return false }
+        return allows(
+            .learnWord,
+            in: PrivacyContext(
+                isFullAccess: isFullAccess,
+                isIncognito: isIncognito,
+                isSecureField: isSecureField
+            )
+        )
     }
 }
 

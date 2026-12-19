@@ -143,6 +143,8 @@ final class AppState: ObservableObject {
     }
     @Published var screenshotAutoAnalyze: Bool = false
     @Published var pendingDeleteScreenshotAssetID: String? = nil
+    /// 外部 deep link 申请执行敏感动作时，先暂存到这里等待应用内确认
+    @Published var pendingDeepLinkConfirmation: PendingDeepLinkConfirmation? = nil
     @Published var voiceEngineBannerMessage: String? = nil
     /// 不属于某个具体页面的结果提示（例如从浏览器回到 App 完成登录），在首页底部显示
     @Published var globalToastMessage: String? = nil
@@ -1427,6 +1429,76 @@ final class AppState: ObservableObject {
         lastObsidianOutcome = nil
         refreshCognitiveStats()
     }
+
+    // MARK: - 外部 deep link（P0-5）
+
+    /// 处理已经过 `DeepLinkPolicy.parse` 校验的外部动作。
+    /// 安全动作（只打开页面、不带自动副作用）立即生效；有风险的动作先排队等待用户确认。
+    func handleDeepLinkAction(_ action: DeepLinkPolicy.Action) {
+        let providerLabel = aiConfig.outboundProviderLabel
+        if let confirmation = DeepLinkPolicy.confirmation(for: action, providerLabel: providerLabel) {
+            pendingDeepLinkConfirmation = PendingDeepLinkConfirmation(action: action, confirmation: confirmation)
+        } else {
+            pendingDeepLinkConfirmation = nil
+            applyDeepLinkAction(action)
+        }
+    }
+
+    /// 用户在应用内确认弹窗里点了确认：执行暂存的外部动作。
+    func confirmPendingDeepLink() {
+        guard let pending = pendingDeepLinkConfirmation else { return }
+        pendingDeepLinkConfirmation = nil
+        applyDeepLinkAction(pending.action)
+    }
+
+    /// 用户拒绝了外部链接请求：清空暂存并以非错误提示告知已取消。
+    func cancelPendingDeepLink() {
+        guard pendingDeepLinkConfirmation != nil else { return }
+        pendingDeepLinkConfirmation = nil
+        globalToastMessage = "已取消外部链接请求，未录音、未发送图片、未删除照片。"
+    }
+
+    private func applyDeepLinkAction(_ action: DeepLinkPolicy.Action) {
+        switch action {
+        case .voiceTranslate(let mode, let autoStart):
+            voiceTranslatorInitialMode = mode
+            // 只有明确传入 autostart=1 才自动开始，同时清掉上一次残留的自动开始标记
+            voiceTranslatorAutoStart = autoStart
+            showVoiceTranslator = true
+
+        case .screenshotAI(let autoAnalyze, let deleteAssetID):
+            screenshotAutoAnalyze = autoAnalyze
+            if let id = deleteAssetID, DeepLinkPolicy.isValidScreenshotAssetID(id) {
+                pendingDeleteScreenshotAssetID = id
+            } else {
+                pendingDeleteScreenshotAssetID = nil
+            }
+            showScreenshotVision = true
+
+        case .voiceWarmup:
+            performDeepLinkVoiceWarmup()
+        }
+    }
+
+    /// 原 `lingxi://voice-warmup` 的预热逻辑，仅在用户确认后调用。
+    private func performDeepLinkVoiceWarmup() {
+        requestedTab = 0
+        voiceEngineBannerMessage = "正在准备键盘内的语音输入…"
+        Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            let res = await BackgroundVoiceEngine.shared.warmUp()
+            await MainActor.run {
+                self.voiceEngineBannerMessage = res.message
+            }
+        }
+    }
+}
+
+/// 等待应用内确认的外部 deep link 请求。
+struct PendingDeepLinkConfirmation: Identifiable, Equatable {
+    let id = UUID()
+    let action: DeepLinkPolicy.Action
+    let confirmation: DeepLinkPolicy.Confirmation
 }
 
 /// 键盘正在使用的服务和 App 不同时的切换建议。

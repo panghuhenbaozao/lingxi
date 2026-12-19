@@ -303,8 +303,14 @@ extension AIClient {
         return mergeSystem(base: base, userPrompt: "", config: cfg, allowMarkdown: allowMarkdown)
     }
 
-    static func mergeSystem(base: String, config: AIConfig, allowMarkdown: Bool = false) -> String {
-        mergeSystem(base: base, userPrompt: "", config: config, allowMarkdown: allowMarkdown)
+    static func mergeSystem(base: String, config: AIConfig, allowMarkdown: Bool = false, includePersonalContext: Bool = true) -> String {
+        mergeSystem(base: base, userPrompt: "", config: config, allowMarkdown: allowMarkdown, includePersonalContext: includePersonalContext)
+    }
+
+    /// 合并结果：最终系统提示词 + 本次是否真的注入了个人上下文（供出网审计区分）。
+    struct MergedSystemPayload: Equatable {
+        let text: String
+        let personalContextIncluded: Bool
     }
 
     static func mergeSystem(
@@ -314,21 +320,44 @@ extension AIClient {
         allowMarkdown: Bool = false,
         includePersonalContext: Bool = true
     ) -> String {
-        if !includePersonalContext {
-            return base + "\n" + (allowMarkdown ? AITextSanitizer.richMarkdownOutputRule : AITextSanitizer.plainTextOutputRule)
+        mergedSystem(
+            base: base,
+            userPrompt: userPrompt,
+            config: config,
+            allowMarkdown: allowMarkdown,
+            includePersonalContext: includePersonalContext
+        ).text
+    }
+
+    static func mergedSystem(
+        base: String,
+        userPrompt: String,
+        config: AIConfig,
+        allowMarkdown: Bool = false,
+        includePersonalContext: Bool = true
+    ) -> MergedSystemPayload {
+        let outputRule = "\n" + (allowMarkdown ? AITextSanitizer.richMarkdownOutputRule : AITextSanitizer.plainTextOutputRule)
+        // 无痕模式：即使 .callAI 仍被允许发起显式请求，也绝不附带人设、知识卡、习惯、认知记忆、Obsidian 回忆或时空位置等个人上下文。
+        let isIncognito = LingxiSettings.load().incognitoModeEnabled
+        if !includePersonalContext || isIncognito {
+            return MergedSystemPayload(text: base + outputRule, personalContextIncluded: false)
         }
         var result = DynamicTemplateEngine.containsVariables(base) ? DynamicTemplateEngine.render(base) : base
+        var didAppendPersonalContext = false
         let sceneRule = config.activeScenePersona.systemRule
         if !sceneRule.isEmpty {
             result += "\n【当前沟通对象与场景】\(sceneRule)"
+            didAppendPersonalContext = true
         }
         let extra = config.customPersonaPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !extra.isEmpty {
             result += "\n【用户附加人设偏好】\(extra)"
+            didAppendPersonalContext = true
         }
         let dnaBlock = config.styleDNA.promptConstraintBlock()
         if !dnaBlock.isEmpty {
             result += "\n【个人文风 DNA 约束】\n\(dnaBlock)"
+            didAppendPersonalContext = true
         }
         // 端侧 RAG-Lite：结合当前沟通场景与用户提问关键词相关性动态筛选 Top-4 知识卡，既精准又省 Token
         let matchedCards = PersonalContextCard.selectRelevantCards(
@@ -340,14 +369,17 @@ extension AIClient {
         if !matchedCards.isEmpty {
             let cardsText = matchedCards.map { "[\($0.card.title)] \($0.card.content)" }.joined(separator: "\n")
             result += "\n【用户背景知识卡片（按相关性动态检索）】\n\(cardsText)"
+            didAppendPersonalContext = true
         }
         let habitSuffix = TypingHabitTracker.shared.personalHabitSystemPromptSuffix()
         if !habitSuffix.isEmpty {
             result += "\n\(habitSuffix)"
+            didAppendPersonalContext = true
         }
         let cognitiveBlock = AICognitiveMemoryDB.shared.promptContextBlock(limit: 6)
         if !cognitiveBlock.isEmpty {
             result += "\n【灵犀 AI 本地 SQLite 长期认知记忆库（懂你档案）】\n\(cognitiveBlock)"
+            didAppendPersonalContext = true
         }
         let obsidianGraphBlock = ObsidianMemoryVaultEngine.recallPromptContextBlock(
             query: userPrompt,
@@ -357,20 +389,67 @@ extension AIClient {
         )
         if !obsidianGraphBlock.isEmpty {
             result += "\n【Obsidian 双链知识图谱按需召回记忆（2-Hop Graph-RAG）】\n\(obsidianGraphBlock)"
+            didAppendPersonalContext = true
         }
         if LingxiSettings.load().aiGeoContextEnabled {
             let geoSuffix = GeoLocationContext.load().aiTimeLocationPromptSuffix()
             if !geoSuffix.isEmpty {
                 result += "\n\(geoSuffix)"
+                didAppendPersonalContext = true
             }
         }
         // 按场景区分输出格式规则：键盘聊天直发强制纯文本，App 富文本工作台则放行标题/代码块等 Markdown 结构
-        if allowMarkdown {
-            result += "\n\(AITextSanitizer.richMarkdownOutputRule)"
-        } else {
-            result += "\n\(AITextSanitizer.plainTextOutputRule)"
+        return MergedSystemPayload(text: result + outputRule, personalContextIncluded: didAppendPersonalContext)
+    }
+
+    /// 最终出网文本载荷：经过完整系统提示合并（含个人上下文，无痕模式自动省略）与护盾统一脱敏后的结果。
+    struct OutboundTextPayload: Equatable {
+        let turns: [AIChatTurn]
+        let systemPrompt: String
+        let mapping: [String: String]
+        let hits: [AIPrivacyShield.RedactionHit]
+        let personalContextIncluded: Bool
+    }
+
+    /// 文本对话出网前处理：先合并系统提示，再让 turns 与 system prompt 在同一护盾会话内共享占位符映射。
+    static func prepareTextPayload(
+        turns: [AIChatTurn],
+        systemInstruction: String,
+        config: AIConfig,
+        allowMarkdown: Bool = false,
+        includePersonalContext: Bool = true,
+        userPromptOverride: String? = nil
+    ) -> OutboundTextPayload {
+        let userPrompt = userPromptOverride ?? turns.last?.content ?? ""
+        let merged = mergedSystem(
+            base: systemInstruction,
+            userPrompt: userPrompt,
+            config: config,
+            allowMarkdown: allowMarkdown,
+            includePersonalContext: includePersonalContext
+        )
+        guard config.privacyShieldEnabled else {
+            return OutboundTextPayload(
+                turns: turns,
+                systemPrompt: merged.text,
+                mapping: [:],
+                hits: [],
+                personalContextIncluded: merged.personalContextIncluded
+            )
         }
-        return result
+        let redacted = AIPrivacyShield.sanitizePayload(
+            turns: turns,
+            systemPrompt: merged.text,
+            customTerms: config.privacyCustomTerms,
+            style: config.privacyMaskingStyle
+        )
+        return OutboundTextPayload(
+            turns: redacted.turns,
+            systemPrompt: redacted.systemPrompt,
+            mapping: redacted.mapping,
+            hits: redacted.hits,
+            personalContextIncluded: merged.personalContextIncluded
+        )
     }
 
     // MARK: - 跨协议思考参数组装器（纯函数，可直接单元测试）

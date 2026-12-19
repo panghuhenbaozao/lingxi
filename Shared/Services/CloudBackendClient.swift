@@ -529,6 +529,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     private var testingConfiguration: CloudBackendConfig?
     private var testingAPIKey: String?
     private var testingAuthSession: AuthSession?
+    /// 仅测试实例注入的客户端主密钥；nil 表示该测试实例未配置同步主密钥。
+    private var testingMasterSecret: Data?
     private let refreshLock = NSLock()
     private var inFlightRefreshTask: Task<AuthSession?, Error>?
     private var inFlightRefreshRequiresSyncPrivacy = false
@@ -545,15 +547,23 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         cfg.allowsConstrainedNetworkAccess = true
         cfg.waitsForConnectivity = false
         self.urlSession = URLSession(configuration: cfg)
+        self.testingMasterSecret = nil
     }
 
     /// 仅供单元测试注入带 `URLProtocol` 拦截器的 `URLSession`，以在生产网络路径上验证
     /// 隐私门禁拦截时确实零出网；运行时仍只走上面的公开初始化，行为不变。
-    internal init(urlSession: URLSession, configuration: CloudBackendConfig, apiKey: String? = nil, authSession: AuthSession? = nil) {
+    internal init(
+        urlSession: URLSession,
+        configuration: CloudBackendConfig,
+        apiKey: String? = nil,
+        authSession: AuthSession? = nil,
+        masterSecret: Data? = nil
+    ) {
         self.urlSession = urlSession
         self.testingConfiguration = configuration
         self.testingAPIKey = apiKey
         self.testingAuthSession = authSession
+        self.testingMasterSecret = masterSecret
     }
 
     /// 同步入口统一在鉴权、加密及刷新 Token 前拒绝无痕操作。
@@ -634,9 +644,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             let dict = try await requestJSON(method: "POST", path: "/api/v1/auth/register", body: payload, requireAuth: false)
             let session = try persistAuthResponse(dict, isLocalOnly: false)
             let cfg = CloudBackendConfig.load()
-            if let zkSecret = CloudCredentialStore.deriveClientMasterSecret(password: password, salt: cfg.e2eeSalt) {
-                CloudCredentialStore.saveE2EEMasterSecret(zkSecret)
-            }
+            installPasswordDerivedMasterSecretIfPersisted(password: password, cfg: cfg)
             LocalAccountVault.mirrorServerAccount(
                 userID: session.userID,
                 email: cfg.email,
@@ -674,8 +682,13 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             let dict = try await requestJSON(method: "POST", path: "/api/v1/auth/login", body: payload, requireAuth: false)
             let session = try persistAuthResponse(dict, isLocalOnly: false)
             let cfg = CloudBackendConfig.load()
-            if let zkSecret = CloudCredentialStore.deriveClientMasterSecret(password: password, salt: cfg.e2eeSalt) {
-                CloudCredentialStore.saveE2EEMasterSecret(zkSecret)
+            // 兼容既有密码账号：仅在未配置独立主密钥时用密码+服务端盐派生 PBKDF2 主密钥。
+            // 若用户已在本机生成/导入随机恢复密钥，则不静默覆盖，避免破坏以该主密钥加密的云端数据。
+            let existingSource = cfg.syncKeySource.flatMap { CloudCredentialStore.SyncMasterKeySource(rawValue: $0) }
+            let hasIndependentKey = (existingSource == .randomRecoveryKey || existingSource == .importedRecoveryKey)
+                && CloudCredentialStore.loadE2EEMasterSecret() != nil
+            if !hasIndependentKey {
+                installPasswordDerivedMasterSecretIfPersisted(password: password, cfg: cfg)
             }
             LocalAccountVault.mirrorServerAccount(
                 userID: session.userID,
@@ -949,8 +962,18 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         cfg.email = ""
         cfg.username = ""
         cfg.apiKeyPrefix = ""
+        cfg.e2eeSalt = ""
+        cfg.syncKeySource = nil
         cfg.isLocalOnlyAccount = false
         cfg.save()
+    }
+
+    /// 兼容既有密码账号：用密码 + 服务端盐派生 PBKDF2 主密钥，仅在确认成功写入本机存储后才标记来源。
+    private func installPasswordDerivedMasterSecretIfPersisted(password: String, cfg: CloudBackendConfig) {
+        guard let zkSecret = CloudCredentialStore.deriveClientMasterSecret(password: password, salt: cfg.e2eeSalt) else { return }
+        CloudCredentialStore.saveE2EEMasterSecret(zkSecret)
+        guard CloudCredentialStore.loadE2EEMasterSecret() == zkSecret else { return }
+        setSyncKeySource(.passwordDerived)
     }
 
     private func persistAuthResponse(_ dict: [String: Any], isLocalOnly: Bool = false) throws -> AuthSession {
@@ -976,6 +999,12 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             CloudCredentialStore.saveAPIKey(rawAPIKey)
         }
         var cfg = CloudBackendConfig.load()
+        // 切换账号时清除上一账号的客户端主密钥与盐，避免误用旧账号密钥加密/解密新账号数据（fail closed）。
+        if !cfg.userID.isEmpty, cfg.userID != userID {
+            CloudCredentialStore.saveE2EEMasterSecret(nil)
+            cfg.syncKeySource = nil
+            cfg.e2eeSalt = ""
+        }
         cfg.userID = userID
         cfg.email = (dict["email"] as? String) ?? cfg.email
         cfg.username = (dict["username"] as? String) ?? cfg.username
@@ -994,26 +1023,158 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return session
     }
 
-    // MARK: SyncService (LWW 重要数据云同步 + SyncCrypto E2EE 端到端加密)
+    // MARK: SyncService (LWW 重要数据云同步 + SyncCrypto E2EE 内容加密)
+    //
+    // 安全边界（P0-2）：
+    // - 正常同步只接受 LXE2 信封，密钥来自客户端持有、从不上传服务端的同步主密钥（随机 256 位或兼容既有密码账号的 PBKDF2 派生材料）；
+    //   缺少主密钥时上传路径直接抛错且不发任何网络请求（fail closed），绝不回退到服务端可见的 e2eeSalt/userID/API Key。
+    // - 正常 pull 对 LXE1、无头明文、未知格式或密钥不匹配的载荷一律视为无法解密：计入 undecryptable 并冻结游标。
+    // - 历史 LXE1 只允许通过显式 `migrateLegacyLXE1Records(allowLegacyRead: true)` 只读解密并重封装为 LXE2。
+    // - 只保护同步内容机密性；命名空间、键名、Lamport 时钟、设备标识与时间戳等元数据仍对服务端可见。
 
-    /// 历史兼容密文信封（服务端可见盐派生）
-    private static let e2eeLegacyMagicHeader = Data("LXE1".utf8)
-    /// 真零知识密文信封（由端侧 PBKDF2 派生主密钥材料 + 盐共同派生，服务端数学上无法解密）
-    private static let e2eeZeroKnowledgeMagicHeader = Data("LXE2".utf8)
-
-    private func zeroKnowledgeKeyMaterial() -> Data? {
-        guard let master = CloudCredentialStore.loadE2EEMasterSecret(), !master.isEmpty else {
-            return nil
+    /// 当前账号绑定的同步信封编解码器。
+    /// 生产实例从 Keychain/受保护回退读取客户端主密钥；测试实例只使用注入的配置与主密钥，不触碰真实凭证存储。
+    private func currentSyncCipher() -> SyncEnvelopeCipher {
+        if let cfg = testingConfiguration {
+            return SyncEnvelopeCipher(masterSecret: testingMasterSecret, e2eeSalt: cfg.e2eeSalt, userID: cfg.userID)
         }
         let cfg = CloudBackendConfig.load()
-        var material = master
-        material.append(Data(("|" + cfg.e2eeSalt + "|" + cfg.userID).utf8))
-        return material
+        return SyncEnvelopeCipher(
+            masterSecret: CloudCredentialStore.loadE2EEMasterSecret(),
+            e2eeSalt: cfg.e2eeSalt,
+            userID: cfg.userID
+        )
     }
 
-    /// 兼容历史 LXE1 密文的派生材料（仅用于平滑解密旧设备已上传记录，或在免密登录且未设本地主口令时兜底）
-    private func legacyE2EESyncKeyMaterial() -> Data? {
+    /// 同步主密钥状态（用于 UI 展示与 fail-closed 判断）。
+    public enum SyncKeyStatus: Equatable {
+        /// 尚未配置客户端主密钥：同步上传被禁止
+        case notConfigured
+        /// 由登录密码经 PBKDF2 派生（兼容既有密码账号；登录时密码仍会提交给服务端）
+        case passwordDerived
+        /// 本机随机生成的 256 位主密钥（已向用户展示过一次恢复密钥）
+        case randomRecoveryKey
+        /// 由用户导入的恢复密钥
+        case importedRecoveryKey
+        /// 已有主密钥但无法确定来源（历史版本遗留）
+        case configuredUnknownSource
+
+        public var isConfigured: Bool {
+            self != .notConfigured
+        }
+    }
+
+    /// 当前是否已配置客户端同步主密钥。
+    public var isSyncKeyConfigured: Bool {
+        currentSyncCipher().hasMasterSecret
+    }
+
+    public var syncKeyStatus: SyncKeyStatus {
+        guard isSyncKeyConfigured else { return .notConfigured }
+        let sourceRaw = (testingConfiguration ?? CloudBackendConfig.load()).syncKeySource
+        guard let sourceRaw,
+              let source = CloudCredentialStore.SyncMasterKeySource(rawValue: sourceRaw) else {
+            return .configuredUnknownSource
+        }
+        switch source {
+        case .passwordDerived: return .passwordDerived
+        case .randomRecoveryKey: return .randomRecoveryKey
+        case .importedRecoveryKey: return .importedRecoveryKey
+        }
+    }
+
+    /// 生成并保存 256 位随机客户端同步主密钥，返回恢复密钥（`LXS1-...`）供 UI 展示/复制。
+    /// 主密钥只写入本机 Keychain/受保护回退，不上传服务端；调用方必须在 UI 中提醒用户离线保存恢复密钥。
+    @discardableResult
+    public func generateRandomSyncMasterKey() async throws -> String {
+        try await hydrateAccountIdentityIfNeeded()
+        let secret = SyncMasterKey.generateMasterSecret()
+        if testingConfiguration != nil {
+            testingMasterSecret = secret
+            return SyncMasterKey.encodeRecoveryKey(secret)
+        }
+        CloudCredentialStore.saveE2EEMasterSecret(secret)
+        guard CloudCredentialStore.loadE2EEMasterSecret() == secret else {
+            throw CloudBackendError.badRequest("无法保存同步主密钥：本机安全存储不可用，请检查钥匙串权限后重试。")
+        }
+        setSyncKeySource(.randomRecoveryKey)
+        return SyncMasterKey.encodeRecoveryKey(secret)
+    }
+
+    /// 导入恢复密钥并保存为客户端同步主密钥；格式无效时抛 `CloudBackendError.badRequest`。
+    public func importSyncMasterKey(recoveryKey: String) async throws {
+        let secret = try SyncMasterKey.decodeRecoveryKeyThrowing(recoveryKey)
+        try await hydrateAccountIdentityIfNeeded()
+        if testingConfiguration != nil {
+            testingMasterSecret = secret
+            return
+        }
+        CloudCredentialStore.saveE2EEMasterSecret(secret)
+        guard CloudCredentialStore.loadE2EEMasterSecret() == secret else {
+            throw CloudBackendError.badRequest("无法保存同步主密钥：本机安全存储不可用，请检查钥匙串权限后重试。")
+        }
+        setSyncKeySource(.importedRecoveryKey)
+    }
+
+    /// 导出当前本机同步主密钥对应的恢复密钥（无主密钥时返回 nil）。
+    public func exportSyncRecoveryKey() -> String? {
+        guard let secret = currentSyncCipher().masterSecret, !secret.isEmpty else { return nil }
+        return SyncMasterKey.encodeRecoveryKey(secret)
+    }
+
+    private func setSyncKeySource(_ source: CloudCredentialStore.SyncMasterKeySource?) {
+        // 测试注入实例不读写真实 App Group 配置。
+        guard testingConfiguration == nil else { return }
+        var cfg = CloudBackendConfig.load()
+        cfg.syncKeySource = source?.rawValue
+        cfg.save()
+    }
+
+    /// API Key 等仅携带凭证的会话可能还没有账号标识/e2eeSalt（LXE2 密钥材料绑定二者）。
+    /// 在配置主密钥或同步前向 `/api/v1/me` 补齐，避免不同设备/登录方式派生出不一致的密钥。
+    private func hydrateAccountIdentityIfNeeded() async throws {
+        guard testingConfiguration == nil, isRealCloudAuthenticated else { return }
         let cfg = CloudBackendConfig.load()
+        let hasBearerSession = currentSession.map { !$0.accessToken.isEmpty && !$0.accessToken.hasPrefix("lx_local_") } ?? false
+        let apiKeyOnlySession = !hasBearerSession && !((activeAPIKey ?? "").isEmpty)
+        let needsServerIdentity = cfg.userID.isEmpty || cfg.userID.hasPrefix("local-")
+        let needsSalt = cfg.e2eeSalt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // API Key 会话没有登录响应可携带账号标识，可能是切换过 API Key 后残留旧账号的 userID/e2eeSalt；
+        // 每次都向 /api/v1/me 确认当前凭证对应的账号，避免用错账号密钥加密/解密。
+        if !apiKeyOnlySession && !needsServerIdentity && !needsSalt { return }
+        let dict = try await requestJSON(method: "GET", path: "/api/v1/me", body: nil, requireAuth: true)
+        // Cloudflare Worker 返回 { user: {...}, syncRecords, devices }；自建 Python 后端返回扁平用户对象。
+        let user = (dict["user"] as? [String: Any]) ?? dict
+        guard let uid = user["userID"] as? String, !uid.isEmpty else {
+            throw CloudBackendError.serverError("无法获取账号同步标识（/api/v1/me），请稍后重试")
+        }
+        var updated = CloudBackendConfig.load()
+        if apiKeyOnlySession || needsServerIdentity {
+            if !updated.userID.isEmpty, updated.userID != uid {
+                // 账号切换：清除上一账号的客户端主密钥与来源标记，fail closed 直到为新账号配置/导入密钥。
+                CloudCredentialStore.saveE2EEMasterSecret(nil)
+                updated.syncKeySource = nil
+                updated.e2eeSalt = ""
+            }
+            updated.userID = uid
+            if let email = user["email"] as? String, !email.isEmpty { updated.email = email }
+            if let username = user["username"] as? String, !username.isEmpty { updated.username = username }
+            if let prefix = user["apiKeyPrefix"] as? String, !prefix.isEmpty { updated.apiKeyPrefix = prefix }
+            // 账号标识来自服务端时，盐也必须以服务端当前值为准（API Key 连接可能残留旧账号或本机档案盐）。
+            if let salt = user["e2eeSalt"] as? String {
+                updated.e2eeSalt = salt
+            }
+        } else if needsSalt, let salt = user["e2eeSalt"] as? String {
+            updated.e2eeSalt = salt
+        }
+        updated.save()
+    }
+
+    /// 仅限显式 `migrateLegacyLXE1Records` 只读解密历史 LXE1 使用的旧派生材料。
+    /// 正常 `sealPayloadStrictly` / `openPayloadIfNeeded` 永不调用；它由服务端可见的 e2eeSalt|userID
+    /// （或旧 API Key）派生，因此只能用于一次性读取旧密文，绝不能用于任何上传/封装路径。
+    private func legacyDecryptKeyMaterialForMigration() -> Data? {
+        let cfg = testingConfiguration ?? CloudBackendConfig.load()
         let salt = cfg.e2eeSalt.trimmingCharacters(in: .whitespacesAndNewlines)
         let uid = cfg.userID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !salt.isEmpty {
@@ -1025,45 +1186,94 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return nil
     }
 
-    private func sealPayloadStrictly(_ plaintext: Data) throws -> Data {
-        if plaintext.isEmpty || plaintext.starts(with: Self.e2eeZeroKnowledgeMagicHeader) || plaintext.starts(with: Self.e2eeLegacyMagicHeader) {
-            return plaintext
-        }
-        if let zkMaterial = zeroKnowledgeKeyMaterial() {
-            let key = SyncCrypto.deriveSyncKey(from: zkMaterial)
-            let sealed = try SyncCrypto.seal(plaintext, key: key)
-            return Self.e2eeZeroKnowledgeMagicHeader + sealed
-        }
-        guard let legacyMaterial = legacyE2EESyncKeyMaterial() else {
-            throw CloudBackendError.badRequest("端到端加密密钥未就绪，已拒绝明文上传")
-        }
-        let key = SyncCrypto.deriveSyncKey(from: legacyMaterial)
-        let sealed = try SyncCrypto.seal(plaintext, key: key)
-        return Self.e2eeLegacyMagicHeader + sealed
+    /// 上传封装：非墓碑载荷一律使用当前客户端主密钥封装为 LXE2。
+    /// 无主密钥时抛出可操作 `CloudBackendError.badRequest`，绝不回退 LXE1 / 服务端可见材料，也不透传魔数头。
+    func sealPayloadStrictly(_ plaintext: Data) throws -> Data {
+        try currentSyncCipher().seal(plaintext)
     }
 
-    private func openPayloadIfNeeded(_ payload: Data) -> Data? {
-        if payload.starts(with: Self.e2eeZeroKnowledgeMagicHeader) {
-            let body = Data(payload.dropFirst(Self.e2eeZeroKnowledgeMagicHeader.count))
-            if let zkMaterial = zeroKnowledgeKeyMaterial() {
-                let key = SyncCrypto.deriveSyncKey(from: zkMaterial)
-                if let plain = try? SyncCrypto.open(body, key: key) {
-                    return plain
-                }
-            }
-            return nil
+    /// 正常读取：只接受当前客户端主密钥可解的 LXE2。
+    /// LXE1、无头明文、未知格式或密钥不匹配均返回 nil，由 pull 计入 undecryptable 并禁止推进游标。
+    func openPayloadIfNeeded(_ payload: Data) -> Data? {
+        currentSyncCipher().open(payload)
+    }
+
+    /// 显式历史 LXE1 迁移（默认关闭）：
+    /// - 只有显式传入 `allowLegacyRead: true` 才会用旧派生密钥**只读**解密 LXE1 记录；
+    /// - 解出的明文立即用当前客户端主密钥重新封装为 LXE2，并以更高的 Lamport 时钟推送覆盖旧记录；
+    /// - 无头明文、未知格式、解密失败或冲突记录不会被猜测迁移，只计入 failed；
+    /// - 正常 pull 永远不会走这条路径。
+    @discardableResult
+    public func migrateLegacyLXE1Records(
+        allowLegacyRead: Bool = false,
+        namespaces: [SyncNamespace] = SyncNamespace.allCloudSyncNamespaces,
+        maxPagesPerNamespace: Int = 100
+    ) async throws -> LegacySyncMigrationReport {
+        guard allowLegacyRead else {
+            throw CloudBackendError.badRequest("历史 LXE1 迁移默认关闭：只有在明确确认需要迁移旧设备遗留密文时，才可显式传入 allowLegacyRead: true 执行只读解密并重新封装为 LXE2。")
         }
-        if payload.starts(with: Self.e2eeLegacyMagicHeader) {
-            let body = Data(payload.dropFirst(Self.e2eeLegacyMagicHeader.count))
-            if let legacyMaterial = legacyE2EESyncKeyMaterial() {
-                let key = SyncCrypto.deriveSyncKey(from: legacyMaterial)
-                if let plain = try? SyncCrypto.open(body, key: key) {
-                    return plain
-                }
-            }
-            return nil
+        try enforceSyncPrivacy()
+        guard isRealCloudAuthenticated else {
+            throw CloudBackendError.unauthorized("请先登录云端账号后再迁移历史同步记录")
         }
-        return payload
+        let cipher = currentSyncCipher()
+        guard cipher.hasMasterSecret else {
+            throw CloudBackendError.badRequest(SyncEnvelopeCipher.missingMasterSecretMessage)
+        }
+        guard let legacyMaterial = legacyDecryptKeyMaterialForMigration() else {
+            throw CloudBackendError.badRequest("缺少可用的历史 LXE1 派生材料（需要 e2eeSalt/userID 或 API Key），无法迁移旧密文。")
+        }
+        let deviceID = SyncInfra.deviceIdentity().deviceID
+        var records: [SyncLegacyMigration.RawRecord] = []
+        for ns in namespaces {
+            var cursor: UInt64 = 0
+            var pages = 0
+            while pages < max(1, maxPagesPerNamespace) {
+                pages += 1
+                let path = "/api/v1/sync/pull?namespace=\(ns.rawValue)&since=\(cursor)&limit=100"
+                let dict = try await requestJSON(method: "GET", path: path, body: nil, requireAuth: true)
+                let rawChanges = (dict["changes"] as? [[String: Any]]) ?? []
+                for item in rawChanges {
+                    guard let nsName = item["namespace"] as? String,
+                          let key = item["key"] as? String,
+                          let b64 = item["ciphertext"] as? String,
+                          let rawData = Data(base64Encoded: b64) else { continue }
+                    records.append(SyncLegacyMigration.RawRecord(
+                        namespace: SyncNamespace(rawValue: nsName),
+                        key: key,
+                        ciphertext: rawData,
+                        lamportTS: (item["lamportTS"] as? NSNumber)?.uint64Value ?? 0,
+                        deviceID: (item["deviceID"] as? String) ?? "",
+                        tombstone: (item["tombstone"] as? Bool) ?? false,
+                        schemaVersion: (item["schemaVersion"] as? NSNumber)?.intValue ?? 1
+                    ))
+                }
+                let nextCursor = (dict["nextCursor"] as? NSNumber)?.uint64Value ?? cursor
+                let hasMore = (dict["hasMore"] as? Bool) ?? false
+                guard nextCursor > cursor else { break }
+                cursor = nextCursor
+                if !hasMore { break }
+            }
+        }
+        let plan = try SyncLegacyMigration.makeMigrationPlan(
+            records: records,
+            cipher: cipher,
+            legacyKeyMaterial: legacyMaterial,
+            deviceID: deviceID
+        )
+        var migrated = 0
+        var conflictCount = 0
+        if !plan.changes.isEmpty {
+            let result = try await pushChanges(plan.changes, alreadySealed: true)
+            conflictCount = min(plan.changes.count, result.rawConflictCount)
+            migrated = max(0, plan.changes.count - conflictCount)
+        }
+        return LegacySyncMigrationReport(
+            scanned: plan.scanned,
+            migrated: migrated,
+            skippedNonLegacy: plan.skippedNonLegacy,
+            failed: plan.failed + conflictCount
+        )
     }
 
     public func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage {
@@ -1117,14 +1327,37 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     public func push(_ changes: [SyncChange]) async throws -> [SyncConflict] {
         try enforceSyncPrivacy()
         guard isRealCloudAuthenticated, !changes.isEmpty else { return [] }
+        return try await pushChanges(changes, alreadySealed: false).conflicts
+    }
+
+    /// 批量推送实现。
+    /// - Parameter alreadySealed: true 时仅用于 `migrateLegacyLXE1Records`，其 `ciphertext` 已经是当前主密钥封装的 LXE2，
+    ///   无需也无法被再次封装（再次封装会破坏迁移载荷）；普通 `push` 永远传 false。
+    /// - Returns: 已解密的冲突列表，以及服务端返回的原始冲突条数（迁移时用于准确统计未被接受的记录）。
+    private func pushChanges(_ changes: [SyncChange], alreadySealed: Bool) async throws -> (conflicts: [SyncConflict], rawConflictCount: Int) {
+        if !alreadySealed, changes.contains(where: { !$0.tombstone }) {
+            // fail closed 前置检查：缺少客户端主密钥时在发出任何网络请求前直接抛错、不上传任何内容。
+            // 纯墓碑推送不含内容载荷，保持原行为（tombstone handling stays as-is）。
+            guard currentSyncCipher().hasMasterSecret else {
+                throw CloudBackendError.badRequest(SyncEnvelopeCipher.missingMasterSecretMessage)
+            }
+        }
         var allConflicts: [SyncConflict] = []
+        var rawConflictCount = 0
         var offset = 0
         while offset < changes.count {
             try enforceSyncPrivacy()
             let end = min(offset + Self.maxPushBatchSize, changes.count)
             let chunk = changes[offset..<end]
             let serialized: [[String: Any]] = try chunk.map { c in
-                let encrypted = c.tombstone ? c.ciphertext : try sealPayloadStrictly(c.ciphertext)
+                let encrypted: Data
+                if c.tombstone {
+                    encrypted = c.ciphertext
+                } else if alreadySealed {
+                    encrypted = c.ciphertext
+                } else {
+                    encrypted = try sealPayloadStrictly(c.ciphertext)
+                }
                 return [
                     "namespace": c.namespace.rawValue,
                     "key": c.key,
@@ -1142,6 +1375,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 requireAuth: true
             )
             let rawConflicts = (dict["conflicts"] as? [[String: Any]]) ?? []
+            rawConflictCount += rawConflicts.count
             let chunkConflicts: [SyncConflict] = rawConflicts.compactMap { item in
                 guard let ns = item["namespace"] as? String,
                       let key = item["key"] as? String,
@@ -1173,7 +1407,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             allConflicts.append(contentsOf: chunkConflicts)
             offset = end
         }
-        return allConflicts
+        return (allConflicts, rawConflictCount)
     }
 
     /// 更新云端账号昵称（PATCH /api/v1/me）
@@ -1189,10 +1423,16 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     }
 
     /// 执行全量重要数据云同步；仅在用户显式授权且非无痕时同步脱敏统计画像。
+    /// 缺少客户端同步主密钥时 fail closed：在采集/上传任何数据前抛错，不发起网络请求。
     @discardableResult
     public func syncAllImportantDataAndHabits() async throws -> SyncRunReport {
         try enforceSyncPrivacy()
         guard isRealCloudAuthenticated else { throw CloudBackendError.unauthorized("当前尚未登录云端账号，请先点上方「登录」连接国内云端后再同步") }
+        // 先检查主密钥：未配置时立即 fail closed，不发起任何网络请求。
+        guard currentSyncCipher().hasMasterSecret else {
+            throw CloudBackendError.badRequest(SyncEnvelopeCipher.missingMasterSecretMessage)
+        }
+        try await hydrateAccountIdentityIfNeeded()
         let settingsSnapshot = LingxiSettings.load()
         let engine = SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource())
         let report = try await engine.syncNow()
@@ -1299,7 +1539,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             }
         }
 
-        // 零知识防线：严禁向云端上传任何明文个人词库或自定义短语，仅在端侧计算聚合领域统计后同步计数与语气偏好
+        // 内容保密防线：严禁向云端上传任何明文个人词库或自定义短语，仅在端侧计算聚合领域统计后同步计数与语气偏好
+        // （同步元数据如命名空间、键名、时间戳、设备标识仍对服务端可见）。
         let localWords = UserLexicon().allEntries(limit: 40).map(\.word) + CustomWordStore.load().map(\.word)
         let tone = LingxiSettings.load().translateFormalTone ? "正式专业" : "自然口语"
         let affinity = TypingHabitTracker.analyzeLexiconDomains(words: localWords, preferredTone: tone)
@@ -1345,13 +1586,23 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         try await requestJSON(method: "GET", path: "/api/v1/health", body: nil, requireAuth: false)
     }
 
-    /// L2 密钥学：修改账号密码并轮换服务端 E2EE 派生盐。
-    /// 先用旧密钥全量拉取合并服务端独有数据，再切换新盐并用新密钥全量重加密推送，防止轮换后旧密文失联。
+    /// 修改账号密码并重新加密同步数据。
+    /// - 密码派生账号（兼容既有账号）：轮换服务端 e2eeSalt，用新密码+新盐经 PBKDF2 派生新主密钥并全量重加密。
+    /// - 已配置独立随机/导入恢复密钥的账号：请求服务端 `rotateE2EESalt: false` 以保留原盐与原主密钥；
+    ///   若自建 Python 后端仍强制换盐（返回的新盐不同），则按换盐处理：先在旧盐下全量拉取合并，
+    ///   再切到新盐用同一主密钥全量重加密推送，其他设备需重新登录以获取新盐。
     public func changePasswordAndRotateKey(newPassword: String) async throws -> String {
         guard newPassword.count >= 8 else {
             throw CloudBackendError.badRequest("新密码长度不能少于 8 位")
         }
-        if isRealCloudAuthenticated {
+        let oldCfg = CloudBackendConfig.load()
+        let oldSalt = oldCfg.e2eeSalt
+        let existingSource = oldCfg.syncKeySource.flatMap {
+            CloudCredentialStore.SyncMasterKeySource(rawValue: $0)
+        }
+        let keepsIndependentKey = (existingSource == .randomRecoveryKey || existingSource == .importedRecoveryKey)
+            && CloudCredentialStore.loadE2EEMasterSecret() != nil
+        if isRealCloudAuthenticated && isSyncKeyConfigured {
             // 1. 轮换前仅重置游标（保留本地已同步记录指纹防误覆写远端），用旧密钥全量拉取合并其他设备的云端记录
             let ledgerStore = SyncLedgerStore()
             var preRotateLedger = ledgerStore.load()
@@ -1362,18 +1613,24 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         let dict = try await requestJSON(
             method: "POST",
             path: "/api/v1/auth/password/change",
-            body: ["newPassword": newPassword, "rotateE2EESalt": true],
+            body: ["newPassword": newPassword, "rotateE2EESalt": !keepsIndependentKey],
             requireAuth: true
         )
         let newSalt = (dict["newE2eeSalt"] as? String) ?? (dict["e2eeSalt"] as? String) ?? ""
+        let reportedSalt = newSalt.isEmpty ? oldSalt : newSalt
+        if keepsIndependentKey && reportedSalt == oldSalt {
+            // 服务端保留了盐：主密钥与盐均未变化，无需重加密，其他设备无需重新登录。
+            return newSalt
+        }
         if !newSalt.isEmpty {
             var cfg = CloudBackendConfig.load()
             cfg.e2eeSalt = newSalt
             cfg.save()
-            if let zkSecret = CloudCredentialStore.deriveClientMasterSecret(password: newPassword, salt: newSalt) {
-                CloudCredentialStore.saveE2EEMasterSecret(zkSecret)
+            if !keepsIndependentKey {
+                // 仅密码派生账号随密码/盐轮换主密钥；独立恢复密钥账号在强制换盐时保留原主密钥。
+                installPasswordDerivedMasterSecretIfPersisted(password: newPassword, cfg: cfg)
             }
-            // 2. 清空同步账本游标，用新密码+新盐派生的零知识密钥全量重加密推送所有本地+刚拉回的数据
+            // 2. 清空同步账本游标，用当前主密钥（+当前盐）全量重加密推送所有本地+刚拉回的数据
             SyncLedgerStore().save(SyncLedger())
             _ = try await syncAllImportantDataAndHabits()
         }

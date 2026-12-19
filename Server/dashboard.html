@@ -354,19 +354,17 @@
     <section class="grid-2">
       <div class="card">
         <div class="card-header">
-          <div class="card-title">📋 跨设备实时剪贴板接力（6 位匹配码免登录秒传）</div>
-          <span class="badge" id="relay-sse-badge">SSE 实时通道就绪</span>
+          <div class="card-title">📋 跨设备高熵配对令牌实时剪贴板接力 (LXRL2)</div>
+          <span class="badge" id="relay-sse-badge">实时流就绪</span>
         </div>
         <div class="card-desc">
-          对标微信输入法跨屏剪贴板：在电脑与 iPhone 输入相同 6 位匹配码，电脑复制的文本或验证码将秒级推送至 iPhone 键盘顶部全宽胶囊。
+          在 iPhone「工具 → 跨屏剪贴板接力」复制配对令牌（<code class="mono">LXR2.显示码.高熵通道密钥</code>）并粘贴到下方。浏览器本地以 HKDF-SHA256 + AES-256-GCM 强制端到端加密，服务器只保存 LXRL2 密文与哈希频道 ID，10 分钟自动过期并物理删除；6 位码不再作为密钥或 bearer 凭据。
         </div>
         <div class="input-row">
-          <input id="relay-code" class="input input-mono" style="max-width: 140px;" value="" maxlength="8" inputmode="numeric" autocomplete="off" placeholder="手机上显示的 6 位码" />
-          <button class="btn" onclick="connectRelayStream()">连接匹配码通道</button>
+          <input id="relay-token" class="input input-mono" style="min-width:280px;flex:1;" value="" maxlength="128" autocomplete="off" spellcheck="false" placeholder="粘贴手机上的配对令牌 LXR2.xxxxxx.xxxx…" />
+          <button class="btn" onclick="connectRelayStream()">连接实时通道</button>
           <button class="btn" onclick="sendDemoOTP()">💬 模拟发短信验证码到手机键盘</button>
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-slate);cursor:pointer;user-select:none;" title="与 iOS 端 ClipboardRelayCrypto 字节级互通：浏览器本地 HKDF-SHA256 + AES-256-GCM 加密后再上传，服务器不可见明文">
-            <input id="relay-e2ee" type="checkbox" checked /> 🔒 E2EE 加密发送 (LXRL1)
-          </label>
+          <span class="badge" title="与 iOS ClipboardRelayCrypto 字节级互通：浏览器本地 HKDF-SHA256 + AES-256-GCM 加密，服务器不可见明文">🔒 强制 E2EE (LXRL2)</span>
         </div>
         <div class="input-row">
           <input id="relay-text" class="input" placeholder="输入要秒传到手机键盘顶栏的文字、链接或验证码…" />
@@ -379,7 +377,7 @@
               <input id="rkb-enter" type="checkbox" checked /> Enter 直接发送（Shift+Enter 换行）
             </label>
           </div>
-          <textarea id="rkb-input" class="input" rows="3" style="width:100%;" placeholder="在电脑打完直接按 Enter，经 LXRL1 端到端加密推送到 iPhone 键盘一键落入光标…" onkeydown="handleReverseKeyboardKey(event)"></textarea>
+          <textarea id="rkb-input" class="input" rows="3" style="width:100%;" placeholder="在电脑打完直接按 Enter，经 LXRL2 端到端加密推送到 iPhone 键盘一键落入光标…" onkeydown="handleReverseKeyboardKey(event)"></textarea>
           <div class="input-row" style="margin-top:8px;margin-bottom:0;justify-content:space-between;">
             <span id="rkb-meta" style="font-size:12px;color:var(--text-stone);">端到端加密通道待命 · 服务端不可见明文</span>
             <button class="btn btn-primary" onclick="pushReverseKeyboard()">⌨️ 发送到 iPhone 光标</button>
@@ -521,7 +519,6 @@
   <div id="toast" class="toast"></div>
 
   <script>
-    let relayEventSource = null;
     let lastOverviewData = null;
     let currentLanURL = '';
 
@@ -800,175 +797,299 @@
       `).join('');
     }
 
-    // 与 iOS ClipboardRelayCrypto / SyncCrypto 100% 字节级兼容的 Web Crypto (HKDF-SHA256 + AES-256-GCM)
-    const LXRL_PREFIX = 'LXRL1:';
-    async function lxRelayDeriveKey(pairCode) {
-      if (!window.crypto || !window.crypto.subtle) {
-        throw new Error('当前非 HTTPS / localhost 环境，浏览器已禁用 WebCrypto');
-      }
+    // 与 iOS ClipboardRelayCrypto 字节级兼容的 LXRL2 高熵配对令牌 WebCrypto 实现
+    const LXRL_PREFIX = 'LXRL2:';
+    const LXRL_TOKEN_PREFIX = 'LXR2';
+    const LXRL_CHANNEL_DOMAIN = 'lingxi-relay-channel.v2|';
+    const LXRL_KDF_SALT = 'lingxi-relay-kdf-salt.v2';
+    const LXRL_KDF_INFO = 'lingxi-relay-aes256gcm.v2';
+    const LXRL_AAD_PREFIX = 'LXRL2-AAD|v2';
+    const LXRL_MAX_PLAINTEXT_BYTES = 8192;
+    let relayStreamAbort = null;
+
+    function lxRelayB64uEncode(bytes) {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).split('+').join('-').split('/').join('_').replace(/=+$/, '');
+    }
+    function lxRelayB64uDecode(str) {
+      if (typeof str !== 'string' || !/^[A-Za-z0-9_-]+$/.test(str)) return null;
+      if (str.length % 4 === 1) return null;
+      let b64 = str.split('-').join('+').split('_').join('/');
+      while (b64.length % 4) b64 += '=';
+      let bin;
+      try { bin = atob(b64); } catch (_) { return null; }
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      if (lxRelayB64uEncode(out) !== str) return null;
+      return out;
+    }
+    function lxRelayParseToken(raw) {
+      const t = String(raw || '').trim();
+      const parts = t.split('.');
+      if (parts.length !== 3 || parts[0] !== LXRL_TOKEN_PREFIX) return null;
+      if (!/^[0-9]{6}$/.test(parts[1])) return null;
+      const bytes = lxRelayB64uDecode(parts[2]);
+      if (!bytes || bytes.length !== 32) return null;
+      return { pairCode: parts[1], secret: parts[2], secretBytes: bytes };
+    }
+    async function lxRelayChannelId(secretBytes) {
       const enc = new TextEncoder();
-      const baseKey = await crypto.subtle.importKey(
-        'raw',
-        enc.encode('lingxi-relay-e2ee.v1|' + pairCode),
-        'HKDF',
-        false,
-        ['deriveKey']
-      );
+      const dom = enc.encode(LXRL_CHANNEL_DOMAIN);
+      const buf = new Uint8Array(dom.length + secretBytes.length);
+      buf.set(dom, 0); buf.set(secretBytes, dom.length);
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+      return lxRelayB64uEncode(digest);
+    }
+    async function lxRelayDeriveKey(secretBytes) {
+      if (!window.crypto || !window.crypto.subtle) throw new Error('当前非 HTTPS / localhost 环境，浏览器已禁用 WebCrypto');
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey('raw', secretBytes, 'HKDF', false, ['deriveKey']);
       return crypto.subtle.deriveKey(
-        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('com.lingxi.sync'), info: enc.encode('lingxi-e2ee-sync.v1') },
+        { name: 'HKDF', hash: 'SHA-256', salt: enc.encode(LXRL_KDF_SALT), info: enc.encode(LXRL_KDF_INFO) },
         baseKey,
         { name: 'AES-GCM', length: 256 },
         false,
         ['encrypt', 'decrypt']
       );
     }
-
-    async function lxRelaySeal(text, pairCode) {
-      if (!text || text.startsWith(LXRL_PREFIX)) return text;
-      const key = await lxRelayDeriveKey(pairCode);
+    function lxRelayAad(channelId, itemId, senderDevice, expiresAt) {
+      return new TextEncoder().encode(LXRL_AAD_PREFIX + '|ch=' + channelId + '|item=' + itemId + '|sender=' + senderDevice + '|exp=' + expiresAt);
+    }
+    function lxRelayRandomItemId() {
+      const b = crypto.getRandomValues(new Uint8Array(16));
+      let out = '';
+      for (let i = 0; i < b.length; i++) out += ('0' + b[i].toString(16)).slice(-2);
+      return out;
+    }
+    function lxRelayLooksSensitive(text) {
+      const t = String(text || '').trim();
+      if (!t) return false;
+      if (t.indexOf('LXBRIDGE1:') >= 0 || t.indexOf('LXRECEIPT1:') >= 0 || t.indexOf('LXRECEIPT2:') >= 0) return true;
+      if (t.indexOf('-----BEGIN ') >= 0 && t.indexOf('PRIVATE KEY-----') >= 0) return true;
+      if (/[0-9]{17}[0-9Xx]/.test(t)) return true;
+      if (/(?:password|passwd|密码)[：:= ]*[^ ]{6,}/i.test(t)) return true;
+      return false;
+    }
+    function lxRelayExtractOtp(text) {
+      const t = String(text || '').trim();
+      if (!t || t.length > 300) return null;
+      if (/^[0-9]{4,8}$/.test(t)) return t;
+      if (!/(验证码|校验码|动态码|确认码|取件码|激活码|code|otp|pin|verify)/i.test(t)) return null;
+      const m1 = t.match(/(?:验证码|校验码|动态码|确认码|取件码|code|otp|pin)[：: 为是]*([0-9]{4,8})/i);
+      if (m1 && m1[1]) return m1[1];
+      const m2 = t.match(/([0-9]{4,8})/);
+      return m2 && m2[1] ? m2[1] : null;
+    }
+    async function lxRelaySeal(text, tokenInfo, senderDevice) {
+      if (!window.crypto || !window.crypto.subtle) throw new Error('当前环境不支持 WebCrypto，已拒绝发送');
+      if (typeof text !== 'string' || !text) throw new Error('内容不能为空');
+      const plain = new TextEncoder().encode(text);
+      if (plain.length > LXRL_MAX_PLAINTEXT_BYTES) throw new Error('跨屏传输文本不得超过 8192 字节');
+      const itemId = lxRelayRandomItemId();
+      const expiresAt = Math.floor(Date.now() / 1000) + 600;
+      const sender = String(senderDevice || '');
+      const channelId = await lxRelayChannelId(tokenInfo.secretBytes);
+      const key = await lxRelayDeriveKey(tokenInfo.secretBytes);
       const iv = crypto.getRandomValues(new Uint8Array(12));
-      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(text)));
+      const ct = new Uint8Array(await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: iv, additionalData: lxRelayAad(channelId, itemId, sender, expiresAt) },
+        key,
+        plain
+      ));
       const combined = new Uint8Array(12 + ct.length);
-      combined.set(iv, 0);
-      combined.set(ct, 12);
+      combined.set(iv, 0); combined.set(ct, 12);
       let bin = '';
       for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
-      return LXRL_PREFIX + btoa(bin);
+      return { itemId: itemId, ciphertext: LXRL_PREFIX + btoa(bin), senderDevice: sender, expiresAt: expiresAt };
     }
-
-    async function lxRelayOpen(payload, pairCode) {
-      const rawText = payload || '';
-      if (!rawText.startsWith(LXRL_PREFIX)) return { text: rawText, encrypted: false, decrypted: false };
-      if (!window.crypto || !window.crypto.subtle) return { text: rawText, encrypted: true, decrypted: false };
+    async function lxRelayOpen(item, tokenInfo) {
+      const rawText = String((item && item.ciphertext) || '');
+      if (!rawText.startsWith(LXRL_PREFIX)) return { ok: false, text: '' };
+      if (!window.crypto || !window.crypto.subtle) return { ok: false, text: '' };
       try {
         const bin = atob(rawText.slice(LXRL_PREFIX.length));
         const raw = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) raw[i] = bin.charCodeAt(i);
-        if (raw.length < 28) return { text: rawText, encrypted: true, decrypted: false };
-        const key = await lxRelayDeriveKey(pairCode);
-        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, key, raw.slice(12));
-        return { text: new TextDecoder().decode(plain), encrypted: true, decrypted: true };
+        if (raw.length < 12 + 16 + 1) return { ok: false, text: '' };
+        const iv = raw.slice(0, 12);
+        const body = raw.slice(12);
+        const channelId = await lxRelayChannelId(tokenInfo.secretBytes);
+        const key = await lxRelayDeriveKey(tokenInfo.secretBytes);
+        const aad = lxRelayAad(channelId, String(item.itemId || ''), String(item.senderDevice || ''), item.expiresAt);
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, key, body);
+        return { ok: true, text: new TextDecoder().decode(plain) };
       } catch (_) {
-        return { text: rawText, encrypted: true, decrypted: false };
+        return { ok: false, text: '' };
       }
     }
-
+    async function relayApi(method, path, tokenInfo, body) {
+      const headers = { 'Content-Type': 'application/json', 'X-Relay-Channel-Secret': tokenInfo.secret };
+      const res = await fetch(path, { method: method, headers: headers, body: body ? JSON.stringify(body) : undefined });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      return data;
+    }
     async function loadRelayItems() {
-      const code = document.getElementById('relay-code').value.trim();
-      if (!code) return;
-      const res = await apiJSON('GET', `/api/v1/relay/clipboard?code=${encodeURIComponent(code)}`);
-      const items = res.items || [];
+      const input = document.getElementById('relay-token');
       const feed = document.getElementById('relay-feed');
-      if (!items.length) return;
+      if (!input || !feed) return;
+      const tokenInfo = lxRelayParseToken(input.value);
+      if (!tokenInfo) {
+        feed.innerHTML = '<div class="relay-item"><span class="relay-text" style="color:var(--text-stone)">请先在手机「工具 → 跨屏剪贴板接力」复制配对令牌（LXR2.…）并粘贴到上方。</span></div>';
+        return;
+      }
+      let res;
+      try {
+        res = await relayApi('GET', '/api/v1/relay/clipboard', tokenInfo);
+      } catch (e) {
+        feed.innerHTML = '<div class="relay-item"><span class="relay-text" style="color:var(--status-red)">拉取失败：' + escHTML(e.message) + '</span></div>';
+        return;
+      }
+      const items = res.items || [];
+      if (!items.length) {
+        feed.innerHTML = '<div class="relay-item"><span class="relay-text" style="color:var(--text-stone)">配对通道 ' + escHTML(tokenInfo.pairCode) + ' 暂无记录，可点击上方「模拟发短信验证码」或直接输入发送。</span></div>';
+        return;
+      }
       feed.innerHTML = '';
       for (const it of items) {
-        const opened = await lxRelayOpen(it.contentText || '', code);
-        const isRkb = opened.text.startsWith('LXKB1:');
-        const displayText = isRkb ? opened.text.slice(6) : opened.text;
+        const opened = await lxRelayOpen(it, tokenInfo);
         const row = document.createElement('div');
         row.className = 'relay-item';
         const textWrap = document.createElement('div');
         textWrap.className = 'relay-text';
-        const badge = document.createElement('span');
-        badge.className = 'tag';
-        badge.style.marginRight = '6px';
-        badge.textContent = it.extractedCode ? `💬 验证码 ${it.extractedCode}` : (isRkb ? '⌨️ 反向键盘' : (it.senderDevice || '跨屏'));
-        textWrap.appendChild(badge);
-        if (opened.encrypted) {
-          const e2eeBadge = document.createElement('span');
-          e2eeBadge.className = 'tag';
-          e2eeBadge.style.marginRight = '6px';
-          e2eeBadge.textContent = opened.decrypted ? '🔒 E2EE 已解密' : '🔒 密文(码不匹配)';
-          textWrap.appendChild(e2eeBadge);
+        if (!opened.ok) {
+          const badge = document.createElement('span');
+          badge.className = 'tag'; badge.style.marginRight = '6px';
+          badge.textContent = '🔒 无法解密';
+          textWrap.appendChild(badge);
+          textWrap.appendChild(document.createTextNode(' 配对令牌不匹配或密文已损坏'));
+          row.appendChild(textWrap); feed.appendChild(row); continue;
         }
+        const isRkb = opened.text.startsWith('LXKB1:');
+        const displayText = isRkb ? opened.text.slice(6) : opened.text;
+        const otp = lxRelayExtractOtp(displayText);
+        const badge = document.createElement('span');
+        badge.className = 'tag'; badge.style.marginRight = '6px';
+        badge.textContent = otp ? ('💬 验证码 ' + otp) : (isRkb ? '⌨️ 反向键盘' : (it.senderDevice || '跨屏'));
+        const e2eeBadge = document.createElement('span');
+        e2eeBadge.className = 'tag'; e2eeBadge.style.marginRight = '6px';
+        e2eeBadge.textContent = '🔒 E2EE 已解密';
+        textWrap.appendChild(badge); textWrap.appendChild(e2eeBadge);
         textWrap.appendChild(document.createTextNode(displayText));
         const btn = document.createElement('button');
-        btn.className = 'btn';
-        btn.style.cssText = 'padding:4px 10px;font-size:11px';
+        btn.className = 'btn'; btn.style.cssText = 'padding:4px 10px;font-size:11px';
         btn.textContent = '复制';
         btn.addEventListener('click', () => {
           navigator.clipboard.writeText(displayText);
-          showToast(opened.decrypted ? '已复制解密后的明文到电脑剪贴板' : '已复制到电脑剪贴板');
+          showToast('已复制解密后的明文到电脑剪贴板');
         });
-        row.appendChild(textWrap);
-        row.appendChild(btn);
-        feed.appendChild(row);
+        row.appendChild(textWrap); row.appendChild(btn); feed.appendChild(row);
       }
     }
-
-    function connectRelayStream() {
-      const code = document.getElementById('relay-code').value.trim();
-      if (!code) return;
-      if (relayEventSource) relayEventSource.close();
-      try {
-        relayEventSource = new EventSource(`/api/v1/relay/stream?code=${encodeURIComponent(code)}`);
-        document.getElementById('relay-sse-badge').textContent = `SSE 已连接 (${code})`;
-        relayEventSource.onmessage = () => { loadRelayItems(); };
-      } catch (e) {}
+    function lxRelayStreamAbort() {
+      if (relayStreamAbort && typeof relayStreamAbort.abort === 'function') { try { relayStreamAbort.abort(); } catch (_) {} }
+      relayStreamAbort = null;
+    }
+    async function connectRelayStream() {
+      const input = document.getElementById('relay-token');
+      const badge = document.getElementById('relay-sse-badge');
+      const rawToken = input ? input.value.trim() : '';
+      if (!rawToken) { showToast('请先粘贴手机上的配对令牌'); return; }
+      const tokenInfo = lxRelayParseToken(rawToken);
+      if (!tokenInfo) { showToast('配对令牌格式无效（应为 LXR2.显示码.通道密钥）'); return; }
+      lxRelayStreamAbort();
+      const ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+      relayStreamAbort = ctrl;
+      if (badge) badge.textContent = '实时通道已连接 (' + tokenInfo.pairCode + ')';
+      showToast('已连接高熵配对通道：' + tokenInfo.pairCode);
       loadRelayItems();
-      showToast(`已连接 6 位跨屏匹配码通道：${code}`);
-    }
-
-    async function pushRelayClipboard() {
-      const code = document.getElementById('relay-code').value.trim();
-      const text = document.getElementById('relay-text').value.trim();
-      if (!code || !text) { showToast('请输入匹配码与要秒传的内容'); return; }
-      const useE2EE = document.getElementById('relay-e2ee')?.checked;
-      let wireText = text;
-      let sealed = false;
-      if (useE2EE) {
-        try {
-          wireText = await lxRelaySeal(text, code);
-          sealed = wireText.startsWith(LXRL_PREFIX);
-        } catch (e) {
-          showToast(`E2EE 不可用(${e.message})，已回退普通通道发送`);
+      try {
+        const res = await fetch('/api/v1/relay/stream', {
+          method: 'GET',
+          headers: { 'Accept': 'text/event-stream', 'X-Relay-Channel-Secret': tokenInfo.secret },
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+          if (badge) badge.textContent = '实时通道不可用';
+          return;
         }
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (relayStreamAbort === ctrl) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          buf += dec.decode(chunk.value || new Uint8Array(), { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\\n\\n')) >= 0) {
+            const frame = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            if (frame.split('\\n').some(line => line.indexOf('data:') === 0)) loadRelayItems();
+          }
+        }
+      } catch (_) {
+        if (relayStreamAbort === ctrl && badge) badge.textContent = '实时通道已断开';
       }
-      await apiJSON('POST', '/api/v1/relay/clipboard', { pairCode: code, contentText: wireText, senderDevice: 'Web 控制台' });
-      document.getElementById('relay-text').value = '';
-      await loadRelayItems();
-      showToast(sealed ? '🔒 已端到端加密秒传！手机键盘将本地自动解密' : '已秒传至跨屏通道！手机键盘顶栏将直接显示该内容');
     }
-
+    async function lxRelayPushText(text, senderDevice) {
+      const input = document.getElementById('relay-token');
+      const tokenInfo = lxRelayParseToken(input ? input.value.trim() : '');
+      if (!tokenInfo) throw new Error('请先粘贴手机上的配对令牌（LXR2.…）');
+      if (lxRelayLooksSensitive(text)) throw new Error('L1 安全防线：检测到敏感证件号/私钥/密码，已拦截跨屏发送');
+      const sealed = await lxRelaySeal(text, tokenInfo, senderDevice);
+      await relayApi('POST', '/api/v1/relay/clipboard', tokenInfo, sealed);
+      return sealed;
+    }
+    async function pushRelayClipboard() {
+      const el = document.getElementById('relay-text');
+      const text = (el ? el.value : '').trim();
+      if (!text) { showToast('请输入要秒传的内容'); return; }
+      try {
+        await lxRelayPushText(text, 'Web 控制台');
+      } catch (e) {
+        showToast('发送失败：' + e.message);
+        return;
+      }
+      if (el) el.value = '';
+      await loadRelayItems();
+      showToast('🔒 已端到端加密秒传至手机配对通道');
+    }
     function handleReverseKeyboardKey(e) {
       const el = document.getElementById('rkb-input');
       const meta = document.getElementById('rkb-meta');
-      if (meta && el) meta.textContent = `已输入 ${el.value.length} 字 · 按 Enter 立即 E2EE 推送`;
+      if (meta && el) meta.textContent = '已输入 ' + el.value.length + ' 字 · 按 Enter 立即 LXRL2 加密推送';
       const sendOnEnter = document.getElementById('rkb-enter')?.checked;
       if (e.key === 'Enter' && !e.isComposing && ((sendOnEnter && !e.shiftKey) || e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         pushReverseKeyboard();
       }
     }
-
     async function pushReverseKeyboard() {
-      const code = document.getElementById('relay-code').value.trim();
       const el = document.getElementById('rkb-input');
       const raw = (el?.value || '').trim();
-      if (!code || !raw) { showToast('请先输入 6 位匹配码并输入内容'); return; }
-      const payload = 'LXKB1:' + raw;
-      const useE2EE = document.getElementById('relay-e2ee')?.checked;
-      let wireText = payload, sealed = false;
-      if (useE2EE) {
-        try { wireText = await lxRelaySeal(payload, code); sealed = wireText.startsWith(LXRL_PREFIX); }
-        catch (_) { showToast('E2EE 不可用，已回退普通通道发送'); }
+      if (!raw) { showToast('请输入要发送到 iPhone 光标的内容'); return; }
+      try {
+        await lxRelayPushText('LXKB1:' + raw, '反向键盘');
+      } catch (e) {
+        showToast('发送失败：' + e.message);
+        return;
       }
-      await apiJSON('POST', '/api/v1/relay/clipboard', { pairCode: code, contentText: wireText, senderDevice: '反向键盘' });
       if (el) el.value = '';
       const meta = document.getElementById('rkb-meta');
-      if (meta) meta.textContent = `${sealed ? '🔒 已加密发送 ' : '已发送 '}${raw.length} 字至匹配码 ${code}`;
+      if (meta) meta.textContent = '🔒 已加密发送 ' + raw.length + ' 字 · 服务器仅见 LXRL2 密文';
       await loadRelayItems();
-      showToast(sealed ? `⌨️🔒 已加密推送到 iPhone 键盘（${raw.length} 字）` : '⌨️ 已推送到 iPhone 键盘');
+      showToast('⌨️🔒 已加密推送到 iPhone 键盘（' + raw.length + ' 字）');
     }
-
     async function sendDemoOTP() {
-      const code = document.getElementById('relay-code').value.trim();
-      if (!code) { showToast('请先输入手机上显示的 6 位匹配码'); return; }
       const otp = Math.floor(100000 + Math.random() * 900000);
-      const sms = `【灵犀云安全】您的跨设备登录验证码为 ${otp}，5分钟内有效。`;
-      await apiJSON('POST', '/api/v1/relay/clipboard', { pairCode: code, contentText: sms, senderDevice: '短信接力网关' });
-      await loadRelayItems();
-      showToast(`已发送模拟验证码 ${otp} 到匹配码 ${code}`);
+      try {
+        await lxRelayPushText('【灵犀云安全】您的跨设备登录验证码为 ' + otp + '，5分钟内有效。', '短信接力网关');
+        showToast('🔒 已加密发送验证码 ' + otp + ' 到配对通道');
+        loadRelayItems();
+      } catch (e) {
+        showToast('发送失败：' + e.message);
+      }
     }
 
     async function createB2BClient() {
@@ -1010,7 +1131,7 @@
     }
 
     refreshDashboard();
-    connectRelayStream();
+    if (lxRelayParseToken(document.getElementById('relay-token')?.value)) connectRelayStream();
   </script>
 </body>
 </html>

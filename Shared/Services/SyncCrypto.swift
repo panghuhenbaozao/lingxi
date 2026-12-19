@@ -5,11 +5,12 @@ import Foundation
 ///
 /// SyncProtocols.swift 约定：`SyncChange.ciphertext` 由调用方加密，协议层不感知加密细节。
 /// 本层是该约定的唯一实现：
-/// - 密钥来源：M3 认证完成后由用户凭据材料经 HKDF-SHA256 派生的 256 位对称密钥——
-///   服务端（零逻辑只存转发）与任何中间人在数学上拿不到明文（Bitwarden 模式）；
+/// - 密钥来源：仅使用客户端持有、从不上传服务端的主密钥材料（本机随机生成的 256 位同步主密钥，
+///   或兼容既有密码账号由密码经 PBKDF2 派生的材料），再经 HKDF-SHA256 派生 256 位对称密钥；
+///   缺少客户端主密钥时同步 fail closed、拒绝上传（不再回退到服务端可见的 salt/userID/API Key）。
 /// - 算法：AES-256-GCM，nonce 每次随机生成，认证标签天然防篡改；
-/// - 明文边界：只加密业务 value 字节；命名空间/键/Lamport 时钟/墓碑等元数据
-///   走协议层明文字段（合并调度必需，不含用户内容语义）。
+/// - 明文边界：只加密业务 value 字节；命名空间/键/Lamport 时钟/设备标识/时间戳/墓碑等元数据
+///   走协议层明文字段（合并调度必需，不含用户内容语义），服务端仍可见这些元数据。
 public enum SyncCrypto {
 
     public enum CryptoError: Error, Equatable {

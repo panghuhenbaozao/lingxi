@@ -31,7 +31,24 @@ final class VoiceInputPanelView: UIView {
     private var captureSource: ActiveCaptureSource = .none
     private var isRecording: Bool { captureSource != .none }
     private var isStartingMic = false
-    private var recordingSessionID = 0
+    private var isCancellingHostStart = false
+    /// 单调递增的采集会话 generation：每次开启新会话、取消/清空/切换会话都会递增。
+    /// 所有异步回调（WebKit 引擎、SFSpeech、翻译流、防抖、看门狗、宿主桥接轮询）都携带创建时的
+    /// generation，只有仍等于当前 generation 时才允许修改面板状态。
+    private var captureGeneration = 0
+    /// SFSpeech 回调 token：stopSpeechRecognizer(finish:) 会立即递增使其失效，
+    /// 迟到的 final result / error 无法覆盖 transcriptText 或触发重复翻译/云端兜底。
+    private var speechRecognitionToken = 0
+    /// 当前宿主桥接会话对应的 sessionID（发送给宿主并在 VoiceIPCState.sessionID 中回传校验；0 = 旧版宿主）。
+    private var hostBridgeSessionID = 0
+    /// 隐私护盾开启时，云端语音兜底需要用户明确确认才能把原始 WAV 发给服务商；这里暂存本次待确认请求。
+    private struct PendingAudioFallback {
+        let pcm16Data: Data
+        let durationSec: Double
+        let generation: Int
+        let providerLabel: String
+    }
+    private var pendingAudioFallback: PendingAudioFallback?
     private var hostEngineWarm = false
     private var isProbing = false
     private var isPollingBridge = false
@@ -39,6 +56,8 @@ final class VoiceInputPanelView: UIView {
     private var translatedText = ""
     private var pendingReplaceCount = 0
     private var statusMessage = "点击左下「🎙️ 开始说话」，直接在键盘内实时语音转换"
+    /// Apple SFSpeech 端侧隐私策略结果提示：被拦截时显示拦截原因，在线兜底时显示披露文案。
+    private var speechPolicyNotice: String?
 
     // Tier 1: 键盘内免跳转 WKWebView 麦克风 + SFSpeechAudioBufferRecognitionRequest（零 AVAudioEngine，彻底绕过 561017449）
     private var webCaptureEngine: WebKitAudioCaptureEngine?
@@ -319,18 +338,45 @@ final class VoiceInputPanelView: UIView {
     }
 
     func teardownWebAudio() {
+        // 放弃当前会话：递增 generation，使所有在途回调/翻译流/轮询/看门狗全部失效。
+        _ = beginNewCaptureGeneration()
+        hostBridgeSessionID = 0
+        pendingAudioFallback = nil
+        speechPolicyNotice = nil
+        speechRecognitionToken = VoiceCaptureGeneration.next(speechRecognitionToken)
+        speechRequest?.endAudio()
+        speechTask?.cancel()
+        speechRequest = nil
+        speechTask = nil
+        liveTranslateDebounceTask?.cancel()
+        liveTranslateDebounceTask = nil
+        liveTranslateStreamTask?.cancel()
+        liveTranslateStreamTask = nil
+        isStartingMic = false
+        recordButton.isEnabled = !isCancellingHostStart
         bridgePollTimer?.invalidate()
         bridgePollTimer = nil
         bridgePollTask?.cancel()
         bridgePollTask = nil
         probeTask?.cancel()
         probeTask = nil
+        isProbing = false
         hostStartTask?.cancel()
         hostStartTask = nil
         bridgeStopTask?.cancel()
         bridgeStopTask = nil
         webCaptureEngine?.teardown()
         webCaptureEngine = nil
+    }
+
+    @discardableResult
+    private func beginNewCaptureGeneration() -> Int {
+        captureGeneration = VoiceCaptureGeneration.next(captureGeneration)
+        return captureGeneration
+    }
+
+    private func isCurrentGeneration(_ generation: Int) -> Bool {
+        VoiceCaptureGeneration.isCurrent(generation, current: captureGeneration)
     }
 
     func applyTheme(_ theme: ResolvedTheme) {
@@ -371,7 +417,17 @@ final class VoiceInputPanelView: UIView {
     }
 
     func stopAllRecording(runFinalTranslate: Bool = false) {
-        recordingSessionID &+= 1
+        let stoppingHostSessionID = hostBridgeSessionID
+        if isStartingMic, hostStartTask != nil {
+            isCancellingHostStart = true
+        }
+        if !runFinalTranslate {
+            // 放弃当前会话（取消/清空/关闭/切换）：递增 generation 使旧回调与最终翻译结果全部失效。
+            _ = beginNewCaptureGeneration()
+            pendingAudioFallback = nil
+            speechPolicyNotice = nil
+        }
+        hostBridgeSessionID = 0
         isStartingMic = false
         isPollingBridge = false
         bridgePollTimer?.invalidate()
@@ -380,17 +436,20 @@ final class VoiceInputPanelView: UIView {
         bridgePollTask = nil
         probeTask?.cancel()
         probeTask = nil
+        isProbing = false
         hostStartTask?.cancel()
         hostStartTask = nil
         bridgeStopTask?.cancel()
         bridgeStopTask = nil
         liveTranslateDebounceTask?.cancel()
+        liveTranslateDebounceTask = nil
         if !runFinalTranslate {
             liveTranslateStreamTask?.cancel()
+            liveTranslateStreamTask = nil
         }
         switch captureSource {
         case .hostBridge:
-            let cmd = VoiceIPCCommand(action: .stop, modeRaw: mode.rawValue)
+            let cmd = VoiceIPCCommand(action: .stop, modeRaw: mode.rawValue, sessionID: stoppingHostSessionID)
             bridgeStopTask = Task { _ = await VoiceIPCBridge.sendCommandToHost(cmd) }
         case .webKitDirect:
             _ = webCaptureEngine?.stopCapture()
@@ -401,6 +460,7 @@ final class VoiceInputPanelView: UIView {
         }
         captureSource = .none
         currentAudioLevel = 0
+        recordButton.isEnabled = !isCancellingHostStart
         updateRecordButtonStyle()
         setNeedsLayout()
     }
@@ -433,7 +493,8 @@ final class VoiceInputPanelView: UIView {
 
     private func selectMode(_ newMode: VoiceTranslateMode) {
         guard mode != newMode else { return }
-        if isRecording || isStartingMic { stopAllRecording(runFinalTranslate: false) }
+        // 切模式即放弃旧会话（含已停止但仍可能回写的最终翻译流），并递增 generation。
+        stopAllRecording(runFinalTranslate: false)
         mode = newMode
         transcriptText = ""
         translatedText = ""
@@ -447,6 +508,25 @@ final class VoiceInputPanelView: UIView {
     // MARK: - 主录音按钮（永不卡死在激活页，点击即真正在键盘内开麦！）
 
     private func handlePrimaryRecordTap() {
+        if let pending = pendingAudioFallback {
+            pendingAudioFallback = nil
+            if isCurrentGeneration(pending.generation) {
+                statusMessage = "✨ 正在发送已确认的原始录音并转换…"
+                updateRecordButtonStyle()
+                refreshDisplays()
+                runCloudAudioFallback(
+                    pcm16Data: pending.pcm16Data,
+                    durationSec: pending.durationSec,
+                    generation: pending.generation,
+                    confirmUnredactedAudio: true
+                )
+            } else {
+                statusMessage = "ℹ️ 录音会话已变化，请重新录音后再确认"
+                updateRecordButtonStyle()
+                refreshDisplays()
+            }
+            return
+        }
         if isRecording || isStartingMic {
             stopCurrentRecording()
             return
@@ -475,30 +555,44 @@ final class VoiceInputPanelView: UIView {
     private func ensureWebCaptureEngine() -> WebKitAudioCaptureEngine {
         if let existing = webCaptureEngine { return existing }
         let engine = WebKitAudioCaptureEngine(hostView: self)
-        engine.onStarted = { [weak self] in
+        engine.onStarted = { [weak self] sessionID in
             DispatchQueue.main.async {
-                guard let self, self.isStartingMic else { return }
+                guard let self,
+                      self.isCurrentGeneration(sessionID),
+                      self.isStartingMic,
+                      self.captureSource == .none else { return }
                 self.isStartingMic = false
                 self.captureSource = .webKitDirect
                 self.recordedDurationStart = CACurrentMediaTime()
                 let hasLiveASR = (self.speechRequest != nil)
-                self.statusMessage = hasLiveASR
-                    ? "🎙️ 正在键盘内实时收音「\(self.mode.sourceLanguageLabel)」· 说完点停止"
-                    : "🎙️ 正在键盘内录音「\(self.mode.sourceLanguageLabel)」· 说完点停止即自动识别翻译"
+                if let notice = self.speechPolicyNotice {
+                    self.statusMessage = notice
+                } else {
+                    self.statusMessage = hasLiveASR
+                        ? "🎙️ 正在键盘内实时收音「\(self.mode.sourceLanguageLabel)」· 说完点停止"
+                        : "🎙️ 正在键盘内录音「\(self.mode.sourceLanguageLabel)」· 说完点停止即自动识别翻译"
+                }
                 self.updateRecordButtonStyle()
                 self.refreshDisplays()
             }
         }
-        engine.onPCMChunk = { [weak self] pcmData, rms in
-            self?.handleWebKitPCMChunk(pcmData, rms: rms)
+        engine.onPCMChunk = { [weak self] sessionID, pcmData, rms in
+            guard let self, self.isCurrentGeneration(sessionID) else { return }
+            self.handleWebKitPCMChunk(pcmData, rms: rms, sessionID: sessionID)
         }
-        engine.onError = { [weak self] code, readable in
+        engine.onError = { [weak self] sessionID, code, readable in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self,
+                      self.isCurrentGeneration(sessionID),
+                      self.isStartingMic || self.captureSource == .webKitDirect else { return }
                 self.isStartingMic = false
                 self.captureSource = .none
                 self.currentAudioLevel = 0
                 self.stopSpeechRecognizer(finish: false)
+                self.liveTranslateDebounceTask?.cancel()
+                self.liveTranslateStreamTask?.cancel()
+                // 会话失败：递增 generation，杜绝该会话迟到的翻译/回调再写入状态。
+                _ = self.beginNewCaptureGeneration()
                 self.statusMessage = "⚠️ \(readable)"
                 self.resultTextView.text = "⚠️ 键盘内麦克风未启动（\(code)）：\(readable)\n\n请任选一种立即可用方式：\n1. 点下方「全屏同传」立即在灵犀主界面开麦授权并实时互译（说完自动复制回微信）；\n2. 或点手机右下角苹果系统麦克风 🎙️ 说完话，再点「✨ 译框内听写」免跳转原地秒译！"
                 self.resultTextView.textColor = self.theme?.keyText ?? .label
@@ -512,9 +606,12 @@ final class VoiceInputPanelView: UIView {
 
     private func startWebKitDirectInKeyboardRecording() {
         stopAllRecording(runFinalTranslate: false)
-        recordingSessionID &+= 1
-        let sessionID = recordingSessionID
+        pendingAudioFallback = nil
+        speechPolicyNotice = nil
+        let sessionID = beginNewCaptureGeneration()
         isStartingMic = true
+        isCancellingHostStart = false
+        recordButton.isEnabled = true
         transcriptText = ""
         translatedText = ""
         lastTranslatedSourceSnapshot = ""
@@ -525,14 +622,14 @@ final class VoiceInputPanelView: UIView {
         refreshDisplays()
 
         // 同时尝试挂载 Apple SFSpeechAudioBufferRecognitionRequest（纯内存推 PCM，不碰 AVAudioEngine 零 561017449！）
-        startLiveSpeechRecognizerIfAuthorized()
+        startLiveSpeechRecognizerIfAuthorized(for: sessionID)
 
-        // 启动 WKWebView getUserMedia 16kHz 麦克风采集
-        ensureWebCaptureEngine().startCapture()
+        // 启动 WKWebView getUserMedia 16kHz 麦克风采集（携带本次会话 generation）
+        ensureWebCaptureEngine().startCapture(sessionID: sessionID)
 
         // 5 秒启动看门狗：绑定本次会话 ID，避免旧录音的定时器误杀新一轮录音！
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
-            guard let self, self.isStartingMic, self.recordingSessionID == sessionID else { return }
+            guard let self, self.isStartingMic, self.isCurrentGeneration(sessionID) else { return }
             self.isStartingMic = false
             _ = self.webCaptureEngine?.stopCapture()
             self.stopSpeechRecognizer(finish: false)
@@ -542,17 +639,21 @@ final class VoiceInputPanelView: UIView {
         }
     }
 
-    private func startLiveSpeechRecognizerIfAuthorized() {
+    private func startLiveSpeechRecognizerIfAuthorized(for generation: Int) {
         stopSpeechRecognizer(finish: false)
+        guard isCurrentGeneration(generation) else { return }
         let status = SFSpeechRecognizer.authorizationStatus()
         switch status {
         case .authorized:
-            attachSpeechRecognitionSession()
+            attachSpeechRecognitionSession(for: generation)
         case .notDetermined:
             SFSpeechRecognizer.requestAuthorization { [weak self] newStatus in
                 DispatchQueue.main.async {
-                    guard let self, newStatus == .authorized, (self.isStartingMic || self.isRecording) else { return }
-                    self.attachSpeechRecognitionSession()
+                    guard let self,
+                          newStatus == .authorized,
+                          self.isCurrentGeneration(generation),
+                          self.isStartingMic || self.captureSource == .webKitDirect else { return }
+                    self.attachSpeechRecognitionSession(for: generation)
                 }
             }
         default:
@@ -560,34 +661,60 @@ final class VoiceInputPanelView: UIView {
         }
     }
 
-    private func attachSpeechRecognitionSession() {
+    private func attachSpeechRecognitionSession(for generation: Int) {
+        guard isCurrentGeneration(generation), isStartingMic || captureSource == .webKitDirect else { return }
         stopSpeechRecognizer(finish: false)
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: mode.sourceLocaleID)),
               recognizer.isAvailable else {
             return
         }
+        // 端侧隐私策略：支持离线模型时强制 on-device；隐私护盾开启且无离线模型时 fail closed，
+        // 不创建 SFSpeech 请求（音频不会发给 Apple 在线识别），WebKit 录音与云端兜底保持不变。
+        let decision = SpeechRecognitionPrivacyPolicy.decision(
+            supportsOnDeviceRecognition: recognizer.supportsOnDeviceRecognition,
+            privacyShieldEnabled: AIConfig.load().privacyShieldEnabled
+        )
+        guard case .allowed(let requiresOnDeviceRecognition) = decision else {
+            if case .blocked(let reason) = decision {
+                let notice = "🛡️ \(reason)"
+                speechPolicyNotice = notice
+                statusMessage = notice
+                refreshDisplays()
+            }
+            return
+        }
+        speechPolicyNotice = requiresOnDeviceRecognition
+            ? nil
+            : "ℹ️ \(SpeechRecognitionPrivacyPolicy.onlineFallbackDisclosure)"
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         if #available(iOS 16.0, *) {
             req.addsPunctuation = true
         }
-        if recognizer.supportsOnDeviceRecognition {
-            // 优先使用离线识别（更稳不掉线，若未下载离线模型可由云端 WAV 兜底）
-            req.requiresOnDeviceRecognition = false
-        }
+        req.requiresOnDeviceRecognition = requiresOnDeviceRecognition
+        let token = speechRecognitionToken
         self.speechRequest = req
         self.speechTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.speechRecognitionToken == token,
+                      self.isCurrentGeneration(generation) else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !text.isEmpty {
                         self.transcriptText = text
-                        self.scheduleLiveTranslate(for: text)
+                        self.scheduleLiveTranslate(for: text, generation: generation)
                         self.refreshDisplays()
+                    }
+                    if result.isFinal {
+                        // final 回调结束本次识别：立即失效 token，避免随后迟到的 error/result 重复写入或触发翻译。
+                        self.speechRecognitionToken = VoiceCaptureGeneration.next(self.speechRecognitionToken)
+                        self.speechRequest = nil
+                        self.speechTask = nil
                     }
                 } else if error != nil {
                     // 端侧流式识别如被扩展沙盒中断，不中断 WKWebView 录音，停止时自动走云端 WAV 识别翻译！
+                    self.speechRecognitionToken = VoiceCaptureGeneration.next(self.speechRecognitionToken)
                     self.speechRequest = nil
                     self.speechTask = nil
                 }
@@ -596,6 +723,9 @@ final class VoiceInputPanelView: UIView {
     }
 
     private func stopSpeechRecognizer(finish: Bool) {
+        // 先递增 token 再 finish/cancel：finish()/cancel() 之后异步送达的 final result / error 全部失效，
+        // 不会覆盖 transcriptText 或触发重复的云端兜底 / 翻译。
+        speechRecognitionToken = VoiceCaptureGeneration.next(speechRecognitionToken)
         speechRequest?.endAudio()
         if finish {
             speechTask?.finish()
@@ -606,7 +736,8 @@ final class VoiceInputPanelView: UIView {
         speechTask = nil
     }
 
-    private func handleWebKitPCMChunk(_ pcm16Data: Data, rms: Float) {
+    private func handleWebKitPCMChunk(_ pcm16Data: Data, rms: Float, sessionID: Int) {
+        guard isCurrentGeneration(sessionID), isStartingMic || captureSource == .webKitDirect else { return }
         // 1. 实时把 16kHz PCM16 转为 Float32 AVAudioPCMBuffer 灌入 SFSpeechAudioBufferRecognitionRequest
         if let req = speechRequest, let fmt = pcmFormat16k {
             let samples = AudioWAVEncoder.pcm16ToFloat32Samples(pcm16Data)
@@ -624,7 +755,7 @@ final class VoiceInputPanelView: UIView {
         }
         // 2. 更新实时音频波形条
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.captureSource == .webKitDirect else { return }
+            guard let self, self.isCurrentGeneration(sessionID), self.captureSource == .webKitDirect else { return }
             self.currentAudioLevel = CGFloat(min(1.0, max(0.05, rms)))
             self.setNeedsLayout()
         }
@@ -637,29 +768,41 @@ final class VoiceInputPanelView: UIView {
             refreshDisplays()
             return
         }
+        let generation = captureGeneration
         switch captureSource {
         case .hostBridge:
+            let sessionID = hostBridgeSessionID
             captureSource = .none
             currentAudioLevel = 0
             statusMessage = "✨ 正在完成最终转写与翻译…"
             updateRecordButtonStyle()
             refreshDisplays()
-            let cmd = VoiceIPCCommand(action: .stop, modeRaw: mode.rawValue)
+            let cmd = VoiceIPCCommand(action: .stop, modeRaw: mode.rawValue, sessionID: sessionID)
             bridgeStopTask?.cancel()
             bridgeStopTask = Task { [weak self] in
-                if let st = await VoiceIPCBridge.sendCommandToHost(cmd), !Task.isCancelled {
-                    await MainActor.run { self?.applyHostState(st) }
+                guard let st = await VoiceIPCBridge.sendCommandToHost(cmd), !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    self.applyHostState(st, generation: generation, expectedSessionID: sessionID)
                 }
             }
+            // 2.8s 兜底：按 generation + session 作用域，只清理本会话的轮询；
+            // 若期间已开始新会话（含 isStartingMic 的宿主启动中），绝不误关新会话的 bridgePollTimer。
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
-                guard let self, !self.isRecording else { return }
-                self.bridgePollTimer?.invalidate()
-                self.bridgePollTimer = nil
+                guard let self,
+                      self.isCurrentGeneration(generation),
+                      self.hostBridgeSessionID == sessionID,
+                      !self.isRecording,
+                      !self.isStartingMic else { return }
+                self.stopBridgePolling()
             }
 
         case .webKitDirect:
             let pcmData = webCaptureEngine?.stopCapture() ?? Data()
             stopSpeechRecognizer(finish: true)
+            speechPolicyNotice = nil
+            liveTranslateDebounceTask?.cancel()
+            liveTranslateDebounceTask = nil
             captureSource = .none
             currentAudioLevel = 0
             updateRecordButtonStyle()
@@ -670,10 +813,10 @@ final class VoiceInputPanelView: UIView {
             if !existingTranscript.isEmpty {
                 statusMessage = "✨ 正在完成最终双语校译…"
                 refreshDisplays()
-                runLiveTranslateNow(for: existingTranscript)
+                runLiveTranslateNow(for: existingTranscript, generation: generation)
             } else if pcmData.count >= 4_800 {
                 // 已经成功录到真实音频（>= 0.15s），但端侧 SFSpeech 尚未返回文字 → 自动打包 WAV 发给多模态/Whisper AI 直译！
-                runCloudAudioFallback(pcm16Data: pcmData, durationSec: sec)
+                runCloudAudioFallback(pcm16Data: pcmData, durationSec: sec, generation: generation)
             } else {
                 statusMessage = "ℹ️ 录音时间过短或未采集到声音，请按住说话清晰发音后点停止"
                 refreshDisplays()
@@ -684,7 +827,8 @@ final class VoiceInputPanelView: UIView {
         }
     }
 
-    private func runCloudAudioFallback(pcm16Data: Data, durationSec: Double) {
+    private func runCloudAudioFallback(pcm16Data: Data, durationSec: Double, generation: Int, confirmUnredactedAudio: Bool = false) {
+        guard isCurrentGeneration(generation) else { return }
         let cfg = AIConfig.load()
         guard cfg.isConfigured else {
             statusMessage = "⚠️ 已录到 \(String(format: "%.1f", durationSec))s 语音，请先授权「语音识别」或同步 AI 密钥"
@@ -693,6 +837,20 @@ final class VoiceInputPanelView: UIView {
             refreshDisplays()
             return
         }
+        if cfg.privacyShieldEnabled && !confirmUnredactedAudio {
+            // 隐私护盾开启：原始音频无法脱敏，未获得用户逐次明确确认前绝不外发。
+            pendingAudioFallback = PendingAudioFallback(
+                pcm16Data: pcm16Data,
+                durationSec: durationSec,
+                generation: generation,
+                providerLabel: cfg.outboundProviderLabel
+            )
+            statusMessage = "🛡️ 隐私护盾已开启：原始录音需确认后才会发送给 \(cfg.activeServiceName)"
+            updateRecordButtonStyle()
+            refreshDisplays()
+            return
+        }
+        pendingAudioFallback = nil
 
         let wav = AudioWAVEncoder.encodePCM16MonoToWAV(pcm16Data: pcm16Data, sampleRate: 16_000)
         let modeSnap = mode
@@ -703,11 +861,18 @@ final class VoiceInputPanelView: UIView {
         liveTranslateStreamTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let res = try await self.aiClient.transcribeAndTranslateAudio(wavData: wav, mode: modeSnap, config: cfg)
+                let res = try await self.aiClient.transcribeAndTranslateAudio(
+                    wavData: wav,
+                    mode: modeSnap,
+                    config: cfg,
+                    confirmUnredactedAudio: confirmUnredactedAudio
+                )
                 if Task.isCancelled { return }
                 await MainActor.run {
+                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.transcriptText = res.transcript
                     self.translatedText = AITextSanitizer.clean(res.translated, streaming: false)
+                    self.lastTranslatedSourceSnapshot = res.transcript
                     self.statusMessage = "✓ 识别转换完成 · 点右下「插入上屏」直接发送"
                     self.refreshDisplays()
                 }
@@ -715,6 +880,7 @@ final class VoiceInputPanelView: UIView {
             } catch {
                 let errText = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
                 await MainActor.run {
+                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.statusMessage = "⚠️ 已录到 \(String(format: "%.1f", durationSec))s 语音，但云端语音接口报错"
                     self.resultTextView.text = "✓ 键盘内已成功录到 \(String(format: "%.1f", durationSec)) 秒声音！\n原因：当前模型（\(cfg.activeModelName)）不支持直接上传 WAV 音频（\(errText)），且尚未开启苹果本机「语音识别」权限。\n\n立即可用解法：\n1. 点下方「全屏同传」授予一次苹果「语音识别」权限（之后回键盘内即可实时免费出字 + 用任意模型翻译！）；\n2. 或切换 Gemini 视觉/音频模型直接云端秒识别。"
                     self.resultTextView.textColor = self.theme?.keyText ?? .label
@@ -726,20 +892,22 @@ final class VoiceInputPanelView: UIView {
 
     // MARK: - 边说边实时流式双语翻译
 
-    private func scheduleLiveTranslate(for text: String) {
+    private func scheduleLiveTranslate(for text: String, generation: Int) {
         liveTranslateDebounceTask?.cancel()
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty, isCurrentGeneration(generation) else { return }
         liveTranslateDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 380_000_000)
             guard !Task.isCancelled, let self else { return }
             await MainActor.run {
-                self.runLiveTranslateNow(for: clean)
+                guard self.isCurrentGeneration(generation) else { return }
+                self.runLiveTranslateNow(for: clean, generation: generation)
             }
         }
     }
 
-    private func runLiveTranslateNow(for source: String) {
+    private func runLiveTranslateNow(for source: String, generation: Int) {
+        guard isCurrentGeneration(generation) else { return }
         let clean = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         if clean == lastTranslatedSourceSnapshot && !translatedText.isEmpty { return }
@@ -776,6 +944,7 @@ final class VoiceInputPanelView: UIView {
                         lastFlush = now
                         let cleaned = AITextSanitizer.clean(acc, streaming: true)
                         await MainActor.run {
+                            guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                             self.translatedText = cleaned
                             self.refreshDisplays()
                         }
@@ -784,6 +953,7 @@ final class VoiceInputPanelView: UIView {
                 if Task.isCancelled { return }
                 let finalClean = AITextSanitizer.clean(acc, streaming: false)
                 await MainActor.run {
+                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.translatedText = finalClean
                     self.lastTranslatedSourceSnapshot = clean
                     if !self.isRecording {
@@ -795,6 +965,7 @@ final class VoiceInputPanelView: UIView {
             } catch {
                 let errText = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
                 await MainActor.run {
+                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.statusMessage = "⚠️ 翻译失败：\(errText)"
                     self.refreshDisplays()
                 }
@@ -808,73 +979,122 @@ final class VoiceInputPanelView: UIView {
         guard !isProbing else { return }
         isProbing = true
         probeTask?.cancel()
+        let probeGeneration = captureGeneration
         probeTask = Task { [weak self] in
             let res = await VoiceIPCBridge.probeHostEngine()
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, !Task.isCancelled else { return }
                 self.isProbing = false
+                // 探测期间若已开始/取消/切换会话（generation 变化），丢弃迟到的探测结果。
+                guard self.captureGeneration == probeGeneration else { return }
                 self.hostEngineWarm = res.isWarm
-                if let st = res.state, st.isRecording {
+                if let st = res.state, st.isRecording, !self.isRecording, !self.isStartingMic {
+                    // 采纳宿主已在进行中的会话：为其分配新的面板 generation 并绑定其 sessionID。
+                    let generation = self.beginNewCaptureGeneration()
+                    self.hostBridgeSessionID = st.sessionID
                     self.captureSource = .hostBridge
-                    self.applyHostState(st)
-                    self.startBridgePollTimer()
+                    self.applyHostState(st, generation: generation, expectedSessionID: st.sessionID)
+                    self.startBridgePollTimer(generation: generation, expectedSessionID: st.sessionID)
                 }
             }
         }
     }
 
     private func startHostBridgeRecording() {
+        pendingAudioFallback = nil
+        stopBridgePolling()
+        liveTranslateDebounceTask?.cancel()
+        liveTranslateDebounceTask = nil
+        liveTranslateStreamTask?.cancel()
+        liveTranslateStreamTask = nil
+        let generation = beginNewCaptureGeneration()
+        let sessionID = generation
+        hostBridgeSessionID = sessionID
+        isStartingMic = true
+        isCancellingHostStart = false
+        recordButton.isEnabled = true
         statusMessage = "🎙️ 正在启动后台语音引擎…"
         transcriptText = ""
         translatedText = ""
+        lastTranslatedSourceSnapshot = ""
         pendingReplaceCount = 0
+        updateRecordButtonStyle()
         refreshDisplays()
 
         let modeRaw = mode.rawValue
         hostStartTask?.cancel()
         hostStartTask = Task { [weak self] in
             guard let self else { return }
-            let cmd = VoiceIPCCommand(action: .start, modeRaw: modeRaw)
+            let cmd = VoiceIPCCommand(action: .start, modeRaw: modeRaw, sessionID: sessionID)
             let updated = await VoiceIPCBridge.sendCommandToHost(cmd)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                let stop = VoiceIPCCommand(action: .stop, modeRaw: modeRaw, sessionID: sessionID)
+                // 用独立非取消 Task 发送 stop：当前 Task 已取消，回环通道的取消守卫会跳过 HTTP 发送。
+                let stopTask = Task { await VoiceIPCBridge.sendCommandToHost(stop) }
+                _ = await stopTask.value
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    // 若期间已开启新的宿主会话（hostBridgeSessionID 指向别的 session），
+                    // 不得清掉新会话的取消/启动状态。
+                    if self.hostBridgeSessionID == 0 || self.hostBridgeSessionID == sessionID {
+                        self.isCancellingHostStart = false
+                        self.recordButton.isEnabled = true
+                        self.updateRecordButtonStyle()
+                    }
+                }
+                return
+            }
             await MainActor.run { [weak self] in
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                self.hostStartTask = nil
+                self.isStartingMic = false
+                self.recordButton.isEnabled = true
                 if let updated, updated.engineWarm, updated.isRecording {
                     self.hostEngineWarm = true
                     self.captureSource = .hostBridge
-                    self.transcriptText = updated.transcript
-                    self.translatedText = AITextSanitizer.clean(updated.translatedText, streaming: updated.isTranslating)
+                    // 新会话只接受本会话（或未绑定 session 的旧版宿主）的 transcript/translation；
+                    // 明确属于其它会话的旧状态绝不写入，避免上一会话文本串入。
+                    let stateMatchesSession = VoiceIPCBridge.accepts(updated, expectedSessionID: sessionID)
+                    self.transcriptText = stateMatchesSession ? updated.transcript : ""
+                    let cleanedTrans = AITextSanitizer.clean(updated.translatedText, streaming: updated.isTranslating)
+                    self.translatedText = stateMatchesSession ? cleanedTrans : ""
                     self.statusMessage = "🎙️ 正在听「\(self.mode.sourceLanguageLabel)」· 说完点停止"
-                    self.startBridgePollTimer()
+                    self.startBridgePollTimer(generation: generation, expectedSessionID: sessionID)
                     self.updateRecordButtonStyle()
                     self.refreshDisplays()
                 } else {
                     // 后台引擎已休眠 → 无缝自动切换键盘内 WebKit 直接录音，绝不报错中断用户！
                     self.hostEngineWarm = false
+                    self.hostBridgeSessionID = 0
                     self.startWebKitDirectInKeyboardRecording()
                 }
             }
         }
     }
 
-    private func startBridgePollTimer() {
+    private func startBridgePollTimer(generation: Int, expectedSessionID: Int) {
         bridgePollTimer?.invalidate()
         bridgePollTask?.cancel()
         bridgePollTask = nil
         isPollingBridge = false
         let timer = Timer(timeInterval: 0.20, repeats: true) { [weak self] _ in
-            guard let self, !self.isPollingBridge else { return }
+            guard let self,
+                  !self.isPollingBridge,
+                  self.isCurrentGeneration(generation) else { return }
             self.isPollingBridge = true
             self.bridgePollTask?.cancel()
             self.bridgePollTask = Task { [weak self] in
-                let st = await VoiceIPCBridge.fetchStateFromHost()
+                // 读取并校验宿主状态属于当前会话 generation；旧会话状态返回 nil 被丢弃。
+                let st = await VoiceIPCBridge.readStateFromHost(expectedSessionID: expectedSessionID)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, !Task.isCancelled else { return }
                     self.isPollingBridge = false
+                    guard self.isCurrentGeneration(generation),
+                          self.hostBridgeSessionID == expectedSessionID else { return }
                     if let st {
-                        self.applyHostState(st)
+                        self.applyHostState(st, generation: generation, expectedSessionID: expectedSessionID)
                     }
                 }
             }
@@ -883,14 +1103,28 @@ final class VoiceInputPanelView: UIView {
         bridgePollTimer = timer
     }
 
-    private func syncFromSharedStateIfAvailable() {
-        guard !isHidden, captureSource == .hostBridge, let st = VoiceIPCBridge.readStateFromShared() else { return }
-        applyHostState(st)
+    private func stopBridgePolling() {
+        bridgePollTimer?.invalidate()
+        bridgePollTimer = nil
+        bridgePollTask?.cancel()
+        bridgePollTask = nil
+        isPollingBridge = false
     }
 
-    private func applyHostState(_ st: VoiceIPCState) {
+    private func syncFromSharedStateIfAvailable() {
+        guard !isHidden,
+              captureSource == .hostBridge,
+              isCurrentGeneration(captureGeneration),
+              let st = VoiceIPCBridge.readStateFromShared() else { return }
+        applyHostState(st, generation: captureGeneration, expectedSessionID: hostBridgeSessionID)
+    }
+
+    private func applyHostState(_ st: VoiceIPCState, generation: Int, expectedSessionID: Int) {
+        guard isCurrentGeneration(generation) else { return }
+        guard VoiceIPCBridge.accepts(st, expectedSessionID: expectedSessionID) else { return }
         hostEngineWarm = st.isHeartbeatFresh
-        if !st.isRecording && captureSource == .hostBridge {
+        let wasHostRecording = captureSource == .hostBridge
+        if !st.isRecording && wasHostRecording {
             captureSource = .none
         }
         if !st.transcript.isEmpty || st.isRecording {
@@ -907,8 +1141,11 @@ final class VoiceInputPanelView: UIView {
             statusMessage = st.statusText
         }
         if !st.isRecording && !st.isTranslating {
-            bridgePollTimer?.invalidate()
-            bridgePollTimer = nil
+            // 宿主已自行结束收音（无键盘 stop 或已收尾完成）：停止轮询，避免 200ms 轮询空转/读取上一会话残留。
+            stopBridgePolling()
+            if wasHostRecording || hostBridgeSessionID == expectedSessionID {
+                hostBridgeSessionID = 0
+            }
         }
         updateRecordButtonStyle()
         refreshDisplays()
@@ -921,6 +1158,9 @@ final class VoiceInputPanelView: UIView {
             handlePrimaryRecordTap()
             return
         }
+        // 听写是一次新的独立会话：先放弃任何进行中的采集/最终翻译并递增 generation。
+        stopAllRecording(runFinalTranslate: false)
+        let generation = beginNewCaptureGeneration()
         liveTranslateStreamTask?.cancel()
         let hostText = (onFetchHostInputContext?() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let pbText = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) ?? ""
@@ -956,7 +1196,7 @@ final class VoiceInputPanelView: UIView {
         lastTranslatedSourceSnapshot = ""
         statusMessage = "✨ 正在将刚说的话转为「\(mode.targetLanguageLabel)」…"
         refreshDisplays()
-        runLiveTranslateNow(for: source)
+        runLiveTranslateNow(for: source, generation: generation)
     }
 
     private func triggerFullWorkbenchWithFeedback() {
@@ -984,8 +1224,16 @@ final class VoiceInputPanelView: UIView {
             recordButton.setTitle("⏹ 停止说话", for: .normal)
             recordButton.backgroundColor = .systemRed
             recordButton.setTitleColor(.white, for: .normal)
+        } else if isCancellingHostStart {
+            recordButton.setTitle("⏳ 正在取消开麦…", for: .normal)
+            recordButton.backgroundColor = .systemOrange
+            recordButton.setTitleColor(.white, for: .normal)
         } else if isStartingMic {
-            recordButton.setTitle("⏳ 开麦中…", for: .normal)
+            recordButton.setTitle("⏳ 取消开麦", for: .normal)
+            recordButton.backgroundColor = .systemOrange
+            recordButton.setTitleColor(.white, for: .normal)
+        } else if pendingAudioFallback != nil {
+            recordButton.setTitle("📤 确认发送原声", for: .normal)
             recordButton.backgroundColor = .systemOrange
             recordButton.setTitleColor(.white, for: .normal)
         } else if !hasFullAccess {
@@ -1012,7 +1260,13 @@ final class VoiceInputPanelView: UIView {
 
         let displayRes = preferredOutputText
         if displayRes.isEmpty {
-            if isRecording {
+            if let pending = pendingAudioFallback {
+                resultTextView.text = "🛡️ 隐私护盾已开启：原始录音无法在本机脱敏，尚未发送。\n点左下「📤 确认发送原声」会把本次 \(String(format: "%.1f", pending.durationSec)) 秒录音发给 \(pending.providerLabel)；或点「全屏同传」改用本机语音识别。"
+            } else if let notice = speechPolicyNotice {
+                resultTextView.text = isRecording
+                    ? "\(notice)\n\n🎙️ 正在键盘内录音（\(mode.shortTitle)）…\n说完点左下「⏹ 停止说话」。"
+                    : notice
+            } else if isRecording {
                 resultTextView.text = "🎙️ 正在聆听你的声音（\(mode.shortTitle)）…\n说完点左下「⏹ 停止说话」，实时译文会自动出现在这里并可一键插入上屏。"
             } else {
                 resultTextView.text = "键盘内免跳转实时语音转换（\(mode.shortTitle)）：\n• 直接点左下「🎙️ 开始说话」即可在当前软件键盘内录音并实时转换（无需跳出 App）\n• 也可点手机右下角苹果系统麦克风说完，再点「✨ 译框内听写」原地替换为目标语种。"
@@ -1057,13 +1311,14 @@ final class VoiceInputPanelView: UIView {
 
     private func handleClear() {
         stopAllRecording(runFinalTranslate: false)
+        pendingAudioFallback = nil
         transcriptText = ""
         translatedText = ""
         lastTranslatedSourceSnapshot = ""
         pendingReplaceCount = 0
         statusMessage = "已清空 · 点左下「🎙️ 开始说话」重新录入"
         if hostEngineWarm {
-            let cmd = VoiceIPCCommand(action: .clear, modeRaw: mode.rawValue)
+            let cmd = VoiceIPCCommand(action: .clear, modeRaw: mode.rawValue, sessionID: captureGeneration)
             bridgeStopTask?.cancel()
             bridgeStopTask = Task { _ = await VoiceIPCBridge.sendCommandToHost(cmd) }
         }

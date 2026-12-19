@@ -9,6 +9,7 @@ extension KeyboardViewController {
             return
         }
         markUserKeystroke()
+        syncInputPrivacyStateIfNeeded()
         lastSpaceTapTime = 0
         clearUndoBuffer()
         lastSelectionUndo = nil
@@ -143,6 +144,7 @@ extension KeyboardViewController {
 
     func handleSpaceTap() {
         markUserKeystroke()
+        syncInputPrivacyStateIfNeeded()
         lastSelectionUndo = nil
 
         if !isEnglishMode && !rawComposing.isEmpty {
@@ -169,13 +171,13 @@ extension KeyboardViewController {
         englishComposing = ""
         currentCandidates = []
 
-        if aiPromptDraft != nil {
+        if aiPromptDraft != nil && !isPrivateInputContext {
             insertFinalText(" ", checkPairing: false)
             refreshUI()
             return
         }
 
-        if isTranslateMode {
+        if isTranslateMode && !isPrivateInputContext {
             // 实时翻译模式下按空格自然输入空格（不误断英文句子）；按回车「译·上屏」或点上方「上屏」提交译文
             if !translateSourceBuffer.isEmpty {
                 insertFinalText(" ", checkPairing: false)
@@ -210,13 +212,14 @@ extension KeyboardViewController {
     func handleReturnTap() {
         let now = CACurrentMediaTime()
         lastUserKeystrokeTime = now
+        syncInputPrivacyStateIfNeeded()
         lastSpaceTapTime = 0
         lastSelectionUndo = nil
         // 回车会改变宿主正文或触发发送，先使空闲候选/上一轮插入的撤销入口失效。
         // 组合态提交若产生新上屏内容，会由 commitCandidate / insertFinalText 重新建立对应记录。
         clearUndoBuffer()
 
-        if aiPromptDraft != nil && rawComposing.isEmpty {
+        if aiPromptDraft != nil && !isPrivateInputContext && rawComposing.isEmpty {
             handleToolbarAction(.sendAIPrompt)
             return
         }
@@ -224,7 +227,7 @@ extension KeyboardViewController {
             commitRawIfNeeded()
             return
         }
-        if isTranslateMode && !translateSourceBuffer.isEmpty {
+        if isTranslateMode && !isPrivateInputContext && !translateSourceBuffer.isEmpty {
             if !translatePreviewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 commitTranslatedOutput()
             } else {
@@ -274,6 +277,7 @@ extension KeyboardViewController {
 
     func performBackspace(isRepeat: Bool = false) {
         markUserKeystroke()
+        syncInputPrivacyStateIfNeeded()
         lastSpaceTapTime = 0
         if !rawComposing.isEmpty {
             lastSelectionUndo = nil
@@ -303,23 +307,25 @@ extension KeyboardViewController {
         // 仅在静默后台撤回刚刚误学的词频记录，然后直接执行标准单字符退格删除。
         if !isRepeat, let selUndo = lastSelectionUndo, !selUndo.isExpired {
             lastSelectionUndo = nil
-            habitBuffer.undoLearnCount += 1
             TypingStatsStore.shared.recordQuickUndo(context: typingStatsContext())
-            if let rec = selUndo.learnRecord {
-                engine?.userLexicon.undoLearn(rec)
-                learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
-            }
-            if let extra = selUndo.extraLearnRecord {
-                engine?.userLexicon.undoLearn(extra)
-                learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
-            }
-            if selUndo.learnRecord != nil || selUndo.extraLearnRecord != nil {
-                invalidateEngineAndCandidateCaches()
+            if allowsPersonalLearningMutation && !isPrivateInputContext {
+                recordHabitUndoLearn()
+                if let rec = selUndo.learnRecord {
+                    engine?.userLexicon.undoLearn(rec)
+                    learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
+                }
+                if let extra = selUndo.extraLearnRecord {
+                    engine?.userLexicon.undoLearn(extra)
+                    learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: extra.word) }
+                }
+                if selUndo.learnRecord != nil || selUndo.extraLearnRecord != nil {
+                    invalidateEngineAndCandidateCaches()
+                }
             }
         }
         lastSelectionUndo = nil
 
-        if let draft = aiPromptDraft {
+        if let draft = aiPromptDraft, !isPrivateInputContext {
             if !draft.isEmpty {
                 aiPromptDraft = String(draft.dropLast())
             }
@@ -327,7 +333,7 @@ extension KeyboardViewController {
             return
         }
 
-        if isTranslateMode && !translateSourceBuffer.isEmpty {
+        if isTranslateMode && !isPrivateInputContext && !translateSourceBuffer.isEmpty {
             translateSourceBuffer.removeLast()
             if translateSourceBuffer.isEmpty {
                 cancelLiveTranslation()
@@ -348,7 +354,7 @@ extension KeyboardViewController {
         pendingPhraseSegments.removeAll()
         lastCommittedWord = nil
         clearMarkedTextIfNeeded()
-        if allowsPersonalLearning { habitBuffer.deleteCount += 1 }
+        recordHabitDelete()
         TypingStatsStore.shared.recordDelete(count: 1, context: typingStatsContext())
         performEdit {
             // 成对括号智能退格连删：先用本地快照检查前字是否为左括号/左引号，仅命中时才发 XPC 查右字，
@@ -383,26 +389,40 @@ extension KeyboardViewController {
     }
 
     func performSwipeDelete() {
+        syncInputPrivacyStateIfNeeded()
+        let privateContext = isPrivateInputContext
         lastSelectionUndo = nil
 
         if !rawComposing.isEmpty {
             let cleared = rawComposing
             clearAllComposing()
-            setUndoBuffer(text: cleared, wasComposing: true, title: "恢复拼音")
+            if privateContext {
+                clearUndoBuffer()
+            } else {
+                setUndoBuffer(text: cleared, wasComposing: true, title: "恢复拼音")
+            }
             refreshUI()
             return
         }
 
         if let draft = aiPromptDraft, !draft.isEmpty {
             // AI 草稿与翻译源文本都只在键盘内部，从未写入宿主正文，必须按草稿类型记录。
-            setUndoBuffer(text: draft, wasComposing: true, title: "恢复 AI 草稿")
+            if privateContext {
+                clearUndoBuffer()
+            } else {
+                setUndoBuffer(text: draft, wasComposing: true, title: "恢复 AI 草稿")
+            }
             aiPromptDraft = ""
             refreshToolbar()
             return
         }
 
         if isTranslateMode && !translateSourceBuffer.isEmpty {
-            setUndoBuffer(text: translateSourceBuffer, wasComposing: true, title: "恢复翻译原文")
+            if privateContext {
+                clearUndoBuffer()
+            } else {
+                setUndoBuffer(text: translateSourceBuffer, wasComposing: true, title: "恢复翻译原文")
+            }
             cancelLiveTranslation()
             translateSourceBuffer = ""
             translatePreviewText = ""
@@ -418,13 +438,18 @@ extension KeyboardViewController {
         var deletedReversed: [Character] = []
         for ch in before.reversed() {
             if count > 0 && boundaries.contains(ch) { break }
-            deletedReversed.append(ch)
+            if !privateContext { deletedReversed.append(ch) }
             count += 1
             if count >= 16 { break }
         }
-        let deleted = String(deletedReversed.reversed())
         TypingStatsStore.shared.recordDelete(count: count, context: typingStatsContext())
-        setUndoBuffer(text: deleted, title: "恢复删除", deletedCount: count)
+        if privateContext {
+            // 密码框/无痕模式仍按预期删除，但绝不把被删正文写入撤销缓冲。
+            clearUndoBuffer()
+        } else {
+            let deleted = String(deletedReversed.reversed())
+            setUndoBuffer(text: deleted, title: "恢复删除", deletedCount: count)
+        }
         performEdit {
             for _ in 0..<count {
                 self.textDocumentProxy.deleteBackward()
@@ -918,6 +943,7 @@ extension KeyboardViewController {
 
     private func selectCandidate(_ cand: PinyinCandidate, candidateRank index: Int) {
         markUserKeystroke()
+        syncInputPrivacyStateIfNeeded()
         lastSpaceTapTime = 0
         // 选词反馈：一次按键级震动 + 一声音效即可，不再叠加 triggerCursorTick（双震会粘连）。
         feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
@@ -975,13 +1001,13 @@ extension KeyboardViewController {
                 let suppressSpace = (kbType == .emailAddress || kbType == .URL || kbType == .webSearch || cand.word.contains("."))
                 let trailing = suppressSpace ? "" : " "
                 let replacement = cand.word + trailing
-                if aiPromptDraft != nil {
+                if !isPrivateInputContext, aiPromptDraft != nil {
                     var d = aiPromptDraft ?? ""
                     let del = InputStabilityGuard.safeEnglishReplacementDeleteLength(expectedPrefix: expectedPrefix, documentBeforeInput: d)
                     if del > 0 { d.removeLast(del) }
                     aiPromptDraft = d + replacement
                     refreshUI()
-                } else if isTranslateMode {
+                } else if !isPrivateInputContext, isTranslateMode {
                     let del = InputStabilityGuard.safeEnglishReplacementDeleteLength(expectedPrefix: expectedPrefix, documentBeforeInput: translateSourceBuffer)
                     if del > 0 { translateSourceBuffer.removeLast(del) }
                     appendToTranslateSource(replacement)
@@ -1001,14 +1027,18 @@ extension KeyboardViewController {
                     if netChars > 0 {
                         TypingStatsStore.shared.recordCommit(text: String(replacement.suffix(netChars)), context: typingStatsContext())
                     }
-                    lastSelectionUndo = SelectionUndoRecord(
-                        committedText: replacement,
-                        rawComposing: "",
-                        prevLastCommittedWord: prevWord,
-                        inTranslateBuffer: false,
-                        learnRecord: nil,
-                        extraLearnRecord: nil
-                    )
+                    if isPrivateInputContext {
+                        lastSelectionUndo = nil
+                    } else {
+                        lastSelectionUndo = SelectionUndoRecord(
+                            committedText: replacement,
+                            rawComposing: "",
+                            prevLastCommittedWord: prevWord,
+                            inTranslateBuffer: false,
+                            learnRecord: nil,
+                            extraLearnRecord: nil
+                        )
+                    }
                     refreshToolbar()
                 }
                 return
@@ -1019,6 +1049,7 @@ extension KeyboardViewController {
     }
 
     func commitCandidate(_ cand: PinyinCandidate, candidateRank: Int? = 0) {
+        syncInputPrivacyStateIfNeeded()
         isCandidatesExpanded = false
         editingSyllableIndex = nil
         savedSentenceCandidatesBeforeEdit = []
@@ -1053,28 +1084,28 @@ extension KeyboardViewController {
         }
         if isLastInputFromGlide {
             TypingStatsStore.shared.recordGlideWord(context: typingStatsContext())
-            if allowsPersonalLearning { habitBuffer.glideWords += 1 }
+            recordHabitGlideWord()
         }
         if currentCorrectedHint != nil {
             TypingStatsStore.shared.recordCorrection(context: typingStatsContext())
-            if allowsPersonalLearning { habitBuffer.typoCorrectedCount += 1 }
+            recordHabitTypoCorrection()
         }
-        if allowsPersonalLearning && settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
+        if allowsTypingHabitTracking && settings.inputScheme == .quanpin && !prevRaw.isEmpty && !cand.py.isEmpty {
             let detected = TypingHabitTracker.detectPinyinConfusions(rawInput: prevRaw, resolvedPinyin: cand.py)
-            habitBuffer.recordConfusions(detected)
+            recordHabitConfusions(detected)
         }
         let actualInserted = insertFinalText(outputWord, checkPairing: false, replacingMarkedLength: replacingMarkedLen)
 
         // 若用户选择了带 Emoji 的推荐候选（如「今天好开心😊」或独立「😊」），同步记入 RecentEmojiStore
         if cand.source == .smartHelper {
             if isBareVTool || rawComposing.lowercased().hasPrefix("v") {
-                habitBuffer.vModeCount += 1
+                recordHabitVMode()
             }
             for character in cand.word where character.unicodeScalars.contains(where: { $0.properties.isEmojiPresentation }) {
                 if !settings.incognitoModeEnabled && !isSecureField {
                     RecentEmojiStore.record(String(character), isSecureField: isSecureField)
                 }
-                habitBuffer.emojiPickCount += 1
+                recordHabitEmojiPick()
                 break
             }
         }
@@ -1135,7 +1166,7 @@ extension KeyboardViewController {
                 }
             }
             pendingPhraseSegments.removeAll()
-            if !prevRaw.isEmpty && aiPromptDraft == nil {
+            if !prevRaw.isEmpty && aiPromptDraft == nil && !isPrivateInputContext {
                 let selectionRecord = SelectionUndoRecord(
                     committedText: actualInserted,
                     rawComposing: prevRaw,
@@ -1156,7 +1187,7 @@ extension KeyboardViewController {
                 // 空闲态（rawComposing 为空）点选预测/建议候选：没有可回退的拼音串，不建立 lastSelectionUndo，
                 // 但文本确实已插入宿主，必须补一条插入撤销，否则「撤销」无从回退这次上屏。
                 lastSelectionUndo = nil
-                if prevRaw.isEmpty && !actualInserted.isEmpty && aiPromptDraft == nil && !wasInTranslate {
+                if prevRaw.isEmpty && !actualInserted.isEmpty && aiPromptDraft == nil && !wasInTranslate && !isPrivateInputContext {
                     setInsertionUndo(actualInserted, title: "撤销插入", selectionUndo: nil)
                 }
             }
@@ -1165,6 +1196,7 @@ extension KeyboardViewController {
     }
 
     func commitRawIfNeeded() {
+        syncInputPrivacyStateIfNeeded()
         guard !rawComposing.isEmpty else { return }
         let clean = rawComposing.replacingOccurrences(of: "'", with: "")
         let willInsertToHost = !clean.isEmpty && aiPromptDraft == nil && !isTranslateMode
@@ -1178,6 +1210,7 @@ extension KeyboardViewController {
 
     func updateIdleSuggestions() {
         guard rawComposing.isEmpty && englishComposing.isEmpty else { return }
+        syncInputPrivacyStateIfNeeded()
         let perfToken = Perf.begin("candidate.idle")
         defer { Perf.end(perfToken) }
         var suggestions: [PinyinCandidate] = []

@@ -38,6 +38,8 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     private var generatedText = ""
     private var deletionStatusNotice: String?
     private var needsAIConfigNotice = false
+    /// 隐私护盾开启时，等待用户一次性确认「发送未脱敏原图」的识图请求。
+    private var pendingVisionConfirmation: (preset: ScreenshotVisionPreset, providerLabel: String)?
     private(set) var isExpandedReadingHeight = false
 
     // Row 1: 缩略图 + 来源状态 + 读最新屏 + 剪贴板秒清开关 + 返回
@@ -89,6 +91,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         streamTask = nil
         auxTask?.cancel()
         auxTask = nil
+        pendingVisionConfirmation = nil
         retryButton.setTitle("重识", for: .normal)
     }
 
@@ -332,6 +335,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         self.sourceDescription = sourceLabel
         self.deletionStatusNotice = nil
         self.needsAIConfigNotice = false
+        self.pendingVisionConfirmation = nil
         self.generatedText = ""
 
         applyTheme(theme)
@@ -457,6 +461,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         generatedText = ""
         deletionStatusNotice = nil
         needsAIConfigNotice = false
+        pendingVisionConfirmation = nil
 
         // 1. 优先读取剪贴板中的截屏（后台线程 768px 缩放并仅保留低内存缩略图，避免 14MB RGBA 原图常驻内存）
         if hasFullAccess,
@@ -612,7 +617,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
 
     // MARK: - 键盘内双引擎识别（Apple 端侧 Vision OCR + 多模态 AI 自动回退）
 
-    private func startVisionRecognition() {
+    private func startVisionRecognition(unredactedImageConfirmed: Bool = false, forceOCRFallback: Bool = false) {
         streamTask?.cancel()
         guard let img = capturedImage, let jpeg = capturedJPEGData else {
             scanLatestScreenshot(autoAnalyze: true)
@@ -623,6 +628,7 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         generatedText = ""
         deletionStatusNotice = nil
         needsAIConfigNotice = false
+        pendingVisionConfirmation = nil
         retryButton.setTitle("停止", for: .normal)
         let presetSnap = currentPreset
         let autoDel = settings.autoDeleteUploadedScreenshot
@@ -699,10 +705,30 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 && ScreenshotOCRService.modelLikelySupportsVision(modelID: chosenModel, provider: visionCfg.provider)
             var acc = ""
             var lastFlush = CACurrentMediaTime()
-            var usedFallbackOCR = false
+            var usedFallbackOCR = !supportsNativeVision || forceOCRFallback
+
+            // 护盾开启时绝不静默发送未脱敏图片像素：暂停并显示面板内一次性确认（或改用端侧 OCR 文字）。
+            if supportsNativeVision && !forceOCRFallback && visionCfg.privacyShieldEnabled && !unredactedImageConfirmed {
+                let providerLabel = visionCfg.outboundProviderLabel
+                let hadOCR = !ocrText.isEmpty
+                await MainActor.run {
+                    guard self.generationGate.accepts(genID) else { return }
+                    self.pendingVisionConfirmation = (preset: presetSnap, providerLabel: providerLabel)
+                    self.generatedText = hadOCR ? ocrText : ""
+                    if hadOCR {
+                        self.outputTextView.text = "🛡️ 隐私护盾已开启：将发送未脱敏原图给 \(providerLabel) 需你确认。\n下方已先给出本机 OCR 文字；点「确认发原图」才会把图片像素交给服务商，或点「仅用本机文字」只用文字提问。"
+                    } else {
+                        self.outputTextView.text = "🛡️ 隐私护盾已开启：图片像素无法在本机脱敏，未发送到 \(providerLabel)。\n点「确认发原图」才会把完整图片交给服务商，或取消改用「📝 提取文字」本机识别。"
+                    }
+                    self.retryButton.setTitle("重识", for: .normal)
+                    self.refreshNoticeBar()
+                    self.updateButtonsEnabled()
+                }
+                return
+            }
 
             // 3. 原生视觉模型优先直传 768px 轻量 JPEG；若失败且存在 OCR 文字，自动无缝降级到 OCR → 文本 LLM！
-            if supportsNativeVision {
+            if supportsNativeVision && !forceOCRFallback {
                 do {
                     for try await event in aiClient.streamVisionEvents(
                         imageData: jpeg,
@@ -710,7 +736,8 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                         prompt: presetSnap.promptText,
                         systemInstruction: presetSnap.systemInstruction,
                         config: cfg,
-                        featureTag: "in_keyboard_screenshot_vision"
+                        featureTag: "in_keyboard_screenshot_vision",
+                        confirmUnredactedImage: unredactedImageConfirmed
                     ) {
                         if Task.isCancelled { return }
                         if case .answer(let delta) = event {
@@ -744,8 +771,6 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                     acc = ""
                     usedFallbackOCR = true
                 }
-            } else {
-                usedFallbackOCR = true
             }
 
             // 4. DeepSeek / 纯文本模型 或 视觉接口回退：使用端侧 Vision OCR 提取的完整截屏文字喂给文本大模型！
@@ -753,7 +778,9 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
                 if ocrText.isEmpty {
                     await MainActor.run {
                         guard self.generationGate.accepts(genID) else { return }
-                        self.outputTextView.text = "⚠️ 这张图里没有识别到文字，且当前视觉模型（\(chosenModel)）不支持直接看纯照片。\n如需识别纯风景/物品照片，请在灵犀「助手」页为「截屏识图」指定 Gemini / GPT-4o / Qwen-VL 等视觉模型。"
+                        self.outputTextView.text = forceOCRFallback
+                            ? "⚠️ 已选择仅用本机 OCR 文字，但这张图里没有识别到文字。如需直接看图，请重新识别并点「发送原图（不脱敏）」。"
+                            : "⚠️ 这张图里没有识别到文字，且当前视觉模型（\(chosenModel)）不支持直接看纯照片。\n如需识别纯风景/物品照片，请在灵犀「助手」页为「截屏识图」指定 Gemini / GPT-4o / Qwen-VL 等视觉模型。"
                         self.retryButton.setTitle("重试", for: .normal)
                         self.refreshNoticeBar()
                         self.updateButtonsEnabled()
@@ -898,6 +925,11 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             actionNoticeBar.isHidden = false
             noticePrimaryButton.setTitle("🔓 开启完全访问（支持联网 AI 识图）", for: .normal)
             noticeSecondaryButton.isHidden = true
+        } else if pendingVisionConfirmation != nil {
+            actionNoticeBar.isHidden = false
+            noticePrimaryButton.setTitle("发送原图（不脱敏）", for: .normal)
+            noticeSecondaryButton.isHidden = false
+            noticeSecondaryButton.setTitle("仅用本机文字", for: .normal)
         } else if needsAIConfigNotice {
             actionNoticeBar.isHidden = false
             if !AppGroup.isAvailable {
@@ -928,6 +960,10 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     private func handleNoticePrimaryTap() {
         if !hasFullAccess {
             onOpenPermissions?()
+        } else if pendingVisionConfirmation != nil {
+            pendingVisionConfirmation = nil
+            refreshNoticeBar()
+            startVisionRecognition(unredactedImageConfirmed: true)
         } else if needsAIConfigNotice {
             if !AppGroup.isAvailable, onImportBridgeToken?() == true {
                 needsAIConfigNotice = false
@@ -944,7 +980,11 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     }
 
     private func handleNoticeSecondaryTap() {
-        if needsAIConfigNotice {
+        if pendingVisionConfirmation != nil {
+            pendingVisionConfirmation = nil
+            refreshNoticeBar()
+            startVisionRecognition(forceOCRFallback: true)
+        } else if needsAIConfigNotice {
             onOpenHostAppAI?()
         } else {
             capturedAssetID = nil

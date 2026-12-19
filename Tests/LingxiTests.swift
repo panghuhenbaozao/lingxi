@@ -812,14 +812,14 @@ final class LingxiTests: XCTestCase {
     }
 
     func testRelayPairCodeIsNeverTheLegacySharedDefault() {
-        // 旧版所有人共用 886699，会互相收到剪贴板内容：新配置必须是随机码，旧码与空码需要迁移
+        // 旧版所有人共用 886699，会互相收到剪贴板内容：新配置必须是随机码 + 高熵通道密钥，旧码与空码需要迁移
         XCTAssertTrue(ClipboardRelayConfig.needsPrivatePairCode(ClipboardRelayConfig.legacySharedPairCode))
         XCTAssertTrue(ClipboardRelayConfig.needsPrivatePairCode("  "))
         XCTAssertFalse(ClipboardRelayConfig.needsPrivatePairCode("204817"))
         let fresh = ClipboardRelayConfig()
         XCTAssertNotEqual(fresh.pairCode, ClipboardRelayConfig.legacySharedPairCode)
         XCTAssertEqual(fresh.pairCode.count, 6)
-        XCTAssertTrue(fresh.pairCode.allSatisfy(\.isNumber))
+        XCTAssertTrue(fresh.pairCode.allSatisfy(\.isNumber)); XCTAssertTrue(fresh.hasValidChannelSecret && ClipboardRelayCrypto.parsePairingToken(fresh.pairingToken)?.secret == fresh.channelSecret)
     }
 
     func testLexiconTSVParserPreviewMatchesImportRules() {

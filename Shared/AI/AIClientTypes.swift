@@ -35,6 +35,34 @@ enum AIClientError: LocalizedError {
     }
 }
 
+/// 隐私护盾 fail-closed 拒绝：护盾开启时，图片像素/原始音频无法在本地脱敏，
+/// 未获得显式一次性确认前绝不发送，用独立错误类型避免改动其他模块对 `AIClientError` 的穷举 switch。
+enum AIPrivacyGuardError: LocalizedError, Equatable {
+    case unredactedImageNotConfirmed(provider: String)
+    case unredactedAudioNotConfirmed(provider: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unredactedImageNotConfirmed(let provider):
+            return "隐私护盾已开启：图片像素无法在本机脱敏，未发送到 \(provider)。请先明确确认后再发送原图，或改用本机 OCR 文字方式。"
+        case .unredactedAudioNotConfirmed(let provider):
+            return "隐私护盾已开启：原始录音无法在本机脱敏，未发送到 \(provider)。请先明确确认后再发送音频，或改用本机语音识别。"
+        }
+    }
+}
+
+extension AIConfig {
+    /// 面向用户确认弹窗的服务商标识：服务名 + 协议简称 + 实际主机名（不包含路径与密钥）。
+    var outboundProviderLabel: String {
+        let raw = activeBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = URLComponents(string: raw)?.host ?? raw
+        if host.isEmpty {
+            return "\(activeServiceName)（\(provider.shortName)）"
+        }
+        return "\(activeServiceName)（\(provider.shortName) · \(host)）"
+    }
+}
+
 /// 流式输出事件：严格分离「思考推理链」与「可直接上屏正文」，绝不把 <think> 草稿混入输入框。
 enum AIStreamChunk: Equatable {
     case thought(String)
@@ -175,6 +203,24 @@ enum AIErrorPresenter {
                 )
             case .httpError(let code, let message):
                 return guidanceForHTTP(code: code, message: message, serviceName: serviceName)
+            }
+        }
+        if let guardErr = error as? AIPrivacyGuardError {
+            switch guardErr {
+            case .unredactedImageNotConfirmed(let provider):
+                return AIErrorGuidance(
+                    title: "已阻止发送未脱敏图片",
+                    reason: "隐私护盾开启时，图片像素无法在本机脱敏，需要你明确确认后才会发送给 \(provider)。",
+                    dataSafetyNote: "本次请求未发出，图片与文字仍只保留在本地。",
+                    suggestedAction: "在识图页明确确认「发送原图」后重试，或改用本机 OCR 文字提取。"
+                )
+            case .unredactedAudioNotConfirmed(let provider):
+                return AIErrorGuidance(
+                    title: "已阻止发送原始录音",
+                    reason: "隐私护盾开启时，原始音频无法在本机脱敏，需要你明确确认后才会发送给 \(provider)。",
+                    dataSafetyNote: "本次请求未发出，录音仍只保留在本地。",
+                    suggestedAction: "开启苹果本机语音识别，或在明确确认后再使用云端听写。"
+                )
             }
         }
         let safeDesc = Redactor.redact(error.localizedDescription)

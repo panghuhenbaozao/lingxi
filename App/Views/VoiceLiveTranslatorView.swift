@@ -23,6 +23,8 @@ final class VoiceLiveTranslatorController: ObservableObject {
     @Published var statusText: String = "点下方麦克风开始说话，边说边转换"
     @Published var errorText: String? = nil
     @Published var permissionDenied: Bool = false
+    /// 语音识别端侧隐私策略提示：被拦截时为原因，在线兜底（护盾关闭且无离线模型）时为披露文案。
+    @Published var speechPrivacyNotice: String? = nil
     @Published var history: [VoiceTranslationHistoryItem] = []
 
     private let audioEngine = AVAudioEngine()
@@ -43,6 +45,7 @@ final class VoiceLiveTranslatorController: ObservableObject {
         translatedText = ""
         lastTranslatedSnapshot = ""
         errorText = nil
+        speechPrivacyNotice = nil
         statusText = "已切换为「\(newMode.shortTitle)」"
     }
 
@@ -59,6 +62,7 @@ final class VoiceLiveTranslatorController: ObservableObject {
         lastTranslatedSnapshot = ""
         isTranslating = false
         errorText = nil
+        speechPrivacyNotice = nil
     }
 
     func toggleRecording(aiConfig: AIConfig) {
@@ -78,6 +82,7 @@ final class VoiceLiveTranslatorController: ObservableObject {
         defer { isStarting = false }
         permissionDenied = false
         errorText = nil
+        speechPrivacyNotice = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -112,6 +117,26 @@ final class VoiceLiveTranslatorController: ObservableObject {
             return
         }
 
+        // 端侧隐私策略：支持离线模型时强制 on-device；隐私护盾开启且无离线模型时 fail closed，
+        // 不启动音频引擎与 SFSpeech 识别，绝不把音频发送给 Apple 在线识别。
+        let speechDecision = SpeechRecognitionPrivacyPolicy.decision(
+            supportsOnDeviceRecognition: recognizer.supportsOnDeviceRecognition,
+            privacyShieldEnabled: aiConfig.privacyShieldEnabled
+        )
+        let requiresOnDeviceRecognition: Bool
+        switch speechDecision {
+        case .blocked(let reason):
+            errorText = reason
+            speechPrivacyNotice = "🛡️ \(reason)"
+            statusText = "语音识别已停止：隐私护盾开启且未检测到本机离线语音模型"
+            return
+        case .allowed(let onDevice):
+            requiresOnDeviceRecognition = onDevice
+            speechPrivacyNotice = onDevice
+                ? nil
+                : "ℹ️ \(SpeechRecognitionPrivacyPolicy.onlineFallbackDisclosure)"
+        }
+
         stop(runFinalTranslate: false)
         // 若后台保活语音引擎正在占用麦克风，先礼让释放避免两个 AVAudioEngine 互相冲突
         if BackgroundVoiceEngine.shared.isWarm {
@@ -131,6 +156,7 @@ final class VoiceLiveTranslatorController: ObservableObject {
             if #available(iOS 16.0, *) {
                 req.addsPunctuation = true
             }
+            req.requiresOnDeviceRecognition = requiresOnDeviceRecognition
             self.recognitionRequest = req
 
             let inputNode = audioEngine.inputNode
@@ -155,7 +181,9 @@ final class VoiceLiveTranslatorController: ObservableObject {
             try audioEngine.start()
 
             isRecording = true
-            statusText = "正在听（\(mode.shortTitle)），说完点「说完了」"
+            statusText = requiresOnDeviceRecognition
+                ? "正在听（\(mode.shortTitle)），说完点「说完了」"
+                : "正在听（\(mode.shortTitle)），说完点「说完了」· 当前使用 Apple 在线语音识别"
 
             recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
                 Task { @MainActor [weak self] in
@@ -708,6 +736,15 @@ struct VoiceLiveTranslatorView: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity)
 
+            if let notice = controller.speechPrivacyNotice {
+                Text(LXToastText.clean(notice))
+                    .font(.caption2)
+                    .foregroundStyle(Color(Design.Palette.warning))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+            }
+
             Button {
                 editorFocused = false
                 lastOfflineCleanedOriginal = ""
@@ -740,6 +777,13 @@ struct VoiceLiveTranslatorView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(controller.isRecording ? "停止录音" : "开始说话，\(controller.mode.shortTitle)")
+
+            Text("优先使用本机离线语音识别；隐私护盾开启时，若设备未下载离线模型将停止语音识别，不会把音频交给 Apple 在线识别；关闭护盾且无离线模型时可能使用 Apple 在线语音识别。")
+                .font(.caption2)
+                .foregroundStyle(Color(Design.Palette.muted))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, Design.Spacing.md)
         .padding(.top, 10)

@@ -8,7 +8,7 @@
 - 第一/三部分：版本向量 + 寄存器级 LWW ((lamport_ts, device_id) 全序决胜) + sync_state 每设备水位
 - 第二部分：6 位匹配码免登录跨设备剪贴板秒传 (REST + SSE 实时推流) + M4 词库社区 TSV 仓库 + Web 控制台看板
 - 第四部分：五层纵深安全 (L1 敏感剪贴板过滤 / L2 E2EE 盐与密钥轮换 / L3 HMAC-SHA256 5分钟防重放签名 / L4 三维限流 + 跨租户 403 隔离 + B端 180天审计)
-- 第五/六部分：users, devices, sync_records, sync_state, consent_records, typing_habit_events, user_typing_profiles, api_clients, b2b_audit_logs, clipboard_relays + GDPR 数据导出与级联注销
+- 第五/六部分：users, devices, sync_records, sync_state, consent_records, typing_habit_events, user_typing_profiles, api_clients, b2b_audit_logs, clipboard_relays_v2 (LXRL2 密文) + GDPR 数据导出与级联注销
 """
 
 from __future__ import annotations
@@ -359,6 +359,60 @@ def extract_otp_code(text: str) -> Optional[str]:
     return m.group(1) or m.group(2)
 
 
+# 跨屏接力 v2 线协议（与 iOS ClipboardRelayCrypto / Cloudflare dashboard.js 字节级一致；Python 参考端只校验格式，不解密）：
+#   pairingToken = "LXR2.<6位显示码>.<secretBase64URL>"，secret 为 32 字节随机值（base64url 无填充，43 字符）
+#   channelId    = base64url(SHA-256("lingxi-relay-channel.v2|" || secretRawBytes))
+#   key          = HKDF-SHA256(ikm=secretRawBytes, salt="lingxi-relay-kdf-salt.v2", info="lingxi-relay-aes256gcm.v2", len=32)
+#   ciphertext   = "LXRL2:" || base64(nonce(12) || AES-256-GCM ciphertext || tag(16))
+#   AAD          = "LXRL2-AAD|v2|ch=<channelId>|item=<itemId>|sender=<senderDevice>|exp=<expiresAt>"
+RELAY_CIPHER_PREFIX = "LXRL2:"
+RELAY_CHANNEL_DOMAIN = b"lingxi-relay-channel.v2|"
+RELAY_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+RELAY_ITEM_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+RELAY_MAX_CIPHERTEXT_BYTES = 12 + 16 + 8192
+RELAY_MAX_WIRE_CHARS = 16384
+RELAY_MAX_TTL_SECONDS = 900
+
+
+def relay_channel_id_from_secret(secret: str) -> Optional[str]:
+    """从 32 字节 base64url 高熵通道密钥派生 channelId = base64url(SHA256(domain || secret))。"""
+    secret = (secret or "").strip()
+    if not RELAY_SECRET_RE.match(secret):
+        return None
+    try:
+        secret_bytes = _b64url_decode(secret)
+    except Exception:
+        return None
+    if len(secret_bytes) != 32 or _b64url_encode(secret_bytes) != secret:
+        return None
+    return _b64url_encode(hashlib.sha256(RELAY_CHANNEL_DOMAIN + secret_bytes).digest())
+
+
+def is_valid_relay_ciphertext(value: Any) -> bool:
+    if not isinstance(value, str) or not value.startswith(RELAY_CIPHER_PREFIX):
+        return False
+    if len(value) > RELAY_MAX_WIRE_CHARS:
+        return False
+    b64 = value[len(RELAY_CIPHER_PREFIX):]
+    if not b64 or len(b64) % 4 != 0:
+        return False
+    try:
+        raw = base64.b64decode(b64.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    if base64.b64encode(raw).decode("ascii") != b64:
+        return False
+    return 12 + 16 + 1 <= len(raw) <= RELAY_MAX_CIPHERTEXT_BYTES
+
+
+def is_valid_relay_sender(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    if not value or len(value) > 64 or "|" in value:
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
 def is_sensitive_clipboard(text: str) -> bool:
     """L1 敏感剪贴板过滤：屏蔽 18 位身份证号、私钥、显式密码串或个人签名配置/回执口令。"""
     trimmed = text.strip()
@@ -561,30 +615,30 @@ class SlidingWindowRateLimiter:
 
 
 class ClipboardRelayHub:
-    """跨设备剪贴板 SSE 实时推流广播中心（按 6 位匹配码分组唤醒）。"""
+    """跨设备剪贴板实时推流广播中心（按 channel_id 哈希分组唤醒，不接触密钥或明文）。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._conds: Dict[str, threading.Condition] = {}
         self._latest_seq: Dict[str, int] = {}
 
-    def notify(self, pair_code: str, item_id: int) -> None:
+    def notify(self, channel_id: str, item_id: int) -> None:
         with self._lock:
-            cond = self._conds.setdefault(pair_code, threading.Condition())
-            self._latest_seq[pair_code] = item_id
+            cond = self._conds.setdefault(channel_id, threading.Condition())
+            self._latest_seq[channel_id] = item_id
         with cond:
             cond.notify_all()
 
-    def wait_for_update(self, pair_code: str, last_seq: int, timeout: float = 15.0) -> int:
+    def wait_for_update(self, channel_id: str, last_seq: int, timeout: float = 15.0) -> int:
         with self._lock:
-            cond = self._conds.setdefault(pair_code, threading.Condition())
-            cur = self._latest_seq.get(pair_code, 0)
+            cond = self._conds.setdefault(channel_id, threading.Condition())
+            cur = self._latest_seq.get(channel_id, 0)
             if cur > last_seq:
                 return cur
         with cond:
             cond.wait(timeout=timeout)
         with self._lock:
-            return self._latest_seq.get(pair_code, last_seq)
+            return self._latest_seq.get(channel_id, last_seq)
 
 
 SCHEME_INDEX_TO_ID = {
@@ -719,6 +773,7 @@ class LingxiDatabase:
         self.relay_hub = ClipboardRelayHub()
         self._lock = threading.RLock()
         self._init_schema()
+        self.purge_expired_clipboard_relays()
         secret = self._resolve_or_init_jwt_secret(jwt_secret)
         self.jwt_secret = secret
         self.jwt = JWTCodec(secret)
@@ -1602,82 +1657,88 @@ class LingxiDatabase:
     # 3. 跨设备实时剪贴板接力 (6 位匹配码免登录秒传，对标微信输入法跨屏剪贴板)
     # -------------------------------------------------------------------------
 
-    def push_clipboard_relay(self, pair_code: str, content_text: str, sender_device: str = "iPhone") -> Dict[str, Any]:
-        code_clean = re.sub(r"[^0-9A-Za-z]", "", pair_code.strip())
-        if len(code_clean) < 4 or len(code_clean) > 12:
-            raise ValueError("请输入 4~12 位跨屏匹配码（推荐 6 位数字）")
-        text_clean = content_text.strip()
-        if not text_clean:
-            raise ValueError("剪贴板内容不能为空")
-        if is_sensitive_clipboard(text_clean):
-            raise ValueError("检测到敏感证件号/私钥/密码形态，L1 安全防线已自动拦截跨屏传输")
-
+    def push_clipboard_relay(self, channel_id: str, item_id: str, ciphertext: str, sender_device: str, expires_at: int) -> Dict[str, Any]:
+        """仅写入 LXRL2 密文：服务端不存明文、不存 pair_code、不解密也不提取验证码。"""
         now = int(time.time())
-        expires_at = now + 600  # 10 分钟后自动过期
-        otp = extract_otp_code(text_clean)
-        category = "code" if otp else ("url" if text_clean.lower().startswith(("http://", "https://")) else "text")
-
         with self._lock:
             conn = self._connect()
             try:
-                conn.execute("DELETE FROM clipboard_relays WHERE expires_at < ?", (now,))
-                cur = conn.execute(
+                conn.execute("DELETE FROM clipboard_relays_v2 WHERE expires_at <= ?", (now,))
+                conn.execute(
                     """
-                    INSERT INTO clipboard_relays
-                        (pair_code, content_text, category, extracted_code, sender_device, created_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO clipboard_relays_v2
+                        (channel_id, item_id, ciphertext, sender_device, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (code_clean, text_clean, category, otp, sender_device or "iPhone", now, expires_at),
+                    (channel_id, item_id, ciphertext, sender_device, now, expires_at),
                 )
-                item_id = int(cur.lastrowid or 0)
+                row = conn.execute(
+                    """
+                    SELECT id, item_id, ciphertext, sender_device, created_at, expires_at
+                    FROM clipboard_relays_v2 WHERE channel_id = ? AND item_id = ?
+                    """,
+                    (channel_id, item_id),
+                ).fetchone()
                 conn.commit()
+                item_id_row = int(row["id"]) if row else 0
             finally:
                 conn.close()
 
-        self.relay_hub.notify(code_clean, item_id)
+        if item_id_row:
+            self.relay_hub.notify(channel_id, item_id_row)
         return {
-            "id": item_id,
-            "pairCode": code_clean,
-            "contentText": text_clean,
-            "category": category,
-            "extractedCode": otp,
+            "id": item_id_row,
+            "itemId": item_id,
+            "ciphertext": ciphertext,
             "senderDevice": sender_device,
-            "createdAt": now,
-            "expiresAt": expires_at,
+            "createdAt": int(row["created_at"]) if row else now,
+            "expiresAt": int(row["expires_at"]) if row else expires_at,
         }
 
-    def pull_clipboard_relay(self, pair_code: str, since_id: int = 0) -> List[Dict[str, Any]]:
-        code_clean = re.sub(r"[^0-9A-Za-z]", "", pair_code.strip())
-        if not code_clean:
+    def purge_expired_clipboard_relays(self) -> int:
+        """物理删除所有已过期密文行（即使没有后续 POST/GET/SSE 也会在访问或启动清扫时删除）。"""
+        now = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM clipboard_relays_v2 WHERE expires_at <= ?", (now,))
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
+    def pull_clipboard_relay(self, channel_id: str, since_id: int = 0) -> List[Dict[str, Any]]:
+        if not channel_id:
             return []
         now = int(time.time())
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                """
-                SELECT id, pair_code, content_text, category, extracted_code, sender_device, created_at, expires_at
-                FROM clipboard_relays
-                WHERE pair_code = ? AND id > ? AND expires_at >= ?
-                ORDER BY id DESC
-                LIMIT 15
-                """,
-                (code_clean, since_id, now),
-            ).fetchall()
-            return [
-                {
-                    "id": int(r["id"]),
-                    "pairCode": r["pair_code"],
-                    "contentText": r["content_text"],
-                    "category": r["category"],
-                    "extractedCode": r["extracted_code"],
-                    "senderDevice": r["sender_device"],
-                    "createdAt": int(r["created_at"]),
-                    "expiresAt": int(r["expires_at"]),
-                }
-                for r in rows
-            ]
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM clipboard_relays_v2 WHERE expires_at <= ?", (now,))
+                rows = conn.execute(
+                    """
+                    SELECT id, item_id, ciphertext, sender_device, created_at, expires_at
+                    FROM clipboard_relays_v2
+                    WHERE channel_id = ? AND id > ? AND expires_at > ?
+                    ORDER BY id DESC
+                    LIMIT 15
+                    """,
+                    (channel_id, since_id, now),
+                ).fetchall()
+                conn.commit()
+            finally:
+                conn.close()
+        return [
+            {
+                "id": int(r["id"]),
+                "itemId": r["item_id"],
+                "ciphertext": r["ciphertext"],
+                "senderDevice": r["sender_device"],
+                "createdAt": int(r["created_at"]),
+                "expiresAt": int(r["expires_at"]),
+            }
+            for r in rows
+        ]
 
     # -------------------------------------------------------------------------
     # 4. 实时打字习惯与 API 分析引擎 (Wakapi 架构)
@@ -2621,7 +2682,6 @@ class LingxiDatabase:
         )
         b2b = self.create_b2b_client("灵犀企业级输入效能 SaaS", "profile:read,aggregate:read")
         self.execute_b2b_aggregate_query(service_key=b2b["serviceKey"])
-        self.push_clipboard_relay("886699", "【灵犀跨屏】您的验证码为 928401，点按手机键盘顶栏即可一键填入。", "Web 控制台")
         return {"seeded": True, "userID": uid}
 
     def server_stats(self) -> Dict[str, Any]:
@@ -2677,7 +2737,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature",
+            "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret",
         )
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
         if extra_headers:
@@ -2813,6 +2873,25 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         provided = hdr or bearer
         return True, bool(provided and hmac.compare_digest(provided, expected))
 
+    def _relay_channel_secret(self) -> str:
+        """仅从请求头读取高熵通道密钥（Authorization: Bearer 或 X-Relay-Channel-Secret），绝不接受 query/body。"""
+        hdr = (self.headers.get("X-Relay-Channel-Secret") or "").strip()
+        auth = self.headers.get("Authorization") or ""
+        bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        return hdr or bearer
+
+    def _require_relay_channel(self) -> Optional[str]:
+        """校验高熵通道密钥并返回 channel_id；缺失/无效一律 401。"""
+        channel_id = relay_channel_id_from_secret(self._relay_channel_secret())
+        if not channel_id:
+            self._send_error_json(
+                HTTPStatus.UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "缺少或无效的跨屏通道密钥（请通过 X-Relay-Channel-Secret 请求头提供配对令牌中的高熵密钥）",
+            )
+            return None
+        return channel_id
+
     def _require_admin_if_configured(self) -> bool:
         """管理接口默认 fail-closed：未配置 LINGXI_ADMIN_TOKEN 返回 503（除非显式启用本地开发开关），配置后令牌不匹配返回 401。"""
         configured, authorized = self._is_admin_authorized()
@@ -2927,22 +3006,33 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, found)
                 return
 
-            # 3. 跨设备剪贴板接力 (REST 拉取 + SSE 实时推流 + 按 IP 滑动窗口防爆破限流)
+            # 3. 跨设备剪贴板接力 v2 (高熵通道密钥鉴权 + 强制 LXRL2 密文 + 访问即物理清理过期密文)
             if path == "/api/v1/relay/clipboard":
-                if not self.db.limiter.allow(f"relay_get:{self._client_ip()}", max_calls=60, window_seconds=60):
+                if not self.db.limiter.allow(f"relay_get_ip:{self._client_ip()}", max_calls=60, window_seconds=60):
                     self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "拉取过于频繁，请稍后再试")
                     return
-                code = query.get("code", [""])[0]
-                since_id = int(query.get("since_id", ["0"])[0])
-                items = self.db.pull_clipboard_relay(code, since_id)
-                self._send_json(HTTPStatus.OK, {"pairCode": code, "items": items})
+                channel_id = self._require_relay_channel()
+                if not channel_id:
+                    return
+                if not self.db.limiter.allow(f"relay_get_ch:{channel_id}", max_calls=120, window_seconds=60):
+                    self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "拉取过于频繁，请稍后再试")
+                    return
+                since_raw = query.get("since_id", ["0"])[0]
+                since_id = int(since_raw) if re.fullmatch(r"[0-9]{1,12}", since_raw or "") else 0
+                items = self.db.pull_clipboard_relay(channel_id, since_id)
+                self._send_json(HTTPStatus.OK, {"items": items})
                 return
 
             if path == "/api/v1/relay/stream":
-                if not self.db.limiter.allow(f"relay_sse:{self._client_ip()}", max_calls=30, window_seconds=60):
+                if not self.db.limiter.allow(f"relay_sse_ip:{self._client_ip()}", max_calls=30, window_seconds=60):
                     self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "推流连接过于频繁，请稍后再试")
                     return
-                code = re.sub(r"[^0-9A-Za-z]", "", query.get("code", [""])[0])
+                channel_id = self._require_relay_channel()
+                if not channel_id:
+                    return
+                if not self.db.limiter.allow(f"relay_sse_ch:{channel_id}", max_calls=60, window_seconds=60):
+                    self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "推流连接过于频繁，请稍后再试")
+                    return
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
@@ -2951,16 +3041,16 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self._send_security_headers()
                 self.end_headers()
                 try:
-                    items = self.db.pull_clipboard_relay(code, 0)
+                    items = self.db.pull_clipboard_relay(channel_id, 0)
                     last_seq = items[0]["id"] if items else 0
-                    init_payload = json.dumps({"pairCode": code, "items": items}, ensure_ascii=False)
+                    init_payload = json.dumps({"items": items}, ensure_ascii=False)
                     self.wfile.write(f"data: {init_payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
-                    # 等待新推流事件（最多保持单次长连接 25s，浏览器 EventSource 会自动重连）
-                    new_seq = self.db.relay_hub.wait_for_update(code, last_seq, timeout=12.0)
+                    # 等待新推流事件（最多保持单次长连接 12s，客户端 fetch 流式读取后自动重连）
+                    new_seq = self.db.relay_hub.wait_for_update(channel_id, last_seq, timeout=12.0)
                     if new_seq > last_seq:
-                        new_items = self.db.pull_clipboard_relay(code, last_seq)
-                        push_payload = json.dumps({"pairCode": code, "items": new_items}, ensure_ascii=False)
+                        new_items = self.db.pull_clipboard_relay(channel_id, last_seq)
+                        push_payload = json.dumps({"items": new_items}, ensure_ascii=False)
                         self.wfile.write(f"data: {push_payload}\n\n".encode("utf-8"))
                         self.wfile.flush()
                 except Exception:
@@ -3072,13 +3162,41 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/v1/relay/clipboard":
-                if not self.db.limiter.allow(f"relay_post:{self._client_ip()}", max_calls=30, window_seconds=60):
+                if not self.db.limiter.allow(f"relay_post_ip:{self._client_ip()}", max_calls=30, window_seconds=60):
                     self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "跨屏发送过于频繁，请稍后再试")
                     return
+                channel_id = self._require_relay_channel()
+                if not channel_id:
+                    return
+                if not self.db.limiter.allow(f"relay_post_ch:{channel_id}", max_calls=60, window_seconds=60):
+                    self._send_error_json(HTTPStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "跨屏发送过于频繁，请稍后再试")
+                    return
+                item_id = str(body.get("itemId", "")).strip() if isinstance(body.get("itemId"), str) else ""
+                ciphertext = body.get("ciphertext") if isinstance(body.get("ciphertext"), str) else ""
+                sender_device = str(body.get("senderDevice", "")).strip() if isinstance(body.get("senderDevice"), str) else ""
+                if not RELAY_ITEM_ID_RE.fullmatch(item_id):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "itemId 必须为 32 位小写十六进制随机串")
+                    return
+                if not is_valid_relay_ciphertext(ciphertext):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "跨屏接力已强制端到端加密：仅接受有效的 LXRL2 密文，拒绝明文与旧格式")
+                    return
+                if not is_valid_relay_sender(sender_device):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "senderDevice 无效")
+                    return
+                now = int(time.time())
+                raw_exp = body.get("expiresAt")
+                if isinstance(raw_exp, bool) or not isinstance(raw_exp, int):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "expiresAt 无效（必须在未来且不超过 900 秒）")
+                    return
+                if raw_exp <= now or raw_exp > now + RELAY_MAX_TTL_SECONDS:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", "expiresAt 无效（必须在未来且不超过 900 秒）")
+                    return
                 res = self.db.push_clipboard_relay(
-                    pair_code=str(body.get("pairCode", "")),
-                    content_text=str(body.get("contentText", "")),
-                    sender_device=str(body.get("senderDevice", "iPhone")),
+                    channel_id=channel_id,
+                    item_id=item_id,
+                    ciphertext=ciphertext,
+                    sender_device=sender_device,
+                    expires_at=raw_exp,
                 )
                 self._send_json(HTTPStatus.CREATED, res)
                 return
@@ -3466,23 +3584,32 @@ def run_self_test() -> None:
             code, replay_blocked = request_json("POST", "/api/v1/analytics/typing-events", raw_payload, headers=sig_headers)
             assert code == 401, f"Replay with duplicate nonce must be rejected with 401, got {code}"
 
-            # 5. 跨设备 6 位匹配码实时剪贴板接力 + L1 敏感身份证号拦截
-            code, relay_otp = request_json(
+            # 5. 跨设备剪贴板接力 v2：高熵通道密钥鉴权 + 强制 LXRL2 密文（拒绝明文/旧格式/猜码）
+            relay_secret = _b64url_encode(secrets.token_bytes(32))
+            relay_hdr = {"X-Relay-Channel-Secret": relay_secret}
+            relay_item_id = secrets.token_hex(16)
+            relay_exp = int(time.time()) + 600
+            relay_payload = {
+                "itemId": relay_item_id,
+                "ciphertext": "LXRL2:" + base64.b64encode(b"\x00" * 12 + secrets.token_bytes(40)).decode("ascii"),
+                "senderDevice": "MacBook Pro",
+                "expiresAt": relay_exp,
+            }
+            code, unauth_relay = request_json("POST", "/api/v1/relay/clipboard", relay_payload)
+            assert code == 401, f"Relay without channel secret must return 401, got {code}: {unauth_relay}"
+            code, plain_relay = request_json(
                 "POST",
                 "/api/v1/relay/clipboard",
-                {"pairCode": "886699", "contentText": "【灵犀银行】您的跨屏验证码是 492018，请勿泄露。", "senderDevice": "MacBook Pro"},
+                {"pairCode": "886699", "contentText": "identity 11010519900307281X plaintext"},
+                headers=relay_hdr,
             )
-            assert code == 201 and relay_otp["extractedCode"] == "492018"
-            code, relay_pulled = request_json("GET", "/api/v1/relay/clipboard?code=886699")
-            assert code == 200 and relay_pulled["items"][0]["extractedCode"] == "492018"
-
-            # L1 敏感身份证号跨屏拦截验证
-            code, blocked_id = request_json(
-                "POST",
-                "/api/v1/relay/clipboard",
-                {"pairCode": "886699", "contentText": "身份证号 11010519900307281X"},
-            )
-            assert code == 400, f"Sensitive ID card should be blocked with 400, got {code}"
+            assert code == 400, f"Plaintext / legacy relay payload must be rejected with 400, got {code}: {plain_relay}"
+            code, relay_created = request_json("POST", "/api/v1/relay/clipboard", relay_payload, headers=relay_hdr)
+            assert code == 201 and relay_created["itemId"] == relay_item_id
+            code, relay_pulled = request_json("GET", "/api/v1/relay/clipboard", headers=relay_hdr)
+            assert code == 200 and relay_pulled["items"][0]["itemId"] == relay_item_id
+            code, relay_guess = request_json("GET", "/api/v1/relay/clipboard?code=886699")
+            assert code == 401, f"Legacy query-string pair code must be rejected with 401, got {code}: {relay_guess}"
 
             # 6. M4 词库社区 TSV 订阅仓库验证
             code, packs_res = request_json("GET", "/api/v1/community/lexicons")

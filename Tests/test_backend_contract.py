@@ -147,29 +147,209 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("stats", overview)
         self.assertEqual(overview.get("version"), lingxi_server.SERVER_VERSION)
 
-    def test_clipboard_relay_contract_fields_and_sensitive_filter(self):
-        pair_code = f"pc{self._run_id}"
-        code, created = self.request_json(
+    @staticmethod
+    def _relay_secret() -> str:
+        return base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode("ascii")
+
+    @staticmethod
+    def _relay_ciphertext() -> str:
+        # 结构上合法的 LXRL2 密文：nonce(12) + ciphertext + tag(16)；服务端不解密也不提取内容
+        raw = os.urandom(12) + os.urandom(32) + os.urandom(16)
+        return "LXRL2:" + base64.b64encode(raw).decode("ascii")
+
+    def _relay_push(self, secret: str, ciphertext: str = None, item_id: str = None, expires_at: int = None, sender: str = "UnitTest"):
+        item_id = item_id or uuid.uuid4().hex
+        expires_at = expires_at if expires_at is not None else int(time.time()) + 600
+        ciphertext = ciphertext or self._relay_ciphertext()
+        body = {"itemId": item_id, "ciphertext": ciphertext, "senderDevice": sender, "expiresAt": expires_at}
+        return self.request_json(
             "POST",
             "/api/v1/relay/clipboard",
-            {"pairCode": pair_code, "contentText": "验证码 123456 请查收", "senderDevice": "UnitTest"},
+            body,
+            headers={"X-Relay-Channel-Secret": secret},
         )
-        self.assertEqual(code, 201)
-        for key in ("id", "pairCode", "contentText", "category", "extractedCode", "senderDevice", "createdAt"):
-            self.assertIn(key, created)
-        self.assertEqual(created["extractedCode"], "123456")
 
-        code_get, pulled = self.request_json("GET", f"/api/v1/relay/clipboard?code={pair_code}")
+    def test_clipboard_relay_v2_requires_channel_secret_and_e2ee_ciphertext(self):
+        secret = self._relay_secret()
+
+        # 未认证（缺失/猜码/把 6 位码放 query）一律 401
+        code, _ = self.request_json("POST", "/api/v1/relay/clipboard", {"itemId": uuid.uuid4().hex, "ciphertext": self._relay_ciphertext(), "senderDevice": "UnitTest", "expiresAt": int(time.time()) + 600})
+        self.assertEqual(code, 401, "relay POST without channel secret must be 401")
+        for guess in ("123456", "886699", "LXR2.123456." + self._relay_secret()[:10]):
+            code, _ = self._relay_push(guess)
+            self.assertEqual(code, 401, f"guessed/low-entropy secret {guess} must be rejected")
+        code, _ = self.request_json("GET", "/api/v1/relay/clipboard?code=123456")
+        self.assertEqual(code, 401, "legacy query-string pair code must be rejected")
+        code, _ = self.request_json("GET", "/api/v1/relay/clipboard", headers={"X-Relay-Channel-Secret": "123456"})
+        self.assertEqual(code, 401)
+        code, _ = self.request_json("GET", "/api/v1/relay/stream?code=123456")
+        self.assertEqual(code, 401, "relay stream without channel secret must be 401")
+
+        # 带合法密钥但发送明文/旧格式/无效密文必须 400（服务端不再接受或存储明文）
+        for bad_body in (
+            {"pairCode": "886699", "contentText": "验证码 123456 请查收", "senderDevice": "UnitTest"},
+            {"pairCode": "886699", "contentText": "身份证号 11010519900307281X", "senderDevice": "UnitTest"},
+            {"itemId": uuid.uuid4().hex, "ciphertext": "验证码 123456 请查收", "senderDevice": "UnitTest", "expiresAt": int(time.time()) + 600},
+            {"itemId": uuid.uuid4().hex, "ciphertext": "LXRL1:" + base64.b64encode(os.urandom(48)).decode(), "senderDevice": "UnitTest", "expiresAt": int(time.time()) + 600},
+            {"itemId": uuid.uuid4().hex, "ciphertext": "LXRL2:not-base64!", "senderDevice": "UnitTest", "expiresAt": int(time.time()) + 600},
+        ):
+            code, err = self.request_json("POST", "/api/v1/relay/clipboard", bad_body, headers={"X-Relay-Channel-Secret": secret})
+            self.assertEqual(code, 400, f"plaintext/invalid relay body must be rejected: {bad_body} -> {code} {err}")
+            self.assertEqual(err.get("error", {}).get("code"), "BAD_REQUEST")
+
+        # itemId / expiresAt 校验
+        code, _ = self._relay_push(secret, item_id="not-a-hex-id")
+        self.assertEqual(code, 400)
+        code, _ = self._relay_push(secret, expires_at=int(time.time()) - 1)
+        self.assertEqual(code, 400)
+        code, _ = self._relay_push(secret, expires_at=int(time.time()) + 5000)
+        self.assertEqual(code, 400)
+
+        # 合法密文写入：响应与拉取结果只包含密文/元数据，不包含明文、pairCode、extractedCode
+        item_id = uuid.uuid4().hex
+        ciphertext = self._relay_ciphertext()
+        code, created = self._relay_push(secret, ciphertext=ciphertext, item_id=item_id)
+        self.assertEqual(code, 201, f"valid LXRL2 push failed: {created}")
+        for key in ("id", "itemId", "ciphertext", "senderDevice", "createdAt", "expiresAt"):
+            self.assertIn(key, created)
+        for forbidden in ("pairCode", "contentText", "extractedCode", "category"):
+            self.assertNotIn(forbidden, created)
+        self.assertEqual(created["itemId"], item_id)
+        self.assertEqual(created["ciphertext"], ciphertext)
+
+        code_get, pulled = self.request_json("GET", "/api/v1/relay/clipboard", headers={"X-Relay-Channel-Secret": secret})
         self.assertEqual(code_get, 200)
         self.assertEqual(len(pulled["items"]), 1)
-        self.assertEqual(pulled["items"][0]["contentText"], "验证码 123456 请查收")
+        item = pulled["items"][0]
+        self.assertEqual(item["itemId"], item_id)
+        self.assertEqual(item["ciphertext"], ciphertext)
+        serialized = json.dumps(pulled, ensure_ascii=False)
+        for forbidden in ("pairCode", "contentText", "extractedCode"):
+            self.assertNotIn(forbidden, serialized)
 
-        code_blocked, _ = self.request_json(
-            "POST",
-            "/api/v1/relay/clipboard",
-            {"pairCode": pair_code, "contentText": "LXBRIDGE1:should-never-relay"},
+        # 另一个高熵密钥（不同 channelId）看不到该频道数据
+        other = self._relay_secret()
+        code_other, pulled_other = self.request_json("GET", "/api/v1/relay/clipboard", headers={"X-Relay-Channel-Secret": other})
+        self.assertEqual(code_other, 200)
+        self.assertEqual(pulled_other.get("items"), [])
+        code_other_get, pulled_other_bearer = self.request_json(
+            "GET", "/api/v1/relay/clipboard", headers={"Authorization": f"Bearer {other}"}
         )
-        self.assertEqual(code_blocked, 400)
+        self.assertEqual(code_other_get, 200)
+        self.assertEqual(pulled_other_bearer.get("items"), [])
+
+        # Authorization: Bearer 也接受高熵密钥（不得把 6 位码当 bearer）
+        code_bearer, pulled_bearer = self.request_json(
+            "GET", "/api/v1/relay/clipboard", headers={"Authorization": f"Bearer {secret}"}
+        )
+        self.assertEqual(code_bearer, 200)
+        self.assertEqual([i["itemId"] for i in pulled_bearer["items"]], [item_id])
+        code_bad_bearer, _ = self.request_json("GET", "/api/v1/relay/clipboard", headers={"Authorization": "Bearer 123456"})
+        self.assertEqual(code_bad_bearer, 401)
+
+        # SSE 带合法密钥才建立事件流
+        req = urllib.request.Request(
+            self.base_url + "/api/v1/relay/stream",
+            headers={"Accept": "text/event-stream", "X-Relay-Channel-Secret": secret},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            first = resp.readline().decode("utf-8")
+            while first and not first.startswith("data:"):
+                first = resp.readline().decode("utf-8")
+            payload = json.loads(first[len("data:"):].strip())
+            self.assertEqual(payload["items"][0]["itemId"], item_id)
+        resp.close()
+
+        if self.server is not None:
+            # Python 本地库直接核验：表中无明文列、无 pair_code，只保存 channel_id 哈希与 LXRL2 密文
+            db = sqlite3.connect(str(self.db_path))
+            try:
+                columns = [row[1] for row in db.execute("PRAGMA table_info(clipboard_relays_v2)").fetchall()]
+                self.assertEqual(columns, ["id", "channel_id", "item_id", "ciphertext", "sender_device", "created_at", "expires_at"])
+                row = db.execute(
+                    "SELECT channel_id, ciphertext FROM clipboard_relays_v2 WHERE item_id = ?", (item_id,)
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertNotEqual(row[0], secret)
+                expected_channel = lingxi_server.relay_channel_id_from_secret(secret)
+                self.assertEqual(row[0], expected_channel)
+                self.assertEqual(row[1], ciphertext)
+                legacy = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='clipboard_relays'").fetchone()
+                self.assertIsNone(legacy, "legacy plaintext clipboard_relays table must not exist")
+            finally:
+                db.close()
+
+    def test_clipboard_relay_v2_expired_rows_are_physically_deleted_on_access(self):
+        self._require_local_server()
+        secret = self._relay_secret()
+        item_id = uuid.uuid4().hex
+        expires_at = int(time.time()) + 2
+        code, created = self._relay_push(secret, item_id=item_id, expires_at=expires_at)
+        self.assertEqual(code, 201, created)
+        time.sleep(2.5)
+
+        # 没有任何新的 POST，仅一次 GET（带鉴权）就必须把过期密文从 SQLite 物理删除
+        code_get, pulled = self.request_json("GET", "/api/v1/relay/clipboard", headers={"X-Relay-Channel-Secret": secret})
+        self.assertEqual(code_get, 200)
+        self.assertEqual(pulled.get("items"), [])
+        db = sqlite3.connect(str(self.db_path))
+        try:
+            remaining = db.execute("SELECT COUNT(*) FROM clipboard_relays_v2 WHERE item_id = ?", (item_id,)).fetchone()[0]
+            self.assertEqual(remaining, 0, "expired relay ciphertext must be physically deleted without any later POST")
+        finally:
+            db.close()
+
+        # 离线清扫入口也会删除过期行（模拟定时/启动清扫）
+        db = sqlite3.connect(str(self.db_path))
+        try:
+            db.execute(
+                "INSERT INTO clipboard_relays_v2 (channel_id,item_id,ciphertext,sender_device,created_at,expires_at) VALUES (?,?,?,?,?,?)",
+                (lingxi_server.relay_channel_id_from_secret(secret), uuid.uuid4().hex, self._relay_ciphertext(), "UnitTest", int(time.time()) - 100, int(time.time()) - 1),
+            )
+            db.commit()
+        finally:
+            db.close()
+        purged = self.server.RequestHandlerClass.db.purge_expired_clipboard_relays()
+        self.assertGreaterEqual(purged, 1)
+        db = sqlite3.connect(str(self.db_path))
+        try:
+            remaining = db.execute("SELECT COUNT(*) FROM clipboard_relays_v2 WHERE expires_at < ?", (int(time.time()),)).fetchone()[0]
+            self.assertEqual(remaining, 0)
+        finally:
+            db.close()
+
+        # SSE 访问同样会清理已过期行；无后续 POST 也删除
+        item_id2 = uuid.uuid4().hex
+        code2, created2 = self._relay_push(secret, item_id=item_id2, expires_at=int(time.time()) + 3)
+        self.assertEqual(code2, 201, created2)
+        time.sleep(3.3)
+        req = urllib.request.Request(
+            self.base_url + "/api/v1/relay/stream",
+            headers={"X-Relay-Channel-Secret": secret},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.readline()
+        resp.close()
+        db = sqlite3.connect(str(self.db_path))
+        try:
+            remaining = db.execute("SELECT COUNT(*) FROM clipboard_relays_v2 WHERE item_id = ?", (item_id2,)).fetchone()[0]
+            self.assertEqual(remaining, 0, "SSE access must purge expired relay rows")
+        finally:
+            db.close()
+
+    def test_clipboard_relay_v2_channel_id_matches_swift_and_js_vector(self):
+        secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        self.assertEqual(
+            lingxi_server.relay_channel_id_from_secret(secret),
+            "Xir-o1foZrKmCKnNSRB1qKsOM_itQLhi8OhWQXSKBQg",
+            "channelId derivation must match Swift ClipboardRelayCrypto / dashboard.js",
+        )
+        self.assertIsNone(lingxi_server.relay_channel_id_from_secret("123456"))
+        self.assertIsNone(lingxi_server.relay_channel_id_from_secret("A" * 42))
 
     def test_analytics_ingestion_requires_explicit_consent(self):
         code, reg = self.request_json(
@@ -260,9 +440,25 @@ class BackendContractTests(unittest.TestCase):
             "/api/v1/auth/apple-device",
             "/api/v1/auth/password/change",
             "/api/v1/relay/clipboard",
+            "/api/v1/relay/stream",
             "/api/v1/analytics/lexicon-habits",
         ):
             self.assertIn(route, worker_src, f"Worker missing route {route}")
+
+        server_src = (SERVER_DIR / "lingxi_server.py").read_text(encoding="utf-8")
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            self.assertIn("clipboard_relays_v2", src, f"{label} must use ciphertext-only clipboard_relays_v2")
+            self.assertIn("LXRL2:", src, f"{label} must enforce LXRL2 ciphertext prefix")
+            self.assertIn("X-Relay-Channel-Secret", src, f"{label} must authenticate relay via header")
+            self.assertIn("lingxi-relay-channel.v2|", src, f"{label} must derive channelId with domain separation")
+            self.assertIn("Authorization", src)
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            relay_area = src[src.find("/api/v1/relay/clipboard"):]
+            self.assertNotIn("extractOTP", relay_area, f"{label} must not extract OTP on the server")
+            self.assertNotIn("extract_otp_code", relay_area, f"{label} must not extract OTP on the server")
+        self.assertIn("purgeExpiredRelayRows", worker_src)
+        self.assertIn("scheduled", worker_src)
+        self.assertIn("purge_expired_clipboard_relays", server_src)
 
     def test_contract_json_matches_worker_and_python_reference(self):
         contract_path = ROOT / "docs" / "api" / "contract.json"
@@ -282,24 +478,50 @@ class BackendContractTests(unittest.TestCase):
             self.assertIn(path, worker_src, f"Worker missing contracted route {path}")
             if route.get("pythonReference"):
                 self.assertIn(path, server_src, f"Python reference missing contracted route {path}")
+            if path in ("/api/v1/relay/clipboard", "/api/v1/relay/stream"):
+                self.assertEqual(route["auth"], "relay-channel-secret", f"{route['method']} {path} must require high-entropy channel secret")
+                self.assertEqual(route.get("authHeader"), "X-Relay-Channel-Secret")
+
+        relay_meta = contract.get("relay", {})
+        self.assertEqual(relay_meta.get("protocol"), "LXRL2")
+        self.assertEqual(relay_meta.get("table"), "clipboard_relays_v2")
+        self.assertFalse(relay_meta.get("secretInQuery"))
+        self.assertIn("lingxi-relay-channel.v2|", worker_src, "Worker must derive channelId with domain separation")
+        dashboard_src = (ROOT / "CloudflareWorker" / "src" / "dashboard.js").read_text(encoding="utf-8")
+        for token in ("lingxi-relay-channel.v2|", "lingxi-relay-kdf-salt.v2", "lingxi-relay-aes256gcm.v2", "LXRL2-AAD|v2"):
+            self.assertIn(token, dashboard_src, f"Dashboard missing relay crypto constant {token}")
+        self.assertIn("lingxi-relay-channel.v2|", server_src)
+        self.assertIn("LXRL2-AAD|v2", server_src)
+        self.assertNotIn("LXRL1", dashboard_src)
+        self.assertIn("X-Relay-Channel-Secret", dashboard_src)
 
     def test_d1_migration_sql_and_worker_security_headers(self):
-        migration_path = ROOT / "CloudflareWorker" / "migrations" / "0001_initial_schema.sql"
+        migration_dir = ROOT / "CloudflareWorker" / "migrations"
+        migration_path = migration_dir / "0001_initial_schema.sql"
         self.assertTrue(migration_path.exists(), "CloudflareWorker/migrations/0001_initial_schema.sql must exist")
-        sql = migration_path.read_text(encoding="utf-8")
+        relay_migration = migration_dir / "0002_relay_e2ee.sql"
+        self.assertTrue(relay_migration.exists(), "CloudflareWorker/migrations/0002_relay_e2ee.sql must exist")
 
         conn = sqlite3.connect(":memory:")
         try:
-            conn.executescript(sql)
+            for path in sorted(migration_dir.glob("*.sql")):
+                conn.executescript(path.read_text(encoding="utf-8"))
             tables = {
                 row[0]
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
             applied = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
+            relay_columns = [row[1] for row in conn.execute("PRAGMA table_info(clipboard_relays_v2)").fetchall()]
         finally:
             conn.close()
 
         self.assertIn((1, "0001_initial_schema"), applied)
+        self.assertIn((2, "0002_relay_e2ee"), applied)
+        self.assertIn("clipboard_relays_v2", tables)
+        self.assertNotIn("clipboard_relays", tables, "legacy plaintext relay table must be dropped by migration 0002")
+        self.assertEqual(relay_columns, ["id", "channel_id", "item_id", "ciphertext", "sender_device", "created_at", "expires_at"])
+        for forbidden in ("pair_code", "content_text", "extracted_code", "category"):
+            self.assertNotIn(forbidden, relay_columns)
         worker_src = WORKER_PATH.read_text(encoding="utf-8")
         referenced_tables = set(re.findall(r"\b(?:FROM|INTO|UPDATE|TABLE IF NOT EXISTS)\s+([a-z_][a-z0-9_]*)", worker_src))
         self.assertTrue(referenced_tables, "Expected worker.js to reference D1 tables")
@@ -637,6 +859,8 @@ class BackendContractTests(unittest.TestCase):
         ):
             self.assertIn(required, worker_src, f"Worker missing security token {required}")
         self.assertNotIn("lingxi-cf-signing-key", worker_src)
+        self.assertNotIn("clipboard_relays (pair_code", worker_src)
+        self.assertNotIn("extractOTP", worker_src)
         self.assertNotIn("INSERT OR REPLACE INTO passkey_credentials", worker_src)
 
         dashboard_src = (ROOT / "CloudflareWorker" / "src" / "dashboard.js").read_text(encoding="utf-8")

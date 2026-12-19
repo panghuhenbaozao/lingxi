@@ -2,11 +2,13 @@
 # 只在 CloudflareWorker/** 等后端相关路径变动时触发，也支持手动 workflow_dispatch。
 # 流程：契约/端到端测试 → 部署 staging 冒烟 →
 # 生产（需人工批准 environment: production）→ Time Travel 书签 → D1 迁移 →
-# versions upload（原子携带密钥）→ versions deploy 100% → probe_backend.py 验收（含 commit 校验）→ 失败自动回滚。
+# versions upload（原子携带密钥）→ versions deploy 100% → 部署 Pages 入口代理 →
+# probe_backend.py 验收（含版本/commit、Pages 代理标记校验）→ 失败自动回滚。
 #
 # 所需 GitHub Secrets（最小权限）：
 #   CLOUDFLARE_API_TOKEN   账户 API Token。最小权限 scopes 建议：
 #                          - Workers Scripts: Edit
+#                          - Cloudflare Pages: Edit（部署 lingxi-ime Pages 入口代理）
 #                          - D1 Databases: Edit
 #                          - Account Resources: Read（用于解析 D1/Worker 资源）
 #   CLOUDFLARE_ACCOUNT_ID  账户 ID（Cloudflare 控制台右侧栏可见；不要写进仓库）
@@ -18,6 +20,8 @@
 # 所需 GitHub Environment Variables（staging）：
 #   STAGING_URL            预发 Worker 地址（如 https://lingxi-cloud-staging.<subdomain>.workers.dev）
 # 说明：切勿把真实令牌写进本文件或提交历史；一律用 GitHub Secrets 注入。
+# Pages 入口代理源码在 CloudflareWorker/pages/_worker.js；任何对 lingxi-ime.pages.dev 的改动
+# 都必须同步部署该代理，否则 App 默认域名可能继续服务旧代码。
 
 name: Deploy Worker
 
@@ -31,6 +35,8 @@ on:
       - "Tests/test_*.mjs"
       - "Tools/e2e_backend_local.py"
       - "Tools/probe_backend.py"
+      - "Tests/test_pages_proxy.mjs"
+      - "Tests/test_probe_backend.py"
       - ".github/workflows/deploy-worker.yml"
 
 concurrency:
@@ -96,12 +102,19 @@ jobs:
       - name: 探测脚本（本地 Worker 验收）
         working-directory: CloudflareWorker
         run: |
+          WORKER_VERSION=$(python -c "import re, pathlib; print(re.search(r'const VERSION = \"([^\"]+)\"', pathlib.Path('src/worker.js').read_text(encoding='utf-8')).group(1))")
           python ../Tools/probe_backend.py \
             --url http://127.0.0.1:8787 \
+            --expect-version "$WORKER_VERSION" \
             --expect-commit "${GIT_SHA:0:12}"
 
       - name: Python 契约测试（Python 参考实现全量）
         run: python -m unittest discover -s Tests -p "test_backend_contract.py" -v
+
+      - name: 后端工具与 Pages 代理测试（Node + Python）
+        run: |
+          node --test Tests/test_pages_proxy.mjs
+          python -m unittest Tests.test_probe_backend -v
 
       - name: 验证未配置 ADMIN_TOKEN 时 fail-closed（503）
         working-directory: CloudflareWorker
@@ -117,7 +130,8 @@ jobs:
           STATUS=$(curl -s -o /tmp/overview-503.json -w '%{http_code}' http://127.0.0.1:8788/api/v1/dashboard/overview)
           cat /tmp/overview-503.json && echo
           [ "$STATUS" = "503" ] || { echo "::error::未配置 ADMIN_TOKEN 时应返回 503，实际 $STATUS"; exit 1; }
-          python ../Tools/probe_backend.py --url http://127.0.0.1:8788 --expect-commit "${GIT_SHA:0:12}"
+          WORKER_VERSION=$(python -c "import re, pathlib; print(re.search(r'const VERSION = \"([^\"]+)\"', pathlib.Path('src/worker.js').read_text(encoding='utf-8')).group(1))")
+          python ../Tools/probe_backend.py --url http://127.0.0.1:8788 --expect-version "$WORKER_VERSION" --expect-commit "${GIT_SHA:0:12}"
 
       - name: 清理本地 Worker 进程
         if: always()
@@ -176,8 +190,10 @@ jobs:
           STAGING_URL: ${{ vars.STAGING_URL }}
         run: |
           echo "STAGING_URL=$STAGING_URL"
+          WORKER_VERSION=$(python -c "import re, pathlib; print(re.search(r'const VERSION = \"([^\"]+)\"', pathlib.Path('src/worker.js').read_text(encoding='utf-8')).group(1))")
           python ../Tools/probe_backend.py \
             --url "$STAGING_URL" \
+            --expect-version "$WORKER_VERSION" \
             --expect-commit "${GITHUB_SHA:0:12}" \
             --retries 5 \
             --retry-delay 5
@@ -291,10 +307,27 @@ jobs:
             --yes \
             --message "CI deploy ${GITHUB_SHA:0:12}"
 
-      - name: 生产验收探测（含 commit 校验与防缓存）
+      # Pages 入口（App 默认地址 lingxi-ime.pages.dev）需要单独部署同一份 _worker.js 代理，
+      # 否则只更新 Worker 时 Pages 仍可能服务旧代码（2026-12-19 P0-1 事故根因）。
+      - name: 部署 Pages 入口代理（lingxi-ime.pages.dev → Worker）
+        id: deploy_pages
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx wrangler pages deploy pages \
+            --project-name lingxi-ime \
+            --branch main \
+            --commit-hash "$GITHUB_SHA" \
+            --commit-message "CI deploy Pages proxy ${GITHUB_SHA:0:12}"
+
+      - name: 生产验收探测（含版本/commit 校验、Pages 代理标记与防缓存）
         working-directory: CloudflareWorker
         run: |
+          WORKER_VERSION=$(python -c "import re, pathlib; print(re.search(r'const VERSION = \"([^\"]+)\"', pathlib.Path('src/worker.js').read_text(encoding='utf-8')).group(1))")
           python ../Tools/probe_backend.py \
+            --expect-version "$WORKER_VERSION" \
             --expect-commit "${GITHUB_SHA:0:12}" \
             --retries 5 \
             --retry-delay 5
@@ -303,7 +336,7 @@ jobs:
       # 迁移/上传等发布前步骤失败时线上未变，回滚反而会把线上切到更旧的版本。
       # wrangler rollback 不带版本号 = 回到上一次 100% 部署，比按 versions list 下标取值可靠。
       - name: 失败自动回滚
-        if: failure() && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure')
+        if: failure() && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure' || steps.deploy_pages.outcome == 'success' || steps.deploy_pages.outcome == 'failure')
         working-directory: CloudflareWorker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -311,3 +344,4 @@ jobs:
         run: |
           npx wrangler rollback --env="" --yes \
             --message "auto rollback after failed run ${{ github.run_id }}"
+

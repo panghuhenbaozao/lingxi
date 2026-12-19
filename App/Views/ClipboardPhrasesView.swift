@@ -60,9 +60,9 @@ struct ClipboardPhrasesView: View {
             .onAppear {
                 refreshRowAnalysisCache(for: appState.clipboardItems)
                 let relayConfig = ClipboardRelayConfig.load()
-                if relayConfig.autoRelayEnabled, !relayConfig.pairCode.isEmpty {
+                if relayConfig.autoRelayEnabled, relayConfig.hasValidChannelSecret {
                     relaySSETask?.cancel()
-                    relaySSETask = ClipboardRelayService.shared.subscribeRealtimeStream(pairCode: relayConfig.pairCode) { items in
+                    relaySSETask = ClipboardRelayService.shared.subscribeRealtimeStream(channelSecret: relayConfig.channelSecret) { items in
                         appState.reloadClipboard()
                         if let first = items.first {
                             if first.senderDevice == ReverseKeyboardEnvelope.deviceLabel {

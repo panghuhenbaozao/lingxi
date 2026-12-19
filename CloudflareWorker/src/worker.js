@@ -261,7 +261,7 @@ async function verifyToken(token, secret) {
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret"
 };
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_AUTH_BODY_BYTES = 256 * 1024;
@@ -312,16 +312,6 @@ function buildConsentSummary(rows) {
     revoked,
     byScope: [...byScope.values()].sort((a, b) => b.granted + b.revoked - (a.granted + a.revoked))
   };
-}
-
-function isSensitiveClipboardText(text) {
-  const t = String(text || "").trim();
-  if (!t) return false;
-  if (t.includes("LXBRIDGE1:") || t.includes("LXRECEIPT1:") || t.includes("LXRECEIPT2:")) return true;
-  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(t)) return true;
-  if (/\b\d{17}[\dXx]\b/.test(t)) return true;
-  if (/(?:password|passwd|密码)\s*[:=：]\s*\S{6,}/i.test(t)) return true;
-  return false;
 }
 
 function checkAdminAccess(request, env) {
@@ -387,7 +377,78 @@ function allowBucket(buckets, key, maxCalls, windowSec, maxBuckets) {
 }
 
 function checkRelayRateLimit(ip, kind, maxCalls = 45, windowSec = 60) {
-  return allowBucket(relayRateBuckets, `${kind}:${ip || "unknown"}`, maxCalls, windowSec, 500);
+  return allowBucket(relayRateBuckets, `${kind}:ip:${ip || "unknown"}`, maxCalls, windowSec, 500);
+}
+
+function checkRelayChannelRateLimit(channelId, kind, maxCalls = 60, windowSec = 60) {
+  return allowBucket(relayRateBuckets, `${kind}:ch:${channelId}`, maxCalls, windowSec, 500);
+}
+
+const RELAY_CIPHER_PREFIX = "LXRL2:";
+const RELAY_CHANNEL_DOMAIN = "lingxi-relay-channel.v2|";
+const RELAY_SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
+const RELAY_ITEM_ID_RE = /^[0-9a-f]{32}$/;
+const RELAY_MAX_CIPHERTEXT_BYTES = 12 + 16 + 8192;
+const RELAY_MAX_WIRE_CHARS = 16384;
+const RELAY_MAX_TTL_SEC = 900;
+
+function parseRelaySecret(raw) {
+  const s = String(raw || "").trim();
+  if (!RELAY_SECRET_RE.test(s)) return null;
+  let bytes;
+  try {
+    bytes = b64uDec(s);
+  } catch {
+    return null;
+  }
+  if (!bytes || bytes.length !== 32) return null;
+  if (b64uEnc(bytes) !== s) return null;
+  return { secret: s, bytes };
+}
+
+async function relayChannelId(secretBytes) {
+  const domain = enc.encode(RELAY_CHANNEL_DOMAIN);
+  const buf = new Uint8Array(domain.length + secretBytes.length);
+  buf.set(domain, 0);
+  buf.set(secretBytes, domain.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  return b64uEnc(digest);
+}
+
+async function requireRelayAuth(request) {
+  const hdr = (request.headers.get("X-Relay-Channel-Secret") || "").trim();
+  const auth = request.headers.get("Authorization") || "";
+  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const parsed = parseRelaySecret(hdr || bearer);
+  if (!parsed) return null;
+  return { secret: parsed.secret, channelId: await relayChannelId(parsed.bytes) };
+}
+
+function isValidRelayCiphertext(value) {
+  if (typeof value !== "string" || !value.startsWith(RELAY_CIPHER_PREFIX)) return false;
+  if (value.length > RELAY_MAX_WIRE_CHARS) return false;
+  const b64 = value.slice(RELAY_CIPHER_PREFIX.length);
+  if (!b64 || b64.length % 4 !== 0) return false;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return false;
+  let rawLen;
+  try {
+    const bin = atob(b64);
+    if (btoa(bin) !== b64) return false;
+    rawLen = bin.length;
+  } catch {
+    return false;
+  }
+  return rawLen >= 12 + 16 + 1 && rawLen <= RELAY_MAX_CIPHERTEXT_BYTES;
+}
+
+function isValidRelaySender(value) {
+  if (typeof value !== "string") return false;
+  if (!value || value.length > 64 || value.includes("|")) return false;
+  return !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+async function purgeExpiredRelayRows(env, now) {
+  await env.DB.prepare("DELETE FROM clipboard_relays_v2 WHERE expires_at <= ?").bind(now).run();
 }
 
 function checkAuthRateLimit(ip, action, maxCalls = 20, windowSec = 60) {
@@ -416,17 +477,6 @@ async function rjson(req, maxBytes = MAX_BODY_BYTES) {
   } catch {
     throw { status: 400, code: "INVALID_JSON", message: "请求体不是有效的 JSON" };
   }
-}
-
-function extractOTP(text) {
-  const t = (text || "").trim();
-  if (!t || t.length > 300) return null;
-  if (/^\d{4,8}$/.test(t)) return t;
-  if (!/(验证码|校验码|动态码|确认码|取件码|激活码|code|otp|pin|verify)/i.test(t)) return null;
-  const m1 = t.match(/(?:验证码|校验码|动态码|确认码|取件码|code|otp|pin)[：:\s为是]*([0-9]{4,8})/i);
-  if (m1 && m1[1]) return m1[1];
-  const m2 = t.match(/\b([0-9]{4,8})\b/);
-  return m2 && m2[1] && !(m2[1].length === 4 && /^(19|20)/.test(m2[1])) ? m2[1] : null;
 }
 
 const appleJwksCache = { keys: null, fetchedAt: 0 };
@@ -774,6 +824,12 @@ export default {
     const requestId = resolveRequestId(request);
     const resp = await handleRequest(request, env, requestId);
     return withSecurityHeaders(resp, requestId);
+  },
+  // 定时清理过期的 relay 密文行（即使长期没有新的 POST/GET 也会物理删除）
+  async scheduled(event, env, ctx) {
+    const run = purgeExpiredRelayRows(env, nowSec());
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
+    else await run;
   }
 };
 
@@ -1341,33 +1397,55 @@ async function handleRequest(request, env, requestId) {
         return jres({ ok: true, profile: await recomputeProfile(env, a.user.id) });
       }
 
-      // 7. Cross-Device Clipboard Relay (with per-IP sliding-window anti-bruteforce rate limiting)
+      // 7. Cross-Device Clipboard Relay v2 (high-entropy channel secret + mandatory LXRL2 E2EE; never accepts plaintext)
       if (m === "POST" && path === "/api/v1/relay/clipboard") {
         if (!checkRelayRateLimit(ip, "post", 30, 60)) return eres(429, "RATE_LIMITED", "跨屏发送过于频繁，请稍后再试");
-        const b = await rjson(request), pc = String(b.pairCode || "").trim(), txt = String(b.contentText || "").trim();
-        if (!pc || pc.length < 6 || !txt) return eres(400, "BAD_REQUEST", "匹配码至少 6 位且内容不能为空");
-        if (txt.length > 8192) return eres(400, "BAD_REQUEST", "跨屏传输文本不得超过 8192 字符");
-        if (isSensitiveClipboardText(txt)) return eres(400, "SENSITIVE_BLOCKED", "L1 安全防线：检测到身份证号、私钥、密码或侧载口令，已拒绝跨屏中转");
-        const now = nowSec(), otp = extractOTP(txt), cat = otp ? "code" : (/^https?:\/\//i.test(txt) ? "url" : "text");
-        const sender = String(b.senderDevice || "Web/iPhone");
-        await env.DB.prepare("DELETE FROM clipboard_relays WHERE expires_at < ?").bind(now).run();
-        const ins = await env.DB.prepare("INSERT INTO clipboard_relays (pair_code,content_text,category,extracted_code,sender_device,created_at,expires_at) VALUES (?,?,?,?,?,?,?)")
-          .bind(pc, txt, cat, otp, sender, now, now + 600).run();
-        return jres({ ok: true, id: ins.meta?.last_row_id || 0, pairCode: pc, contentText: txt, category: cat, extractedCode: otp, senderDevice: sender, createdAt: now }, 201);
+        const auth = await requireRelayAuth(request);
+        if (!auth) return eres(401, "UNAUTHORIZED", "缺少或无效的跨屏通道密钥（请通过 X-Relay-Channel-Secret 请求头提供配对令牌中的高熵密钥）");
+        if (!checkRelayChannelRateLimit(auth.channelId, "post", 60, 60)) return eres(429, "RATE_LIMITED", "跨屏发送过于频繁，请稍后再试");
+        const b = await rjson(request, 64 * 1024);
+        const itemId = typeof b.itemId === "string" ? b.itemId.trim() : "";
+        const ciphertext = typeof b.ciphertext === "string" ? b.ciphertext : "";
+        const sender = typeof b.senderDevice === "string" ? b.senderDevice.trim() : "";
+        if (!RELAY_ITEM_ID_RE.test(itemId)) return eres(400, "BAD_REQUEST", "itemId 必须为 32 位小写十六进制随机串");
+        if (!isValidRelayCiphertext(ciphertext)) return eres(400, "BAD_REQUEST", "跨屏接力已强制端到端加密：仅接受有效的 LXRL2 密文，拒绝明文与旧格式");
+        if (!isValidRelaySender(sender)) return eres(400, "BAD_REQUEST", "senderDevice 无效");
+        const now = nowSec();
+        const expiresAt = Number(b.expiresAt);
+        if (!Number.isInteger(expiresAt) || expiresAt <= now || expiresAt > now + RELAY_MAX_TTL_SEC) {
+          return eres(400, "BAD_REQUEST", "expiresAt 无效（必须在未来且不超过 900 秒）");
+        }
+        await purgeExpiredRelayRows(env, now);
+        await env.DB.prepare("INSERT OR IGNORE INTO clipboard_relays_v2 (channel_id,item_id,ciphertext,sender_device,created_at,expires_at) VALUES (?,?,?,?,?,?)")
+          .bind(auth.channelId, itemId, ciphertext, sender, now, expiresAt).run();
+        const row = await env.DB.prepare("SELECT id,item_id AS itemId,ciphertext,sender_device AS senderDevice,created_at AS createdAt,expires_at AS expiresAt FROM clipboard_relays_v2 WHERE channel_id=? AND item_id=?")
+          .bind(auth.channelId, itemId).first();
+        return jres({ ok: true, ...(row || { id: 0, itemId, ciphertext, senderDevice: sender, createdAt: now, expiresAt }) }, 201);
       }
 
       if (m === "GET" && path === "/api/v1/relay/clipboard") {
         if (!checkRelayRateLimit(ip, "get", 60, 60)) return eres(429, "RATE_LIMITED", "拉取过于频繁，请稍后再试");
-        const c = (url.searchParams.get("code") || "").trim();
-        if (!c || c.length < 6) return jres({ items: [] });
-        const rows = (await env.DB.prepare("SELECT id,pair_code AS pairCode,content_text AS contentText,category,extracted_code AS extractedCode,sender_device AS senderDevice,created_at AS createdAt FROM clipboard_relays WHERE pair_code=? AND expires_at>=? ORDER BY id DESC LIMIT 15").bind(c, nowSec()).all()).results || [];
+        const auth = await requireRelayAuth(request);
+        if (!auth) return eres(401, "UNAUTHORIZED", "缺少或无效的跨屏通道密钥（请通过 X-Relay-Channel-Secret 请求头提供配对令牌中的高熵密钥）");
+        if (!checkRelayChannelRateLimit(auth.channelId, "get", 120, 60)) return eres(429, "RATE_LIMITED", "拉取过于频繁，请稍后再试");
+        const now = nowSec();
+        await purgeExpiredRelayRows(env, now);
+        const sinceRaw = url.searchParams.get("since_id") || "";
+        const sinceId = /^\d{1,12}$/.test(sinceRaw) ? Number(sinceRaw) : 0;
+        const rows = (await env.DB.prepare("SELECT id,item_id AS itemId,ciphertext,sender_device AS senderDevice,created_at AS createdAt,expires_at AS expiresAt FROM clipboard_relays_v2 WHERE channel_id=? AND id>? AND expires_at>? ORDER BY id DESC LIMIT 15")
+          .bind(auth.channelId, sinceId, now).all()).results || [];
         return jres({ items: rows });
       }
 
       if (m === "GET" && path === "/api/v1/relay/stream") {
         if (!checkRelayRateLimit(ip, "sse", 30, 60)) return eres(429, "RATE_LIMITED", "推流连接过于频繁，请稍后再试");
-        const c = (url.searchParams.get("code") || "").trim();
-        const rows = (c && c.length >= 6) ? ((await env.DB.prepare("SELECT id,pair_code AS pairCode,content_text AS contentText,category,extracted_code AS extractedCode,sender_device AS senderDevice,created_at AS createdAt FROM clipboard_relays WHERE pair_code=? AND expires_at>=? ORDER BY id DESC LIMIT 5").bind(c, nowSec()).all()).results || []) : [];
+        const auth = await requireRelayAuth(request);
+        if (!auth) return eres(401, "UNAUTHORIZED", "缺少或无效的跨屏通道密钥（请通过 X-Relay-Channel-Secret 请求头提供配对令牌中的高熵密钥）");
+        if (!checkRelayChannelRateLimit(auth.channelId, "sse", 60, 60)) return eres(429, "RATE_LIMITED", "推流连接过于频繁，请稍后再试");
+        const now = nowSec();
+        await purgeExpiredRelayRows(env, now);
+        const rows = (await env.DB.prepare("SELECT id,item_id AS itemId,ciphertext,sender_device AS senderDevice,created_at AS createdAt,expires_at AS expiresAt FROM clipboard_relays_v2 WHERE channel_id=? AND expires_at>? ORDER BY id DESC LIMIT 5")
+          .bind(auth.channelId, now).all()).results || [];
         return new Response(`retry: 3000\ndata: ${JSON.stringify({ items: rows })}\n\n`, {
           status: 200,
           headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", ...CORS }

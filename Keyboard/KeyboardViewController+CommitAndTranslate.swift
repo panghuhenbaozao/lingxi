@@ -2,18 +2,99 @@ import AVFoundation
 import UIKit
 
 extension KeyboardViewController {
+    // MARK: - 输入侧隐私状态与统一门控
+
+    /// 密码框/无痕模式：禁止采集并必须清空 AI 草稿、翻译原文、撤销缓冲与会话习惯计数。
+    var isPrivateInputContext: Bool {
+        !PrivacyGate.allowsEphemeralTextBuffer(
+            isSecureField: isSecureField,
+            isIncognito: settings.incognitoModeEnabled
+        )
+    }
+
+    /// 会话习惯计数与落盘统一门控（包含打字统计开关、无痕、密码框、完全访问与个人学习开关）。
+    var allowsTypingHabitTracking: Bool {
+        PrivacyGate.allowsTypingHabitTracking(
+            isFullAccess: hasFullAccess,
+            isIncognito: settings.incognitoModeEnabled,
+            isSecureField: isSecureField,
+            isTypingStatsEnabled: settings.typingStatsEnabled,
+            userLearningEnabled: settings.userLearningEnabled
+        )
+    }
+
+    /// 个人学习副作用（词库/认知库/撤销学习）统一门控。
+    var allowsPersonalLearningMutation: Bool {
+        !isPrivateInputContext && PrivacyGate.allowsPersonalLearningMutation(
+            isFullAccess: hasFullAccess,
+            isIncognito: settings.incognitoModeEnabled,
+            isSecureField: isSecureField,
+            userLearningEnabled: settings.userLearningEnabled
+        )
+    }
+
+    /// 进入密码框/无痕模式或仍停留在私密上下文时清空输入侧临时文本与计数，防止私密活动在退出后落盘。
+    func clearPrivateInputBuffers() {
+        cancelLiveTranslation()
+        aiPromptDraft = nil
+        isTranslateMode = false
+        translateSourceBuffer = ""
+        translatePreviewText = ""
+        translateIsStreaming = false
+        translateErrorText = nil
+        activeDraftSessionBuffer = ""
+        skipNextDraftCapture = false
+        lastAIInsertedText = nil
+        lastSelectionUndo = nil
+        pendingPhraseSegments.removeAll()
+        habitBuffer.reset()
+        undoHistory.clearForExternalDocumentChange()
+        undoHideTimer?.invalidate()
+        undoHideTimer = nil
+    }
+
+    func syncInputPrivacyStateIfNeeded() {
+        guard isPrivateInputContext else { return }
+        clearPrivateInputBuffers()
+    }
+
+    // MARK: - 统一受托的会话习惯计数
+    private func mutateHabitBufferIfAllowed(_ mutate: (inout KeyboardSessionHabitBuffer) -> Void) {
+        guard allowsTypingHabitTracking, !isPrivateInputContext else {
+            habitBuffer.reset()
+            return
+        }
+        mutate(&habitBuffer)
+    }
+
+    func recordHabitDelete() { mutateHabitBufferIfAllowed { $0.deleteCount += 1 } }
+    func recordHabitUndoLearn() { mutateHabitBufferIfAllowed { $0.undoLearnCount += 1 } }
+    func recordHabitGlideWord() { mutateHabitBufferIfAllowed { $0.glideWords += 1 } }
+    func recordHabitTypoCorrection() { mutateHabitBufferIfAllowed { $0.typoCorrectedCount += 1 } }
+    func recordHabitVMode() { mutateHabitBufferIfAllowed { $0.vModeCount += 1 } }
+    func recordHabitEmojiPick() { mutateHabitBufferIfAllowed { $0.emojiPickCount += 1 } }
+    func recordHabitLongDraft() { mutateHabitBufferIfAllowed { $0.longDraftCount += 1 } }
+    func recordHabitConfusions(_ detected: [String: Int]) {
+        guard !detected.isEmpty else { return }
+        mutateHabitBufferIfAllowed { $0.recordConfusions(detected) }
+    }
+
     // MARK: - 文本插入、盘古空格、成对标点、AI 草稿 & 边打边译拦截
 
     @discardableResult
     func insertFinalText(_ text: String, checkPairing: Bool, replacingMarkedLength: Int = 0, recordTypingStats: Bool = true) -> String {
+        syncInputPrivacyStateIfNeeded()
+        if !allowsTypingHabitTracking { habitBuffer.reset() }
+        let privateContext = isPrivateInputContext
         if text != "\n" {
-            if let draft = aiPromptDraft {
+            // 密码/安全或私密上下文绝不采集 AI 草稿或翻译原文，直接按普通输入上屏。
+            if !privateContext, let draft = aiPromptDraft {
                 aiPromptDraft = draft + text
                 refreshToolbar()
                 return text
             }
 
-            if isTranslateMode {
+            if !privateContext, isTranslateMode {
                 appendToTranslateSource(text)
                 return text
             }
@@ -84,7 +165,7 @@ extension KeyboardViewController {
             TypingStatsStore.shared.recordCommit(text: inserted, context: typingStatsContext())
         }
         // 习惯画像与草稿防丢黑匣子：无痕模式/密码/邮箱/网址框与强密码绝不采集
-        if self.shouldAllowPanguSpace, !self.settings.incognitoModeEnabled, !inserted.isEmpty {
+        if self.shouldAllowPanguSpace, !self.settings.incognitoModeEnabled, !self.isSecureField, !inserted.isEmpty {
             if skipNextDraftCapture {
                 skipNextDraftCapture = false
             } else if settings.draftRecoveryEnabled {
@@ -106,7 +187,7 @@ extension KeyboardViewController {
                     }
                 }
             }
-            if inserted != "\n" && allowsPersonalLearning {
+            if inserted != "\n" && allowsTypingHabitTracking {
                 habitBuffer.recordCommittedText(inserted)
                 if habitBuffer.shouldAutoFlush {
                     flushTypingHabitSessionIfNeeded()
@@ -119,7 +200,11 @@ extension KeyboardViewController {
     }
 
     func flushDraftRecoveryIfNeeded() {
-        guard settings.draftRecoveryEnabled, !isSecureField, !settings.incognitoModeEnabled else {
+        guard settings.draftRecoveryEnabled,
+              PrivacyGate.allowsEphemeralTextBuffer(
+                  isSecureField: isSecureField,
+                  isIncognito: settings.incognitoModeEnabled
+              ) else {
             activeDraftSessionBuffer = ""
             return
         }
@@ -127,7 +212,7 @@ extension KeyboardViewController {
         let hostBefore = (hostSnapshot.beforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let best = hostBefore.count > candidate.count ? hostBefore : candidate
         if best.count >= DraftRecoveryStore.minCaptureLength {
-            habitBuffer.longDraftCount += 1
+            recordHabitLongDraft()
             DraftRecoveryStore.record(
                 best,
                 isSecureField: isSecureField,
@@ -155,7 +240,7 @@ extension KeyboardViewController {
     }
 
     func flushTypingHabitSessionIfNeeded() {
-        guard allowsPersonalLearning,
+        guard allowsTypingHabitTracking,
               let payloads = habitBuffer.buildFlushPayloads(
                   settings: settings,
                   isSearchField: cachedKeyboardType == .webSearch
@@ -164,27 +249,43 @@ extension KeyboardViewController {
             return
         }
         let settingsSnapshot = settings
+        let secureSnapshot = isSecureField
         habitBuffer.reset()
         // 异步落盘，彻底避免每打满 8 字时主线程同步写 JSON / SQLite 引发掉帧
         learningQueue.async { [weak self] in
-            let updatedProfile = TypingHabitTracker.shared.recordTypingEvent(payloads.event)
-            AICognitiveMemoryDB.shared.recordTypingObservation(payloads.observation)
-            // 若开启「AI 全权自动托管」，每 15 分钟在后台静默评估本地 SQLite 数据库并自动开启匹配的新功能
-            if settingsSnapshot.aiAutopilotMode == .fullAutopilot {
-                let nowTs = Int(Date().timeIntervalSince1970)
-                let lastRun = Int(AICognitiveMemoryDB.shared.getMeta("last_autopilot_run_at") ?? "0") ?? 0
-                if nowTs - lastRun >= 900 {
-                    var mutableSettings = settingsSnapshot
-                    let outcome = AIAutopilotController.evaluateAndApplyLocal(
-                        settings: &mutableSettings,
-                        db: .shared,
-                        habitProfile: updatedProfile,
-                        applyChanges: false
-                    )
-                    if !outcome.suggestedChanges.isEmpty {
-                        DispatchQueue.main.async {
-                            guard let self else { return }
-                            self.pendingAutopilot = (settingsSnapshot, outcome.suggestedChanges)
+            let currentSettings = LingxiSettings.load()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let habitContext = PrivacyContext(
+                    isFullAccess: self.hasFullAccess,
+                    isIncognito: currentSettings.incognitoModeEnabled,
+                    isSecureField: secureSnapshot,
+                    isTypingStatsEnabled: currentSettings.typingStatsEnabled
+                )
+                // 落盘前在主线程复核当前权限及可能已切换的隐私/统计设置。
+                guard PrivacyGate.allows(.recordTypingHabit, in: habitContext) else { return }
+                self.learningQueue.async { [weak self] in
+                    guard let self else { return }
+                    let updatedProfile = TypingHabitTracker.shared.recordTypingEvent(payloads.event, isSecureField: secureSnapshot)
+                    AICognitiveMemoryDB.shared.recordTypingObservation(payloads.observation)
+                    // 若开启「AI 全权自动托管」，每 15 分钟在后台静默评估本地 SQLite 数据库并自动开启匹配的新功能
+                    if settingsSnapshot.aiAutopilotMode == .fullAutopilot {
+                        let nowTs = Int(Date().timeIntervalSince1970)
+                        let lastRun = Int(AICognitiveMemoryDB.shared.getMeta("last_autopilot_run_at") ?? "0") ?? 0
+                        if nowTs - lastRun >= 900 {
+                            var mutableSettings = settingsSnapshot
+                            let outcome = AIAutopilotController.evaluateAndApplyLocal(
+                                settings: &mutableSettings,
+                                db: .shared,
+                                habitProfile: updatedProfile,
+                                applyChanges: false
+                            )
+                            if !outcome.suggestedChanges.isEmpty {
+                                DispatchQueue.main.async { [weak self] in
+                                    guard let self else { return }
+                                    self.pendingAutopilot = (settingsSnapshot, outcome.suggestedChanges)
+                                }
+                            }
                         }
                     }
                 }
@@ -219,6 +320,7 @@ extension KeyboardViewController {
     }
 
     func insertDirectlyIntoHost(_ text: String) {
+        syncInputPrivacyStateIfNeeded()
         // 盘古空格可能在正文前自动补一个空格，撤销时必须删掉「实际插入」的完整内容。
         let willAddLeadingSpace = shouldAllowPanguSpace
             && text != "\n"
@@ -263,6 +365,8 @@ extension KeyboardViewController {
         translatePreviewText = ""
         translateIsStreaming = false
         translateErrorText = nil
+        activeDraftSessionBuffer = ""
+        skipNextDraftCapture = false
     }
 
     func commitPickedSingleCharacter(_ ch: String) {
@@ -290,6 +394,7 @@ extension KeyboardViewController {
     }
 
     func toggleTranslateMode() {
+        syncInputPrivacyStateIfNeeded()
         clearUndoBuffer()
         if isTranslateMode {
             cancelLiveTranslation()
@@ -300,6 +405,13 @@ extension KeyboardViewController {
             translateErrorText = nil
             refreshUI()
         } else {
+            if isPrivateInputContext {
+                clearPrivateInputBuffers()
+                refreshUI()
+                let reason: PrivacyDenialReason = isSecureField ? .secureField : .incognito
+                toolbarView.showTransientNotice(PrivacyGate.message(for: reason))
+                return
+            }
             aiPromptDraft = nil
             clearAllComposing()
             if !AppGroup.isAvailable && hasFullAccess {
@@ -337,6 +449,10 @@ extension KeyboardViewController {
     }
 
     func appendToTranslateSource(_ text: String) {
+        guard !isPrivateInputContext else {
+            clearPrivateInputBuffers()
+            return
+        }
         translateSourceBuffer.append(text)
         let immediate = text.last.map { "。？！?!.\n".contains($0) } ?? false
         if immediate {
@@ -357,6 +473,10 @@ extension KeyboardViewController {
 
     func scheduleLiveTranslation(for source: String) {
         cancelLiveTranslation()
+        guard !isPrivateInputContext else {
+            clearPrivateInputBuffers()
+            return
+        }
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             cancelLiveTranslation()
@@ -390,6 +510,13 @@ extension KeyboardViewController {
         _ = immediately
         translateDebounceWorkItem?.cancel()
         translateDebounceWorkItem = nil
+
+        guard !isPrivateInputContext else {
+            cancelLiveTranslation()
+            clearPrivateInputBuffers()
+            refreshToolbar()
+            return
+        }
 
         let sourceSnapshot = translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         let langSnapshot = settings.translateTargetLang
@@ -449,8 +576,13 @@ extension KeyboardViewController {
                     try Task.checkCancellation()
                     accumulated += chunk
                     await MainActor.run { [weak self] in
-                        guard let self,
-                              self.isTranslateMode,
+                        guard let self else { return }
+                        if self.isPrivateInputContext {
+                            self.clearPrivateInputBuffers()
+                            self.refreshUI()
+                            return
+                        }
+                        guard self.isTranslateMode,
                               self.translateRunGate.accepts(expectedRunID),
                               self.settings.translateTargetLang == langSnapshot,
                               self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
@@ -465,8 +597,13 @@ extension KeyboardViewController {
                 try Task.checkCancellation()
                 let finalResult = AITextSanitizer.clean(accumulated, streaming: false)
                 await MainActor.run { [weak self] in
-                    guard let self,
-                          self.isTranslateMode,
+                    guard let self else { return }
+                    if self.isPrivateInputContext {
+                        self.clearPrivateInputBuffers()
+                        self.refreshUI()
+                        return
+                    }
+                    guard self.isTranslateMode,
                           self.translateRunGate.accepts(expectedRunID),
                           self.settings.translateTargetLang == langSnapshot,
                           self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
@@ -483,8 +620,13 @@ extension KeyboardViewController {
                 // 正常取消（继续输入或退出译模式）
             } catch {
                 await MainActor.run { [weak self] in
-                    guard let self,
-                          self.isTranslateMode,
+                    guard let self else { return }
+                    if self.isPrivateInputContext {
+                        self.clearPrivateInputBuffers()
+                        self.refreshUI()
+                        return
+                    }
+                    guard self.isTranslateMode,
                           self.translateRunGate.accepts(expectedRunID),
                           self.settings.translateTargetLang == langSnapshot,
                           self.translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines) == sourceSnapshot else {
@@ -499,6 +641,7 @@ extension KeyboardViewController {
     }
 
     private func storeTranslateCache(key: String, value: String) {
+        guard !isPrivateInputContext else { return }
         if translateCache[key] == nil {
             if translateCacheOrder.count >= Self.maxTranslateCacheEntries, let oldest = translateCacheOrder.first {
                 translateCacheOrder.removeFirst()
@@ -510,18 +653,37 @@ extension KeyboardViewController {
     }
 
     func commitTranslatedOutput() {
+        syncInputPrivacyStateIfNeeded()
+        guard !isPrivateInputContext else {
+            exitTransientAIAndTranslateModes()
+            refreshUI()
+            return
+        }
         let out = translatePreviewText.trimmingCharacters(in: .whitespacesAndNewlines)
         let src = translateSourceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !out.isEmpty else { return }
         lastSelectionUndo = nil
+        let secureSnapshot = isSecureField
         insertDirectlyIntoHost(out)
-        AIRecentHistoryStore.record(title: "实时翻译", output: out, prompt: src)
+        AIRecentHistoryStore.record(
+            title: "实时翻译",
+            output: out,
+            prompt: src,
+            isSecureField: secureSnapshot,
+            settings: settings
+        )
         // 上屏后自动关闭翻译框架并恢复普通键盘，确保紧接着点「发送」键能直接发出去！
         exitTransientAIAndTranslateModes()
         refreshUI()
     }
 
     func commitTranslateSourceOutput() {
+        syncInputPrivacyStateIfNeeded()
+        guard !isPrivateInputContext else {
+            exitTransientAIAndTranslateModes()
+            refreshUI()
+            return
+        }
         let out = translateSourceBuffer
         guard !out.isEmpty else { return }
         lastSelectionUndo = nil
@@ -542,6 +704,7 @@ extension KeyboardViewController {
     }
 
     func autoCapitalizeIfNeeded() {
+        syncInputPrivacyStateIfNeeded()
         guard isEnglishMode, shiftState != .capsLocked else { return }
         let before = aiPromptDraft ?? (isTranslateMode ? translateSourceBuffer : (textDocumentProxy.documentContextBeforeInput ?? ""))
         let trait: InputStabilityGuard.HostKeyboardTrait = {
@@ -583,6 +746,7 @@ extension KeyboardViewController {
     // MARK: - 剪贴板与 AI
 
     func refreshClipboardState(force: Bool = true) {
+        syncInputPrivacyStateIfNeeded()
         guard !isSecureField else {
             pasteMonitor.dismissCurrent()
             refreshToolbar()
@@ -615,6 +779,7 @@ extension KeyboardViewController {
     }
 
     func openAIPanel(preferredAction: AIPresetAction?, explicitClipboard: String?) {
+        syncInputPrivacyStateIfNeeded()
         commitRawIfNeeded()
         if !AppGroup.isAvailable && hasFullAccess {
             if tryImportBridgeTokenFromPasteboardIfPresent() {
@@ -622,7 +787,7 @@ extension KeyboardViewController {
             }
         }
         switchToPanel(.ai)
-        let hostBefore = textDocumentProxy.documentContextBeforeInput ?? ""
+        let hostBefore = isSecureField ? "" : (textDocumentProxy.documentContextBeforeInput ?? "")
         let rawBefore = (hostBefore.isEmpty && isTranslateMode && !translateSourceBuffer.isEmpty) ? translateSourceBuffer : hostBefore
         let ctxLimit = cachedAIContextCharLimit
         let before = rawBefore.count > ctxLimit ? String(rawBefore.suffix(ctxLimit)) : rawBefore
@@ -650,7 +815,10 @@ extension KeyboardViewController {
         deletedCount: Int? = nil,
         selectionUndo: SelectionUndoRecord? = nil
     ) {
-        guard !isSecureField, !settings.incognitoModeEnabled else {
+        guard PrivacyGate.allowsEphemeralTextBuffer(
+                  isSecureField: isSecureField,
+                  isIncognito: settings.incognitoModeEnabled
+              ) else {
             clearUndoBuffer()
             return
         }
@@ -686,7 +854,11 @@ extension KeyboardViewController {
         title: String = "撤销插入",
         selectionUndo: SelectionUndoRecord? = nil
     ) {
-        guard !inserted.isEmpty, !settings.incognitoModeEnabled, !isSecureField else { return }
+        guard !inserted.isEmpty,
+              PrivacyGate.allowsEphemeralTextBuffer(
+                  isSecureField: isSecureField,
+                  isIncognito: settings.incognitoModeEnabled
+              ) else { return }
         // 调用方在 performEdit 之后调用：hostSnapshot 已同步推进到插入后的状态，直接取用即可。
         // 快照不可用时退化为「插入前文本 + inserted」的本地推算。
         let afterEdit: String
@@ -724,7 +896,8 @@ extension KeyboardViewController {
 
     private func undoSelectionLearning(_ undo: SelectionUndoRecord?) {
         guard let undo else { return }
-        habitBuffer.undoLearnCount += 1
+        guard allowsPersonalLearningMutation, !isPrivateInputContext else { return }
+        recordHabitUndoLearn()
         if let rec = undo.learnRecord {
             engine?.userLexicon.undoLearn(rec)
             learningQueue.async { AICognitiveMemoryDB.shared.undoVocabLearning(word: rec.word) }
@@ -739,11 +912,15 @@ extension KeyboardViewController {
     }
 
     func restoreUndoBuffer() {
+        syncInputPrivacyStateIfNeeded()
         guard activePanel != .ai, aiPromptDraft == nil, !isTranslateMode else {
             clearUndoBuffer()
             return
         }
-        guard !isSecureField, !settings.incognitoModeEnabled,
+        guard PrivacyGate.allowsEphemeralTextBuffer(
+                  isSecureField: isSecureField,
+                  isIncognito: settings.incognitoModeEnabled
+              ),
               let undo = undoHistory.popValid(
                   documentBeforeInput: textDocumentProxy.documentContextBeforeInput,
                   now: CACurrentMediaTime()

@@ -196,17 +196,21 @@ final class PrivacyZeroNetworkTests: PrivacyIsolatedTestCase {
         configuration.serverBaseURL = "https://127.0.0.1:9"
         XCTAssertTrue(configuration.save()) // 写入的是本组隔离目录。
         let relay = ClipboardRelayService(session: session, sseSession: session)
+        let relaySecret = ClipboardRelayCrypto.generateChannelSecret()
         try setIncognito(false)
         resetNetwork()
         do {
-            _ = try await relay.push(text: "接力测试正文", pairCode: "123456")
+            _ = try await relay.push(text: "接力测试正文", channelSecret: relaySecret)
             XCTFail("spy 拦截后必须失败")
         } catch {}
         XCTAssertEqual(PrivacySpyURLProtocol.capturedCount, 1)
         XCTAssertEqual(NetworkAuditTracker.snapshot().count(for: .relay), 1)
+        let pushRequest = try XCTUnwrap(PrivacySpyURLProtocol.capturedRequests.last)
+        XCTAssertEqual(pushRequest.value(forHTTPHeaderField: "X-Relay-Channel-Secret"), relaySecret)
+        XCTAssertFalse(pushRequest.url?.absoluteString.contains(relaySecret) ?? true, "通道密钥不得进入 URL")
         resetNetwork()
         do {
-            _ = try await relay.pullLatest(pairCode: "123456")
+            _ = try await relay.pullLatest(channelSecret: relaySecret)
             XCTFail("spy 拦截后必须失败")
         } catch {}
         XCTAssertEqual(PrivacySpyURLProtocol.capturedCount, 1)
@@ -214,7 +218,7 @@ final class PrivacyZeroNetworkTests: PrivacyIsolatedTestCase {
         resetNetwork()
         // SSE 普通态必须实际命中同一个生产 bytes(for:) 入口，再取消并等待任务退出。
         let captured = expectation(description: "SSE 正向拦截")
-        let positive = relay.subscribeRealtimeStream(pairCode: "123456") { _ in }
+        let positive = relay.subscribeRealtimeStream(channelSecret: relaySecret) { _ in }
         let observer = Task {
             while !Task.isCancelled {
                 if PrivacySpyURLProtocol.capturedCount > 0 { captured.fulfill(); return }
@@ -230,10 +234,10 @@ final class PrivacyZeroNetworkTests: PrivacyIsolatedTestCase {
         XCTAssertGreaterThan(NetworkAuditTracker.snapshot().count(for: .relay), 0)
         try setIncognito(true)
         resetNetwork()
-        await assertIncognitoDenied { _ = try await relay.push(text: "无痕正文", pairCode: "123456") }
-        await assertIncognitoDenied { _ = try await relay.pullLatest(pairCode: "123456") }
+        await assertIncognitoDenied { _ = try await relay.push(text: "无痕正文", channelSecret: relaySecret) }
+        await assertIncognitoDenied { _ = try await relay.pullLatest(channelSecret: relaySecret) }
         PrivacyGate.clearAudit()
-        let blocked = relay.subscribeRealtimeStream(pairCode: "123456") { _ in XCTFail("无痕不可收到接力回调") }
+        let blocked = relay.subscribeRealtimeStream(channelSecret: relaySecret) { _ in XCTFail("无痕不可收到接力回调") }
         let exited = expectation(description: "无痕 SSE 立即退出")
         let waiter = Task { await blocked.value; exited.fulfill() }
         await waitFor([exited], timeout: 2)

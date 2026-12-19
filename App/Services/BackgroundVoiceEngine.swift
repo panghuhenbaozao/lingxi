@@ -21,11 +21,13 @@ final class BackgroundVoiceEngine: ObservableObject {
         private let lock = NSLock()
         private var request: SFSpeechAudioBufferRecognitionRequest?
         private var active: Bool = false
+        private var generation: Int = 0
 
-        func begin(with req: SFSpeechAudioBufferRecognitionRequest) {
+        func begin(with req: SFSpeechAudioBufferRecognitionRequest, generation: Int) {
             lock.lock()
             request = req
             active = true
+            self.generation = generation
             lock.unlock()
         }
 
@@ -34,18 +36,21 @@ final class BackgroundVoiceEngine: ObservableObject {
             let prev = request
             request = nil
             active = false
+            generation = 0
             lock.unlock()
             return prev
         }
 
-        func appendIfActive(_ buffer: AVAudioPCMBuffer) -> Bool {
+        /// 把音频帧送入当前识别请求，并返回该请求绑定的采集 generation（0 表示当前未采集）。
+        func appendIfActive(_ buffer: AVAudioPCMBuffer) -> Int {
             lock.lock()
             let isOn = active
             let req = request
+            let gen = generation
             lock.unlock()
-            guard isOn, let req else { return false }
+            guard isOn, let req else { return 0 }
             req.append(buffer)
-            return true
+            return gen
         }
     }
 
@@ -57,6 +62,10 @@ final class BackgroundVoiceEngine: ObservableObject {
     private let captureSink = CaptureSink()
     private let aiClient = AIClient(timeout: 25)
     private var recognitionTask: SFSpeechRecognitionTask?
+    /// 当前后台采集会话的 generation（每次 start/stop 递增）；recognitionTask / 翻译回调均绑定此值。
+    private var captureGeneration = 0
+    /// 翻译流 token：每次开始新翻译或停止会话时递增，迟到的旧翻译 chunk 不得写入新会话状态。
+    private var translationToken = 0
     private var translateDebounceTask: Task<Void, Never>?
     private var translateStreamTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?
@@ -68,6 +77,13 @@ final class BackgroundVoiceEngine: ObservableObject {
     private var activeMode: VoiceTranslateMode = .zhToEn
     private var lastTranslatedSnapshot: String = ""
     private var lastHandledRequestID: String = ""
+    /// 当前正在收音的宿主会话 sessionID（0 = 未收音或旧版未绑定会话的调用方）。
+    /// 键盘扩展进程重启后 generation 可能从 1 重新开始，因此这里只做等值匹配（旧会话的 stop 不能停新会话），
+    /// 不做跨进程的大小比较；新 `.start` 始终以最新命令为准。
+    private var activeHostSessionID = 0
+    /// 最近一次已停止/已取消的宿主会话（sessionID + 命令创建时间）：若该会话的 start 因乱序晚到，
+    /// 时间戳不晚于 stop 的 start 一律只回执不录音，避免已取消会话在后台“复活”持续收音。
+    private var lastStoppedHostSession: (sessionID: Int, timestamp: TimeInterval)?
     private var lastStateBroadcastTime: CFTimeInterval = 0
     private var lastActivityTime: Date = Date()
     private var tapInstalled = false
@@ -200,10 +216,13 @@ final class BackgroundVoiceEngine: ObservableObject {
         let sink = self.captureSink
         // 传入 format: nil 自动跟随硬件采样率（蓝牙/听筒切换永不崩溃）
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            guard sink.appendIfActive(buffer) else { return }
+            let frameGeneration = sink.appendIfActive(buffer)
+            guard frameGeneration > 0 else { return }
             let lvl = Self.computeLevel(buffer)
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording else { return }
+                guard let self,
+                      self.isRecording,
+                      VoiceCaptureGeneration.isCurrent(frameGeneration, current: self.captureGeneration) else { return }
                 self.liveState.audioLevel = lvl
                 self.broadcastState(force: false)
             }
@@ -313,38 +332,112 @@ final class BackgroundVoiceEngine: ObservableObject {
             return
         }
         lastHandledRequestID = cmd.requestID
-        liveState.lastCommandID = cmd.requestID
         lastActivityTime = Date()
         let mode = VoiceTranslateMode(rawValue: cmd.modeRaw) ?? activeMode
         switch cmd.action {
         case .ping:
+            liveState.lastCommandID = cmd.requestID
             liveState.engineWarm = isWarm && audioEngine.isRunning
             broadcastState(force: true)
         case .start:
-            startCapture(mode: mode)
+            if VoiceCaptureGeneration.isLateStart(
+                sessionID: cmd.sessionID,
+                timestamp: cmd.timestamp,
+                stoppedSessionID: lastStoppedHostSession?.sessionID,
+                stoppedTimestamp: lastStoppedHostSession?.timestamp
+            ) {
+                // 已取消/已停止会话的 start 乱序晚到：只回执，不启动录音。
+                liveState.lastCommandID = cmd.requestID
+                broadcastState(force: true)
+                return
+            }
+            startCapture(mode: mode, sessionID: cmd.sessionID, requestID: cmd.requestID)
         case .stop:
-            stopCapture(runFinalTranslate: true)
+            if VoiceCaptureGeneration.isStaleStop(sessionID: cmd.sessionID, activeSessionID: activeHostSessionID) {
+                // 旧会话的 stop 迟到：只回执，不能停止新会话正在进行的收音。
+                liveState.lastCommandID = cmd.requestID
+                broadcastState(force: true)
+                return
+            }
+            if cmd.sessionID > 0 {
+                recordStoppedHostSession(sessionID: cmd.sessionID, timestamp: cmd.timestamp)
+            }
+            stopCapture(runFinalTranslate: true, command: cmd)
         case .clear:
-            stopCapture(runFinalTranslate: false)
+            // 先清空文本与翻译状态，再停采集：stopCapture 内部会广播一次状态，
+            // 不能在该中间广播里把上一会话的 transcript / translatedText 再发布出去。
             liveState.transcript = ""
             liveState.translatedText = ""
             liveState.errorText = nil
+            liveState.isTranslating = false
+            stopCapture(runFinalTranslate: false)
             liveState.statusText = "已清空"
+            if cmd.sessionID > 0 {
+                liveState.sessionID = cmd.sessionID
+            }
+            liveState.lastCommandID = cmd.requestID
             broadcastState(force: true)
         }
     }
 
+    /// 记录已停止的宿主会话；同 sessionID 多次停止时保留最大的命令时间戳。
+    private func recordStoppedHostSession(sessionID: Int, timestamp: TimeInterval) {
+        guard sessionID > 0 else { return }
+        if let prev = lastStoppedHostSession, prev.sessionID == sessionID {
+            lastStoppedHostSession = (sessionID, max(prev.timestamp, timestamp))
+        } else {
+            lastStoppedHostSession = (sessionID, timestamp)
+        }
+    }
+
     /// 键盘发来 `.start`：绝不在后台重启 `AVAudioEngine`，直接向已在运行的常驻引擎挂载识别请求！
-    private func startCapture(mode: VoiceTranslateMode) {
+    private func startCapture(mode: VoiceTranslateMode, sessionID: Int, requestID: String) {
         activeMode = mode
-        stopCapture(runFinalTranslate: false)
+        haltActiveCapture()
         lastTranslatedSnapshot = ""
+        activeHostSessionID = sessionID
+
+        // 新会话：在发布 lastCommandID 之前先清空上一会话的 transcript / translatedText / 状态，
+        // 确保键盘不会通过回执或轮询读到旧会话残留文本。
+        liveState.transcript = ""
+        liveState.translatedText = ""
+        liveState.errorText = nil
+        liveState.isTranslating = false
+        liveState.isRecording = false
+        liveState.audioLevel = 0
+        liveState.modeRaw = mode.rawValue
+        liveState.sessionID = sessionID
 
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: mode.sourceLocaleID)),
               recognizer.isAvailable else {
+            liveState.lastCommandID = requestID
             liveState.errorText = "当前设备暂不支持「\(mode.sourceLanguageLabel)」语音识别"
+            activeHostSessionID = 0
             broadcastState(force: true)
             return
+        }
+
+        // 端侧隐私策略：支持离线模型时强制 on-device；隐私护盾开启且无离线模型时 fail closed，
+        // 不启动/不创建 SFSpeech 请求，绝不把音频发送给 Apple 在线识别。
+        let speechDecision = SpeechRecognitionPrivacyPolicy.decision(
+            supportsOnDeviceRecognition: recognizer.supportsOnDeviceRecognition,
+            privacyShieldEnabled: AIConfig.load().privacyShieldEnabled
+        )
+        let requiresOnDeviceRecognition: Bool
+        switch speechDecision {
+        case .blocked(let reason):
+            isRecording = false
+            liveState.isRecording = false
+            liveState.isTranslating = false
+            liveState.audioLevel = 0
+            liveState.errorText = reason
+            liveState.statusText = "🛡️ 语音识别已停止（隐私护盾）"
+            liveState.lastCommandID = requestID
+            activeHostSessionID = 0
+            broadcastState(force: true)
+            return
+        case .allowed(let onDevice):
+            requiresOnDeviceRecognition = onDevice
         }
 
         if !audioEngine.isRunning {
@@ -354,7 +447,9 @@ final class BackgroundVoiceEngine: ObservableObject {
                 isWarm = false
                 liveState.engineWarm = false
                 liveState.isRecording = false
+                liveState.lastCommandID = requestID
                 liveState.errorText = "后台音频引擎已休眠，请点下方重新激活一次"
+                activeHostSessionID = 0
                 broadcastState(force: true)
                 return
             }
@@ -365,26 +460,32 @@ final class BackgroundVoiceEngine: ObservableObject {
         if #available(iOS 16.0, *) {
             req.addsPunctuation = true
         }
-        captureSink.begin(with: req)
+        req.requiresOnDeviceRecognition = requiresOnDeviceRecognition
+        let generation = VoiceCaptureGeneration.next(captureGeneration)
+        captureGeneration = generation
+        captureSink.begin(with: req, generation: generation)
 
         isRecording = true
         liveState.engineWarm = true
         liveState.isRecording = true
         liveState.isTranslating = false
-        liveState.modeRaw = mode.rawValue
-        liveState.transcript = ""
-        liveState.translatedText = ""
         liveState.errorText = nil
-        liveState.statusText = "🎙️ 正在听「\(mode.sourceLanguageLabel)」…"
+        liveState.statusText = requiresOnDeviceRecognition
+            ? "🎙️ 正在听「\(mode.sourceLanguageLabel)」…"
+            : "🎙️ 正在听「\(mode.sourceLanguageLabel)」…\n\(SpeechRecognitionPrivacyPolicy.onlineFallbackDisclosure)"
+        liveState.lastCommandID = requestID
         broadcastState(force: true)
 
         recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // 会话绑定：旧任务（已被 cancel/finish 或被新会话取代）的迟到回调不能修改 liveState，
+                // 也不能再次触发 stopCapture 打断新会话的录音。
+                guard VoiceCaptureGeneration.isCurrent(generation, current: self.captureGeneration) else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
                     self.liveState.transcript = text
-                    self.scheduleLiveTranslate(for: text)
+                    self.scheduleLiveTranslate(for: text, generation: generation)
                     self.broadcastState(force: true)
                     if result.isFinal {
                         self.stopCapture(runFinalTranslate: true)
@@ -401,42 +502,87 @@ final class BackgroundVoiceEngine: ObservableObject {
         }
     }
 
-    /// 停止本次收音（保持 `AVAudioEngine` 常驻运行，确保下一次在微信里点说话依然 0ms 可用！）
-    private func stopCapture(runFinalTranslate: Bool) {
+    /// 失效当前采集会话（递增 captureGeneration 与 translationToken）并清理 sink / 识别任务 / 翻译流。
+    private func haltActiveCapture() {
+        captureGeneration = VoiceCaptureGeneration.next(captureGeneration)
+        translationToken = VoiceCaptureGeneration.next(translationToken)
+        translateDebounceTask?.cancel()
+        translateDebounceTask = nil
+        translateStreamTask?.cancel()
+        translateStreamTask = nil
         let prevReq = captureSink.end()
         prevReq?.endAudio()
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        isRecording = false
+        liveState.isRecording = false
+        liveState.isTranslating = false
+        liveState.audioLevel = 0
+        activeHostSessionID = 0
+    }
+
+    /// 停止本次收音（保持 `AVAudioEngine` 常驻运行，确保下一次在微信里点说话依然 0ms 可用！）
+    private func stopCapture(runFinalTranslate: Bool, command: VoiceIPCCommand? = nil) {
+        let finishingTask = recognitionTask
+        let prevReq = captureSink.end()
+        // 先失效本会话 generation：finish()/cancel() 之后异步送达的 final result / error 回调全部被丢弃。
+        captureGeneration = VoiceCaptureGeneration.next(captureGeneration)
+        translationToken = VoiceCaptureGeneration.next(translationToken)
+        translateDebounceTask?.cancel()
+        translateDebounceTask = nil
+        translateStreamTask?.cancel()
+        translateStreamTask = nil
+        prevReq?.endAudio()
         if runFinalTranslate {
-            recognitionTask?.finish()
+            finishingTask?.finish()
         } else {
-            recognitionTask?.cancel()
+            finishingTask?.cancel()
         }
         recognitionTask = nil
         isRecording = false
         liveState.isRecording = false
         liveState.audioLevel = 0
+        activeHostSessionID = 0
+        let snap = liveState.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let willTranslateFinal = runFinalTranslate && !snap.isEmpty
+        // 在首次广播前就标记 isTranslating，避免键盘 200ms 轮询看到 isRecording=false 且
+        // isTranslating=false 的中间态而过早停止轮询、漏掉最终译文。
+        liveState.isTranslating = willTranslateFinal
+        if let command {
+            liveState.lastCommandID = command.requestID
+            if command.sessionID > 0 {
+                liveState.sessionID = command.sessionID
+            }
+        }
         broadcastState(force: true)
 
-        let snap = liveState.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if runFinalTranslate && !snap.isEmpty {
-            runTranslationNow(for: snap)
+        if willTranslateFinal {
+            runTranslationNow(for: snap, generation: captureGeneration)
         }
     }
 
-    private func scheduleLiveTranslate(for text: String) {
+    private func scheduleLiveTranslate(for text: String, generation: Int) {
         translateDebounceTask?.cancel()
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty,
+              VoiceCaptureGeneration.isCurrent(generation, current: captureGeneration) else { return }
         translateDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 380_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.runTranslationNow(for: clean)
+            guard !Task.isCancelled, let self,
+                  VoiceCaptureGeneration.isCurrent(generation, current: self.captureGeneration) else { return }
+            self.runTranslationNow(for: clean, generation: generation)
         }
     }
 
-    private func runTranslationNow(for sourceText: String) {
+    private func runTranslationNow(for sourceText: String, generation: Int) {
+        guard VoiceCaptureGeneration.isCurrent(generation, current: captureGeneration) else { return }
         let clean = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         if clean == lastTranslatedSnapshot && !liveState.translatedText.isEmpty {
+            if liveState.isTranslating {
+                liveState.isTranslating = false
+                broadcastState(force: true)
+            }
             return
         }
         let cfg = AIConfig.load()
@@ -452,6 +598,8 @@ final class BackgroundVoiceEngine: ObservableObject {
         }
 
         translateStreamTask?.cancel()
+        translationToken = VoiceCaptureGeneration.next(translationToken)
+        let token = translationToken
         liveState.isTranslating = true
         liveState.errorText = nil
         let modeSnap = activeMode
@@ -469,11 +617,15 @@ final class BackgroundVoiceEngine: ObservableObject {
                     preferFast: true
                 ) {
                     if Task.isCancelled { return }
+                    guard self.translationToken == token,
+                          VoiceCaptureGeneration.isCurrent(generation, current: self.captureGeneration) else { return }
                     acc += chunk
                     self.liveState.translatedText = AITextSanitizer.clean(acc, streaming: true)
                     self.broadcastState(force: false)
                 }
                 if Task.isCancelled { return }
+                guard self.translationToken == token,
+                      VoiceCaptureGeneration.isCurrent(generation, current: self.captureGeneration) else { return }
                 self.liveState.translatedText = AITextSanitizer.clean(acc, streaming: false)
                 self.liveState.isTranslating = false
                 self.lastTranslatedSnapshot = clean
@@ -481,6 +633,8 @@ final class BackgroundVoiceEngine: ObservableObject {
                 self.broadcastState(force: true)
             } catch is CancellationError {
             } catch {
+                guard self.translationToken == token,
+                      VoiceCaptureGeneration.isCurrent(generation, current: self.captureGeneration) else { return }
                 self.liveState.isTranslating = false
                 self.liveState.errorText = "翻译失败：\(error.localizedDescription)"
                 self.broadcastState(force: true)
@@ -546,7 +700,7 @@ final class BackgroundVoiceEngine: ObservableObject {
             }()
             let bodyPart: Data? = raw.range(of: "\r\n\r\n").map { Data(raw[$0.upperBound...].utf8) }
 
-            // 解析单包 GET /voice/cmd?action=...&mode=...&req=... 或兼容 POST /voice/command JSON Body
+            // 解析单包 GET /voice/cmd?action=...&mode=...&req=...&sid=...&ts=... 或兼容 POST /voice/command JSON Body
             var parsedCmd: VoiceIPCCommand?
             if requestTarget.hasPrefix("/voice/cmd"),
                let comps = URLComponents(string: "http://127.0.0.1\(requestTarget)"),
@@ -554,7 +708,15 @@ final class BackgroundVoiceEngine: ObservableObject {
                let action = VoiceIPCCommand.Action(rawValue: actionRaw) {
                 let modeRaw = comps.queryItems?.first(where: { $0.name == "mode" })?.value ?? VoiceTranslateMode.zhToEn.rawValue
                 let reqID = comps.queryItems?.first(where: { $0.name == "req" })?.value ?? UUID().uuidString
-                parsedCmd = VoiceIPCCommand(action: action, modeRaw: modeRaw, requestID: reqID)
+                let sidRaw = comps.queryItems?.first(where: { $0.name == "sid" })?.value ?? ""
+                let tsRaw = comps.queryItems?.first(where: { $0.name == "ts" })?.value ?? ""
+                parsedCmd = VoiceIPCCommand(
+                    action: action,
+                    modeRaw: modeRaw,
+                    requestID: reqID,
+                    timestamp: Double(tsRaw) ?? Date().timeIntervalSince1970,
+                    sessionID: Int(sidRaw) ?? 0
+                )
             } else if firstLine.contains("POST /voice/command"),
                       let bodyPart,
                       !bodyPart.isEmpty,

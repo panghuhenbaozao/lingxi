@@ -5,7 +5,7 @@ import Foundation
 /// 三条不可动摇的架构铁律（详见 README 与 docs/adr/0001-sync-protocols.md）：
 /// 1. 键盘扩展永不发起网络请求——本协议层只允许主 App 目标成员引入；
 /// 2. 离线是默认态且永远完整可用——Local Noop 实现即产品默认行为；
-/// 3. 云同步端到端加密（E2EE）——服务端只存密文，业务代码只依赖协议，
+/// 3. 云同步内容加密（E2EE）——服务端只存密文与元数据，业务代码只依赖协议，
 ///    云实现（CloudBase/自建）只替换实现文件，业务零改动。
 ///
 /// 同步冲突策略（ADR 0001）：不用 CRDT。键值语义下用
@@ -152,7 +152,7 @@ public protocol AuthService: AnyObject {
     func signOut() async
 }
 
-/// 零知识同步服务。实现方只能拿到密文——明文永不出协议层。
+/// 内容加密同步服务。实现方只能拿到密文——明文永不出协议层（元数据仍可见）。
 public protocol SyncService: AnyObject {
     /// 增量拉取：since 为本设备已见最大 lamport 水位
     func pull(namespace: SyncNamespace, since: UInt64) async throws -> SyncPage

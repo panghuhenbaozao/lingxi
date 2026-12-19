@@ -229,9 +229,15 @@ public final class TypingHabitTracker {
     /// 记录一次打字会话或实时击键批次，并立即更新打字习惯画像。
     @discardableResult
     public func recordTypingEvent(_ event: TypingHabitEventPayload, isSecureField: Bool = false) -> UserTypingHabitProfile {
+        let settings = LingxiSettings.load()
         guard PrivacyGate.enforce(
             .recordTypingHabit,
-            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)
+            in: PrivacyContext(
+                isFullAccess: true,
+                isIncognito: settings.incognitoModeEnabled,
+                isSecureField: isSecureField,
+                isTypingStatsEnabled: settings.typingStatsEnabled
+            )
         ) else { return currentProfile() }
         queue.sync {
             var all = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.allEventsFile) ?? []
@@ -258,9 +264,16 @@ public final class TypingHabitTracker {
     /// 记录一次 AI 写作或实时翻译 API 调用习惯，并立即更新画像。
     @discardableResult
     public func recordAIUsage(_ usage: AIAPIUsagePayload, isSecureField: Bool = false) -> UserTypingHabitProfile {
+        let settings = LingxiSettings.load()
         guard PrivacyGate.enforce(
             .recordAIUsage,
-            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField, isAIConfigured: true)
+            in: PrivacyContext(
+                isFullAccess: true,
+                isIncognito: settings.incognitoModeEnabled,
+                isSecureField: isSecureField,
+                isTypingStatsEnabled: settings.typingStatsEnabled,
+                isAIConfigured: true
+            )
         ) else { return currentProfile() }
         queue.sync {
             var allAI = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.allAILogsFile) ?? []
@@ -614,6 +627,14 @@ public final class TypingHabitTracker {
 
     /// 生成供 AI 写作助手与边打边译自动注入的「用户个人打字与用词习惯画像」上下文。
     public func personalHabitSystemPromptSuffix() -> String {
+        let settings = LingxiSettings.load()
+        guard PrivacyGate.allowsTypingHabitTracking(
+            isFullAccess: true,
+            isIncognito: settings.incognitoModeEnabled,
+            isSecureField: false,
+            isTypingStatsEnabled: settings.typingStatsEnabled,
+            userLearningEnabled: settings.userLearningEnabled
+        ) else { return "" }
         let p = currentProfile()
         var parts: [String] = []
         if !p.habitTags.isEmpty {

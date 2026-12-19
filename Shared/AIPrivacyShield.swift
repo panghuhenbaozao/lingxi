@@ -62,14 +62,14 @@ enum AIPrivacyShield {
         var hasRedactions: Bool { !hits.isEmpty }
     }
 
-    private struct CompiledRule {
+    fileprivate struct CompiledRule {
         let regex: NSRegularExpression
         let tag: String
         let category: String
         let validator: ((String) -> Bool)?
     }
 
-    private static let compiledRules: [CompiledRule] = {
+    fileprivate static let compiledRules: [CompiledRule] = {
         let defs: [(pattern: String, tag: String, category: String, validator: ((String) -> Bool)?)] = [
             (#"(?:sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|lx_live_[A-Za-z0-9_\-]{12,}|lxb_live_[A-Za-z0-9_\-]{12,})"#, "SECRET", "API 密钥", nil),
             (#"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"#, "ID", "身份证号", nil),
@@ -90,7 +90,7 @@ enum AIPrivacyShield {
 
     private static let semanticChineseOrdinals = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
 
-    private static func makeToken(tag: String, index: Int, style: MaskingStyle) -> String {
+    fileprivate static func makeToken(tag: String, index: Int, style: MaskingStyle) -> String {
         guard style == .semanticAlias else {
             return "[\(tag)_\(index)]"
         }
@@ -115,67 +115,87 @@ enum AIPrivacyShield {
         }
     }
 
-    /// 对发往大模型的文本进行本地脱敏：自动识别自定义隐私词、密钥、身份证、邮箱、手机号、银行卡与 IPv4。
-    static func sanitize(_ text: String, customTerms: [String] = [], style: MaskingStyle = .placeholder) -> RedactionResult {
-        guard !text.isEmpty else {
-            return RedactionResult(sanitizedText: text, hits: [], mapping: [:])
-        }
-        var working = text
-        var originalToPlaceholder: [String: String] = [:]
-        var placeholderToOriginal: [String: String] = [:]
-        var hits: [RedactionHit] = []
-        var counters: [String: Int] = [:]
+    /// 单次请求共享的脱敏会话：对话 turns、system prompt 与个人上下文共用同一套占位符/替身映射，
+    /// 避免多段文本各自从 1 编号导致的占位符冲突，并保证同一原文在整份出网载荷中映射一致。
+    struct RedactionSession {
+        private let cleanedTerms: [String]
+        private let style: MaskingStyle
+        private var originalToPlaceholder: [String: String] = [:]
+        private var placeholderToOriginal: [String: String] = [:]
+        private var counters: [String: Int] = [:]
+        private(set) var hits: [RedactionHit] = []
 
-        func tokenFor(original: String, tag: String, category: String) -> String {
+        init(customTerms: [String] = [], style: MaskingStyle = .placeholder) {
+            self.style = style
+            self.cleanedTerms = Array(
+                Set(customTerms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.count >= 2 })
+            ).sorted { $0.count > $1.count }
+        }
+
+        var mapping: [String: String] { placeholderToOriginal }
+
+        private mutating func token(for original: String, tag: String, category: String) -> String {
             if let existing = originalToPlaceholder[original] {
                 return existing
             }
             let next = (counters[tag] ?? 0) + 1
             counters[tag] = next
-            let placeholder = makeToken(tag: tag, index: next, style: style)
+            let placeholder = AIPrivacyShield.makeToken(tag: tag, index: next, style: style)
             originalToPlaceholder[original] = placeholder
             placeholderToOriginal[placeholder] = original
             hits.append(RedactionHit(placeholder: placeholder, original: original, category: category))
             return placeholder
         }
 
-        // 1. 用户自定义隐私词（按长度降序，避免短词破坏长词）
-        let cleanedTerms = Array(
-            Set(customTerms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.count >= 2 })
-        ).sorted { $0.count > $1.count }
-        for term in cleanedTerms {
-            if working.contains(term) {
-                let ph = tokenFor(original: term, tag: "PRIV", category: "自定义隐私词")
-                working = working.replacingOccurrences(of: term, with: ph)
-            }
-        }
+        /// 对一段文本脱敏；编号与映射在本会话内跨段延续。
+        mutating func sanitize(_ text: String) -> String {
+            guard !text.isEmpty else { return text }
+            var working = text
 
-        // 2. 正则规则扫描（先扫描高特征长串，避免被手机号等短规则误切）
-        for rule in Self.compiledRules {
-            let regex = rule.regex
-            let ns = working as NSString
-            let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
-            guard !matches.isEmpty else { continue }
-            var rebuilt = ""
-            var cursor = 0
-            for m in matches {
-                let r = m.range
-                guard r.location >= cursor else { continue }
-                let segment = ns.substring(with: r)
-                // 避免重复替换已经生成的占位符或语义替身
-                if (segment.hasPrefix("[") && segment.hasSuffix("]")) || placeholderToOriginal[segment] != nil { continue }
-                if let validator = rule.validator, !validator(segment) { continue }
-                rebuilt += ns.substring(with: NSRange(location: cursor, length: r.location - cursor))
-                rebuilt += tokenFor(original: segment, tag: rule.tag, category: rule.category)
-                cursor = r.location + r.length
+            // 1. 用户自定义隐私词（按长度降序，避免短词破坏长词）
+            for term in cleanedTerms {
+                if working.contains(term) {
+                    let ph = token(for: term, tag: "PRIV", category: "自定义隐私词")
+                    working = working.replacingOccurrences(of: term, with: ph)
+                }
             }
-            if cursor > 0 {
-                rebuilt += ns.substring(from: cursor)
-                working = rebuilt
-            }
-        }
 
-        return RedactionResult(sanitizedText: working, hits: hits, mapping: placeholderToOriginal)
+            // 2. 正则规则扫描（先扫描高特征长串，避免被手机号等短规则误切）
+            for rule in AIPrivacyShield.compiledRules {
+                let regex = rule.regex
+                let ns = working as NSString
+                let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+                guard !matches.isEmpty else { continue }
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    let r = m.range
+                    guard r.location >= cursor else { continue }
+                    let segment = ns.substring(with: r)
+                    // 避免重复替换已经生成的占位符或语义替身
+                    if (segment.hasPrefix("[") && segment.hasSuffix("]")) || placeholderToOriginal[segment] != nil { continue }
+                    if let validator = rule.validator, !validator(segment) { continue }
+                    rebuilt += ns.substring(with: NSRange(location: cursor, length: r.location - cursor))
+                    rebuilt += token(for: segment, tag: rule.tag, category: rule.category)
+                    cursor = r.location + r.length
+                }
+                if cursor > 0 {
+                    rebuilt += ns.substring(from: cursor)
+                    working = rebuilt
+                }
+            }
+            return working
+        }
+    }
+
+    /// 对发往大模型的文本进行本地脱敏：自动识别自定义隐私词、密钥、身份证、邮箱、手机号、银行卡与 IPv4。
+    static func sanitize(_ text: String, customTerms: [String] = [], style: MaskingStyle = .placeholder) -> RedactionResult {
+        guard !text.isEmpty else {
+            return RedactionResult(sanitizedText: text, hits: [], mapping: [:])
+        }
+        var session = RedactionSession(customTerms: customTerms, style: style)
+        let sanitized = session.sanitize(text)
+        return RedactionResult(sanitizedText: sanitized, hits: session.hits, mapping: session.mapping)
     }
 
     /// 批量脱敏多轮对话（保持跨轮次一致的占位符/语义替身编号，便于上下文连续指代）。
@@ -185,32 +205,45 @@ enum AIPrivacyShield {
         style: MaskingStyle = .placeholder
     ) -> (turns: [AIChatTurn], mapping: [String: String], hits: [RedactionHit]) {
         guard !turns.isEmpty else { return (turns, [:], []) }
-        let sentinel = "\u{241E}\u{241F}" // 极低碰撞率多轮合并分隔符
-        let combined = turns.map(\.content).joined(separator: sentinel)
-        let res = sanitize(combined, customTerms: customTerms, style: style)
-        guard res.hasRedactions else { return (turns, [:], []) }
-        let parts = res.sanitizedText.components(separatedBy: sentinel)
-        guard parts.count == turns.count else {
-            // 兜底：逐条独立脱敏并合并映射
-            var mergedMap: [String: String] = [:]
-            var mergedHits: [RedactionHit] = []
-            let mappedTurns = turns.map { t -> AIChatTurn in
-                var copy = t
-                let r = sanitize(t.content, customTerms: customTerms, style: style)
-                copy.content = r.sanitizedText
-                for (k, v) in r.mapping { mergedMap[k] = v }
-                mergedHits.append(contentsOf: r.hits)
-                return copy
-            }
-            return (mappedTurns, mergedMap, mergedHits)
+        var session = RedactionSession(customTerms: customTerms, style: style)
+        let mapped = sanitizeTurns(turns, session: &session)
+        guard !session.hits.isEmpty else { return (turns, [:], []) }
+        return (mapped, session.mapping, session.hits)
+    }
+
+    /// 用共享会话脱敏多轮对话，供完整出网载荷（turns + system prompt）复用同一套映射。
+    static func sanitizeTurns(_ turns: [AIChatTurn], session: inout RedactionSession) -> [AIChatTurn] {
+        turns.map { turn in
+            var copy = turn
+            copy.content = session.sanitize(turn.content)
+            return copy
         }
-        var outTurns: [AIChatTurn] = []
-        for (idx, t) in turns.enumerated() {
-            var copy = t
-            copy.content = parts[idx]
-            outTurns.append(copy)
-        }
-        return (outTurns, res.mapping, res.hits)
+    }
+
+    struct PayloadRedaction {
+        let turns: [AIChatTurn]
+        let systemPrompt: String
+        let mapping: [String: String]
+        let hits: [RedactionHit]
+    }
+
+    /// 完整出网文本载荷脱敏：turns 与 system prompt（含人设、知识卡、习惯、记忆、位置等个人上下文）
+    /// 在同一会话内统一替换，确保占位符编号不冲突、同一原文映射一致、模型回显可整体还原。
+    static func sanitizePayload(
+        turns: [AIChatTurn],
+        systemPrompt: String,
+        customTerms: [String] = [],
+        style: MaskingStyle = .placeholder
+    ) -> PayloadRedaction {
+        var session = RedactionSession(customTerms: customTerms, style: style)
+        let mappedTurns = sanitizeTurns(turns, session: &session)
+        let mappedSystem = session.sanitize(systemPrompt)
+        return PayloadRedaction(
+            turns: mappedTurns,
+            systemPrompt: mappedSystem,
+            mapping: session.mapping,
+            hits: session.hits
+        )
     }
 
     /// 将大模型返回文本中的占位符或语义替身还原为本地原始敏感值。
@@ -284,7 +317,7 @@ enum AIPrivacyShield {
         }
     }
 
-    private static func passesLuhn(_ digits: String) -> Bool {
+    fileprivate static func passesLuhn(_ digits: String) -> Bool {
         var sum = 0
         var shouldDouble = false
         for ch in digits.reversed() {

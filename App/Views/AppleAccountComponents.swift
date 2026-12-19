@@ -236,7 +236,7 @@ struct AppleStyleSignInSheet: View {
                             .font(.title2.weight(.bold))
                             .foregroundStyle(Color(Design.Palette.ink))
 
-                        Text("国内直连，无需代理。\n词库、外观和打字习惯端到端加密同步，服务器看不到内容。")
+                        Text("国内直连，无需代理。\n配置同步主密钥后，词库、外观和设置可加密同步：服务器看不到同步内容，但仍可见数据类别、时间等同步元数据。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -558,7 +558,7 @@ struct AppleStyleSignInSheet: View {
         defer { isWorking = false }
         do {
             let callbackURL = try await passkeyCoordinator.startPasskeyFlow(url: authURL)
-            workingStatus = "验证成功，正在同步 10 类加密数据…"
+            workingStatus = "验证成功，正在同步加密数据…"
             try await appState.completeApplePasskeySignIn(callbackURL: callbackURL)
             dismiss()
         } catch {

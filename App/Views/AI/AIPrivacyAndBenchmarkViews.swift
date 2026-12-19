@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 端侧 AI 隐私脱敏护盾管理页（全链路生效于 App 与键盘扩展 + 交互式实时脱敏试测沙盒）
+/// 端侧 AI 文字脱敏护盾管理页（文字载荷生效于 App 与键盘扩展 + 交互式实时脱敏试测沙盒）
 struct AIPrivacyShieldView: View {
     @EnvironmentObject private var appState: AppState
     @State private var newTerm = ""
@@ -36,10 +36,10 @@ struct AIPrivacyShieldView: View {
                         size: 42
                     )
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(appState.aiConfig.privacyShieldEnabled ? "隐私脱敏护盾 2.0 运行中" : "端侧 AI 隐私脱敏护盾 2.0")
+                        Text(appState.aiConfig.privacyShieldEnabled ? "文字脱敏护盾 2.0 运行中" : "端侧 AI 文字脱敏护盾 2.0")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(Design.Palette.ink))
-                        Text("发往任何外部 AI 接口前在本机自动替换为替身或占位符，敏感原文绝不离开设备。")
+                        Text("护盾默认关闭。开启后，发往外部 AI 的文字提示词、系统提示词与可注入的个人上下文会在本机先替换为替身或占位符；图片像素与原始音频无法本地脱敏，发送前需逐次确认，服务商仍会收到完整请求。")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                             .fixedSize(horizontal: false, vertical: true)
@@ -50,7 +50,7 @@ struct AIPrivacyShieldView: View {
                 Toggle(isOn: $appState.aiConfig.privacyShieldEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("开启 AI 发送前自动脱敏")
-                        Text("同时保护 App 工作台与键盘扩展内的全部 AI 请求")
+                        Text("覆盖 App 工作台与键盘扩展内的文字 AI 请求；图片像素、原始音频不在脱敏范围内，需显式确认或改用本机 OCR")
                             .font(.caption)
                             .foregroundStyle(Color(Design.Palette.stone))
                     }
@@ -171,7 +171,7 @@ struct AIPrivacyShieldView: View {
 
             Section {
                 if recentOutbound.isEmpty {
-                    Text("本次会话尚无 AI 外发记录。任何主动发起的 AI 请求都会先脱敏，并在这里透明记录出网摘要。")
+                    Text("本次会话尚无 AI 外发记录。开启护盾时文字会先脱敏；关闭护盾或发送图片/音频时会在下方标明未脱敏范围，并透明记录出网摘要。")
                         .font(.caption)
                         .foregroundStyle(Color(Design.Palette.stone))
                 } else {
@@ -183,12 +183,25 @@ struct AIPrivacyShieldView: View {
                                     .foregroundStyle(Color(Design.Palette.ink))
                                 Spacer()
                                 LXTag(
-                                    text: entry.redactedCount > 0 ? "拦截 \(entry.redactedCount) 处" : "无敏感项",
+                                    text: entry.redactedCount > 0 ? "拦截 \(entry.redactedCount) 处" : (entry.textRedacted ? "无敏感项" : "护盾未开启"),
                                     tint: entry.redactedCount > 0 ? Color(Design.Palette.success) : Color(Design.Palette.stone),
                                     filled: entry.redactedCount > 0
                                 )
                             }
-                            Text(entry.sanitizedPreview)
+                            if entry.imageUnredacted || entry.audioUnredacted || entry.personalContextIncluded {
+                                LXFlowLayout(spacing: 6, lineSpacing: 4) {
+                                    if entry.imageUnredacted {
+                                        LXTag(text: "图片像素未脱敏", tint: Color(Design.Palette.warning), filled: true)
+                                    }
+                                    if entry.audioUnredacted {
+                                        LXTag(text: "原始音频未脱敏", tint: Color(Design.Palette.warning), filled: true)
+                                    }
+                                    if entry.personalContextIncluded {
+                                        LXTag(text: entry.textRedacted ? "个人上下文已随文字脱敏" : "含个人上下文", tint: Color(Design.Palette.slate))
+                                    }
+                                }
+                            }
+                            Text(entry.sanitizedPreview.isEmpty ? "（无文本预览）" : entry.sanitizedPreview)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(Color(Design.Palette.stone))
                                 .lineLimit(2)

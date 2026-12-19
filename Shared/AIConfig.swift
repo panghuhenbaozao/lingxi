@@ -789,12 +789,25 @@ enum AIRecentHistoryStore {
     }
 
     /// 显式写入最近历史。返回值表示磁盘是否真的写入成功：
-    /// 隐私门拒绝（如无痕模式）或原文过短返回 false，调用方据此避免谎报成功。
+    /// 隐私门拒绝（如无痕模式/密码框）或原文过短返回 false，调用方据此避免谎报成功。
     @discardableResult
-    static func record(title: String, output: String, prompt: String = "") -> Bool {
+    static func record(
+        title: String,
+        output: String,
+        prompt: String = "",
+        isSecureField: Bool = false,
+        settings: LingxiSettings? = nil
+    ) -> Bool {
+        let resolvedSettings = settings ?? LingxiSettings.load()
         guard PrivacyGate.enforce(
             .recordAIHistory,
-            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+            in: PrivacyContext(
+                isFullAccess: true,
+                isIncognito: resolvedSettings.incognitoModeEnabled,
+                isSecureField: isSecureField,
+                isTypingStatsEnabled: resolvedSettings.typingStatsEnabled,
+                isAIConfigured: true
+            )
         ) else { return false }
         let clean = output.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clean.count >= 2 else { return false }

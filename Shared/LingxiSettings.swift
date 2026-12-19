@@ -338,7 +338,10 @@ struct LingxiSettings: Codable, Equatable {
     var selectionMagicEnabled: Bool = true
     var autoFuzzyPromptEnabled: Bool = true
     var geoLocationBoostEnabled: Bool = true
-    var aiGeoContextEnabled: Bool = true
+    /// 是否把城市/区县、附近地标词与当前时段附加到 AI 请求（默认关闭，首次开启需用户明确确认）
+    var aiGeoContextEnabled: Bool = false
+    /// P0-5 一次性迁移标记：旧版默认开启 aiGeoContextEnabled，升级后首次解码强制关闭；新安装直接视为已迁移
+    var aiGeoContextDefaultOffMigrated: Bool = true
     var autoDeleteUploadedScreenshot: Bool = true
     /// 截屏后默认仅在顶栏弹出不打扰胶囊提示（绝不强抢键盘或私自弹删图框），用户可手动开启全自动识屏
     var autoAnalyzeNewScreenshot: Bool = false
@@ -435,7 +438,7 @@ struct LingxiSettings: Codable, Equatable {
         case typingStatsClearedBefore, aiUsageClearedBefore
         case translateTargetLang, translateFormalTone, stylishFontID
         case toolbarLayout, showComposingStrip, candidateBarHeight, candidateFontSize
-        case selectionMagicEnabled, autoFuzzyPromptEnabled, geoLocationBoostEnabled, aiGeoContextEnabled, autoDeleteUploadedScreenshot, autoAnalyzeNewScreenshot, customSwipeUpMap, customSwipeDownMap, activeLayoutPackID, incognitoModeEnabled
+        case selectionMagicEnabled, autoFuzzyPromptEnabled, geoLocationBoostEnabled, aiGeoContextEnabled, aiGeoContextDefaultOffMigrated, autoDeleteUploadedScreenshot, autoAnalyzeNewScreenshot, customSwipeUpMap, customSwipeDownMap, activeLayoutPackID, incognitoModeEnabled
         case draftRecoveryEnabled, autoExpireOTPEnabled, elderCareModeEnabled, speakSelectedCandidateEnabled, elderCareSnapshot
         case aiAutopilotMode
     }
@@ -517,7 +520,15 @@ struct LingxiSettings: Codable, Equatable {
         selectionMagicEnabled = try c.decodeIfPresent(Bool.self, forKey: .selectionMagicEnabled) ?? d.selectionMagicEnabled
         autoFuzzyPromptEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFuzzyPromptEnabled) ?? d.autoFuzzyPromptEnabled
         geoLocationBoostEnabled = try c.decodeIfPresent(Bool.self, forKey: .geoLocationBoostEnabled) ?? d.geoLocationBoostEnabled
-        aiGeoContextEnabled = try c.decodeIfPresent(Bool.self, forKey: .aiGeoContextEnabled) ?? d.aiGeoContextEnabled
+        // P0-5 一次性迁移：旧版默认开启 AI 位置上下文，但界面宣称「只存本机不上传」。
+        // 缺少迁移标记（或标记为 false）的旧配置一律强制关闭并打上标记；标记为 true 后按用户后续显式选择正常读写。
+        let geoDefaultOffMigrated = try c.decodeIfPresent(Bool.self, forKey: .aiGeoContextDefaultOffMigrated) ?? false
+        if geoDefaultOffMigrated {
+            aiGeoContextEnabled = try c.decodeIfPresent(Bool.self, forKey: .aiGeoContextEnabled) ?? d.aiGeoContextEnabled
+        } else {
+            aiGeoContextEnabled = false
+        }
+        aiGeoContextDefaultOffMigrated = true
         autoDeleteUploadedScreenshot = try c.decodeIfPresent(Bool.self, forKey: .autoDeleteUploadedScreenshot) ?? d.autoDeleteUploadedScreenshot
         autoAnalyzeNewScreenshot = try c.decodeIfPresent(Bool.self, forKey: .autoAnalyzeNewScreenshot) ?? d.autoAnalyzeNewScreenshot
         customSwipeUpMap = try c.decodeIfPresent([String: String].self, forKey: .customSwipeUpMap) ?? d.customSwipeUpMap

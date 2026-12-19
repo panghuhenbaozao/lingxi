@@ -138,34 +138,23 @@ final class AIClient {
                 }
                 let cleanedTurns = turns.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 let totalInputChars = cleanedTurns.reduce(0) { $0 + $1.content.count }
+                let isIncognito = LingxiSettings.load().incognitoModeEnabled
 
-                // 端侧 AI 隐私脱敏护盾：开启后发往外部模型前自动脱敏，收到流式回传后在本地无感还原
-                let shieldedTurns: [AIChatTurn]
-                let shieldMapping: [String: String]
-                let shieldCategories: [String]
-                if config.privacyShieldEnabled {
-                    let shielded = AIPrivacyShield.sanitizeTurns(
-                        cleanedTurns,
-                        customTerms: config.privacyCustomTerms,
-                        style: config.privacyMaskingStyle
-                    )
-                    shieldedTurns = shielded.turns
-                    shieldMapping = shielded.mapping
-                    shieldCategories = shielded.hits.map(\.category)
-                } else {
-                    shieldedTurns = cleanedTurns
-                    shieldMapping = [:]
-                    shieldCategories = []
-                }
-                let fallbackPrompt = shieldedTurns.last?.content ?? ""
-                OutboundPrivacyAuditTrail.record(
-                    endpointURL: config.activeBaseURL,
-                    featureTag: featureTag,
-                    shieldEnabled: config.privacyShieldEnabled,
-                    redactedCategories: shieldCategories,
-                    sanitizedText: fallbackPrompt,
-                    isIncognito: LingxiSettings.load().incognitoModeEnabled
+                // 先合并系统提示（人设/知识卡/习惯/记忆/Obsidian/位置；无痕模式自动不注入），
+                // 再对完整出网文本载荷统一脱敏：turns 与 system prompt 共享同一套占位符映射，避免冲突。
+                let prepared = Self.prepareTextPayload(
+                    turns: cleanedTurns,
+                    systemInstruction: systemInstruction,
+                    config: config,
+                    allowMarkdown: allowMarkdown,
+                    includePersonalContext: includePersonalContext
                 )
+                let shieldedTurns = prepared.turns
+                let shieldedSystemBase = prepared.systemPrompt
+                let shieldMapping = prepared.mapping
+                let shieldCategories = prepared.hits.map(\.category)
+                let personalContextIncluded = prepared.personalContextIncluded
+                let fallbackPrompt = shieldedTurns.last?.content ?? ""
                 let shouldRestore = config.privacyShieldEnabled && config.privacyAutoRestore && !shieldMapping.isEmpty
                 var answerRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shouldRestore ? shieldMapping : [:])
                 var thoughtRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shouldRestore ? shieldMapping : [:])
@@ -241,8 +230,29 @@ final class AIClient {
                     onRoute?(AIRouteReport(serviceID: cfg.activeProfileID, serviceName: cfg.activeServiceName, model: model, notice: notice))
                 }
 
+                var auditedEndpointKeys = Set<String>()
+                func recordOutboundAudit(for cfg: AIConfig) {
+                    let endpointKey = "\(cfg.provider.rawValue)|\(cfg.activeBaseURL)"
+                    guard auditedEndpointKeys.insert(endpointKey).inserted else { return }
+                    OutboundPrivacyAuditTrail.record(
+                        endpointURL: cfg.activeBaseURL,
+                        featureTag: featureTag,
+                        shieldEnabled: config.privacyShieldEnabled,
+                        redactedCategories: shieldCategories,
+                        sanitizedText: fallbackPrompt,
+                        isIncognito: isIncognito,
+                        customTerms: config.privacyCustomTerms,
+                        payloadScope: .text,
+                        textRedacted: config.privacyShieldEnabled,
+                        imageUnredacted: false,
+                        audioUnredacted: false,
+                        personalContextIncluded: personalContextIncluded
+                    )
+                }
+
                 /// 同一服务的 Key 依次尝试：还没输出正文、且是 Key 本身的问题时才换下一个
                 func dispatchWithKeys(cfg: AIConfig, model: String, sysPrompt: String) async throws {
+                    recordOutboundAudit(for: cfg)
                     let keys = AIKeyRotation.orderedKeys(for: cfg, featureTag: featureTag)
                     for (index, key) in keys.enumerated() {
                         do {
@@ -262,13 +272,7 @@ final class AIClient {
                     guard !shieldedTurns.isEmpty else {
                         throw AIClientError.emptyResponse
                     }
-                    var finalSystem = Self.mergeSystem(
-                        base: systemInstruction,
-                        userPrompt: fallbackPrompt,
-                        config: config,
-                        allowMarkdown: allowMarkdown,
-                        includePersonalContext: includePersonalContext
-                    )
+                    var finalSystem = shieldedSystemBase
                     if !shieldMapping.isEmpty {
                         finalSystem += AIPrivacyShield.systemConstraint(style: config.privacyMaskingStyle, mapping: shieldMapping)
                     }
@@ -478,6 +482,8 @@ final class AIClient {
     // MARK: - 多模态截屏识图流式推理（同时兼容 Gemini inlineData 与 OpenAI Vision image_url）
 
     /// 识图请求入口：按「识图」任务分配选服务和模型。
+    /// - Parameter confirmUnredactedImage: 护盾开启时，图片像素无法在本地脱敏；默认 `false` 会 fail-closed 拒绝发送，
+    ///   调用方必须在 UI 中获得用户显式确认（并告知接收方）后传入 `true`。
     func streamVisionEvents(
         imageData: Data,
         mimeType: String = "image/jpeg",
@@ -487,6 +493,7 @@ final class AIClient {
         featureTag: String = "screenshot_vision",
         thinkingOverride: AIThinkingMode? = .off,
         routeOverride: AIRoute? = nil,
+        confirmUnredactedImage: Bool = false,
         onRoute: ((AIRouteReport) -> Void)? = nil
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         let resolution = AITaskRouter.resolve(config: config, task: .vision, preferDeep: false, override: routeOverride)
@@ -500,6 +507,7 @@ final class AIClient {
             config: routed,
             featureTag: featureTag,
             thinkingOverride: thinkingOverride,
+            confirmUnredactedImage: confirmUnredactedImage,
             onRoute: onRoute
         )
     }
@@ -512,6 +520,7 @@ final class AIClient {
         config: AIConfig,
         featureTag: String,
         thinkingOverride: AIThinkingMode?,
+        confirmUnredactedImage: Bool,
         onRoute: ((AIRouteReport) -> Void)?
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         AsyncThrowingStream { continuation in
@@ -525,32 +534,26 @@ final class AIClient {
                 let effectiveThinking = thinkingOverride ?? config.thinkingMode
                 let chosenModel = config.resolvedVisionModel()
                 let base64 = imageData.base64EncodedString()
+                let isIncognito = LingxiSettings.load().incognitoModeEnabled
 
-                // 端侧隐私脱敏护盾：多模态看图提问词同样在出网前脱敏、回流时无闪烁还原
-                var shieldMapping: [String: String] = [:]
-                let shieldedPrompt: String
-                let visionShieldCategories: [String]
-                if config.privacyShieldEnabled {
-                    let res = AIPrivacyShield.sanitize(
-                        prompt,
-                        customTerms: config.privacyCustomTerms,
-                        style: config.privacyMaskingStyle
-                    )
-                    shieldedPrompt = res.sanitizedText
-                    shieldMapping = res.mapping
-                    visionShieldCategories = res.hits.map(\.category)
-                } else {
-                    shieldedPrompt = prompt
-                    visionShieldCategories = []
+                // 护盾 fail-closed：图片像素原样 base64 外发、无法在本地脱敏/遮挡。
+                // 未获得显式确认前绝不发送，避免 UI/审计误以为像素也受护盾保护。
+                if config.privacyShieldEnabled && !confirmUnredactedImage {
+                    continuation.finish(throwing: AIPrivacyGuardError.unredactedImageNotConfirmed(provider: config.activeServiceName))
+                    return
                 }
-                OutboundPrivacyAuditTrail.record(
-                    endpointURL: config.activeBaseURL,
-                    featureTag: "vision",
-                    shieldEnabled: config.privacyShieldEnabled,
-                    redactedCategories: visionShieldCategories,
-                    sanitizedText: shieldedPrompt,
-                    isIncognito: LingxiSettings.load().incognitoModeEnabled
+
+                // 识图请求的提问词 + 合并后的系统提示（含个人上下文）在同一会话内统一脱敏。
+                let preparedVision = Self.prepareTextPayload(
+                    turns: [AIChatTurn(role: "user", content: prompt)],
+                    systemInstruction: systemInstruction,
+                    config: config
                 )
+                let shieldedPrompt = preparedVision.turns.first?.content ?? prompt
+                let shieldedSystemBase = preparedVision.systemPrompt
+                let shieldMapping = preparedVision.mapping
+                let visionShieldCategories = preparedVision.hits.map(\.category)
+                let visionPersonalContextIncluded = preparedVision.personalContextIncluded
                 let shouldRestore = config.privacyShieldEnabled && config.privacyAutoRestore && !shieldMapping.isEmpty
                 var thoughtRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shieldMapping)
                 var answerRestorer = AIPrivacyShield.StreamingRestoreBuffer(mapping: shieldMapping)
@@ -628,7 +631,28 @@ final class AIClient {
                     onRoute?(AIRouteReport(serviceID: cfg.activeProfileID, serviceName: cfg.activeServiceName, model: model, notice: notice))
                 }
 
+                var visionAuditedEndpointKeys = Set<String>()
+                func recordVisionAudit(for cfg: AIConfig) {
+                    let endpointKey = "\(cfg.provider.rawValue)|\(cfg.activeBaseURL)"
+                    guard visionAuditedEndpointKeys.insert(endpointKey).inserted else { return }
+                    OutboundPrivacyAuditTrail.record(
+                        endpointURL: cfg.activeBaseURL,
+                        featureTag: "vision",
+                        shieldEnabled: cfg.privacyShieldEnabled,
+                        redactedCategories: visionShieldCategories,
+                        sanitizedText: shieldedPrompt,
+                        isIncognito: isIncognito,
+                        customTerms: cfg.privacyCustomTerms,
+                        payloadScope: .textAndImage,
+                        textRedacted: cfg.privacyShieldEnabled,
+                        imageUnredacted: true,
+                        audioUnredacted: false,
+                        personalContextIncluded: visionPersonalContextIncluded
+                    )
+                }
+
                 func dispatchVisionWithKeys(cfg: AIConfig, model: String, sysPrompt: String) async throws {
+                    recordVisionAudit(for: cfg)
                     let keys = AIKeyRotation.orderedKeys(for: cfg, featureTag: featureTag)
                     for (index, key) in keys.enumerated() {
                         do {
@@ -645,7 +669,7 @@ final class AIClient {
                     guard config.isConfigured else {
                         throw AIClientError.missingAPIKey
                     }
-                    var finalSystem = Self.mergeSystem(base: systemInstruction, userPrompt: shieldedPrompt, config: config)
+                    var finalSystem = shieldedSystemBase
                     if !shieldMapping.isEmpty {
                         finalSystem += AIPrivacyShield.systemConstraint(style: config.privacyMaskingStyle, mapping: shieldMapping)
                     }
@@ -837,14 +861,21 @@ final class AIClient {
     // MARK: - 音频直接识别与双语转换（供键盘内 WKWebView 录音在离线语音权限未开时云端无缝兜底）
 
     /// 将键盘内录制好的 16kHz WAV 音频直接发给支持音频的模型（Gemini 原生音频理解 / OpenAI 兼容 `/audio/transcriptions`）完成转写与目标语种转换。
+    /// - Parameter confirmUnredactedAudio: 护盾开启时原始录音无法在本地脱敏，默认 `false` 会 fail-closed 拒绝发送；
+    ///   仅当用户已明确同意把原始音频发给当前服务商后才传 `true`。
     func transcribeAndTranslateAudio(
         wavData: Data,
         mode: VoiceTranslateMode,
-        config: AIConfig = AIConfig.load()
+        config: AIConfig = AIConfig.load(),
+        confirmUnredactedAudio: Bool = false
     ) async throws -> (transcript: String, translated: String) {
         let resolution = AITaskRouter.resolve(config: config, task: .speech, preferDeep: false, override: nil)
         var routed = resolution.config
         if let model = resolution.model { routed.sttModel = model }
+        // 隐私护盾 fail-closed：原始音频不可脱敏，未显式确认前不发送给任何云端服务商。
+        if routed.privacyShieldEnabled && !confirmUnredactedAudio {
+            throw AIPrivacyGuardError.unredactedAudioNotConfirmed(provider: routed.activeServiceName)
+        }
         let keys = AIKeyRotation.orderedKeys(for: routed, featureTag: "in_keyboard_voice_audio_translate")
         guard !keys.isEmpty else { throw AIClientError.missingAPIKey }
 
@@ -872,7 +903,8 @@ final class AIClient {
             systemInstruction: mode.systemPrompt,
             config: config,
             featureTag: "in_keyboard_voice_translate",
-            preferFast: true
+            preferFast: true,
+            includePersonalContext: false
         ) {
             translatedAcc += chunk
         }
@@ -907,6 +939,17 @@ final class AIClient {
                 ["inlineData": ["mimeType": "audio/wav", "data": base64Audio]],
                 ["text": prompt],
             ]
+            // 音频本身无法脱敏；系统提示也绝不附带个人上下文（人设/知识卡/习惯/记忆/Obsidian/位置）。
+            let audioSystem = AIClient.mergeSystem(
+                base: "你是精准的实时语音听写与双语翻译引擎。",
+                config: config,
+                includePersonalContext: false
+            )
+            recordAudioAudit(
+                endpointURL: base,
+                featureTag: "voice_audio_translate",
+                config: config
+            )
             var acc = ""
             var reportedUsage = AITokenUsage()
             let yieldHandler: (AIStreamChunk) -> Void = { chunk in
@@ -922,7 +965,7 @@ final class AIClient {
                     base: base,
                     prompt: prompt,
                     userPartsOverride: parts,
-                    systemInstruction: Self.mergeSystem(base: "你是精准的实时语音听写与双语翻译引擎。", config: config),
+                    systemInstruction: audioSystem,
                     model: model,
                     thinkingMode: .off,
                     includeThinkingConfig: false,
@@ -937,7 +980,7 @@ final class AIClient {
                     base: base,
                     prompt: prompt,
                     userPartsOverride: parts,
-                    systemInstruction: Self.mergeSystem(base: "你是精准的实时语音听写与双语翻译引擎。", config: config),
+                    systemInstruction: audioSystem,
                     model: model,
                     thinkingMode: .off,
                     includeThinkingConfig: false,
@@ -1007,6 +1050,7 @@ final class AIClient {
             }
             let endpoint = "\(base)/audio/transcriptions"
             guard let url = URL(string: endpoint) else { throw AIClientError.invalidEndpoint }
+            recordAudioAudit(endpointURL: base, featureTag: "voice_stt", config: config)
 
             let boundary = "LingxiAudio-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
             var body = Data()
@@ -1084,6 +1128,24 @@ final class AIClient {
     }
 
     // MARK: - Google Gemini（优先通用 streamGenerateContent SSE + 自动兼容中转站 ?key= 与降级重试）
+
+    /// 音频外发审计：记录实际接收方，并明确标注 audioUnredacted（原始音频不可脱敏）与未附带个人上下文。
+    private func recordAudioAudit(endpointURL: String, featureTag: String, config: AIConfig) {
+        OutboundPrivacyAuditTrail.record(
+            endpointURL: endpointURL,
+            featureTag: featureTag,
+            shieldEnabled: config.privacyShieldEnabled,
+            redactedCategories: [],
+            sanitizedText: "",
+            isIncognito: LingxiSettings.load().incognitoModeEnabled,
+            customTerms: config.privacyCustomTerms,
+            payloadScope: .audio,
+            textRedacted: false,
+            imageUnredacted: false,
+            audioUnredacted: true,
+            personalContextIncluded: false
+        )
+    }
 
     private func streamGeminiWithFallback(
         prompt: String,

@@ -72,6 +72,8 @@ struct ScreenshotVisionView: View {
     @State private var isAnalyzing: Bool = false
     @State private var statusBanner: String?
     @State private var statusIsError: Bool = false
+    @State private var showUnredactedVisionConfirm = false
+    @State private var unredactedProviderLabel = ""
     @State private var photoAuthStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @State private var streamTask: Task<Void, Never>?
     @State private var toast: String?
@@ -128,6 +130,24 @@ struct ScreenshotVisionView: View {
             .sheet(isPresented: $showLocalPermissions) {
                 PermissionsCenterSheet()
                     .environmentObject(appState)
+            }
+            .confirmationDialog(
+                "隐私护盾已开启：是否发送未脱敏的原图？",
+                isPresented: $showUnredactedVisionConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("发送原图（图片像素不脱敏）") {
+                    startVisionAnalysis(unredactedImageConfirmed: true)
+                }
+                Button("改用本机 OCR 文字") {
+                    startVisionAnalysis(forceOCRFallback: true)
+                }
+                Button("取消", role: .cancel) {
+                    isAnalyzing = false
+                    statusBanner = "已取消发送原图，图片未离开设备"
+                }
+            } message: {
+                Text("图片像素无法在本机脱敏或遮挡。继续发送会把完整原图（可能包含截图里的姓名、电话、地址等可见信息）交给 \(unredactedProviderLabel)。文字提示词与系统上下文仍会经过护盾脱敏。")
             }
             .onAppear {
                 handleOnAppear()
@@ -509,9 +529,14 @@ struct ScreenshotVisionView: View {
     private func handleOnAppear() {
         photoAuthStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
 
-        // 若从键盘携带待删除的已上传截屏 ID 跳回，立即触发系统删除确认
+        // 若从键盘携带待删除的已上传截屏 ID 跳回，校验通过后才触发系统删除确认（P0-5）
         if let pendingID = appState.pendingDeleteScreenshotAssetID, !pendingID.isEmpty {
             appState.pendingDeleteScreenshotAssetID = nil
+            guard DeepLinkPolicy.isValidScreenshotAssetID(pendingID) else {
+                statusIsError = true
+                statusBanner = "删除请求的参数无效，已忽略，未删除任何照片"
+                return
+            }
             currentAssetID = pendingID
             Task {
                 await deleteAssetByID(pendingID)
@@ -626,7 +651,7 @@ struct ScreenshotVisionView: View {
         }
     }
 
-    private func startVisionAnalysis() {
+    private func startVisionAnalysis(unredactedImageConfirmed: Bool = false, forceOCRFallback: Bool = false) {
         guard let img = previewImage,
               let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img) else {
             toast = "先截屏或选择一张图片"
@@ -697,9 +722,21 @@ struct ScreenshotVisionView: View {
             var lastFlush = CACurrentMediaTime()
             let supportsNativeVision = visionConfig.isConfigured
                 && ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: visionConfig.provider)
-            var needsOCRFallback = !supportsNativeVision
+            var needsOCRFallback = !supportsNativeVision || forceOCRFallback
+            // 护盾开启时绝不静默发送未脱敏图片像素：先请用户显式确认接收方，或改用本机 OCR 文字。
+            if supportsNativeVision && !forceOCRFallback && visionConfig.privacyShieldEnabled && !unredactedImageConfirmed {
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    self.isAnalyzing = false
+                    self.unredactedProviderLabel = visionConfig.outboundProviderLabel
+                    self.showUnredactedVisionConfirm = true
+                    self.statusIsError = false
+                    self.statusBanner = "隐私护盾已开启：已暂停发送原图，请确认接收方或改用本机 OCR 文字"
+                }
+                return
+            }
 
-            if supportsNativeVision {
+            if supportsNativeVision && !forceOCRFallback {
                 do {
                     for try await event in aiClient.streamVisionEvents(
                         imageData: jpeg,
@@ -707,7 +744,8 @@ struct ScreenshotVisionView: View {
                         prompt: prompt,
                         systemInstruction: sys,
                         config: cfg,
-                        featureTag: "screenshot_vision"
+                        featureTag: "screenshot_vision",
+                        confirmUnredactedImage: unredactedImageConfirmed
                     ) {
                         if Task.isCancelled { return }
                         if case .answer(let delta) = event {
@@ -737,13 +775,15 @@ struct ScreenshotVisionView: View {
                 }
             }
 
-            // 2. 纯文本模型（如 DeepSeek）或视觉接口异常时，自动回退「本机 OCR 文字 → 文本模型」
+            // 2. 纯文本模型（如 DeepSeek）、用户选择仅用本机文字或视觉接口异常时，自动回退「本机 OCR 文字 → 文本模型」
             if acc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && needsOCRFallback {
                 if ocrText.isEmpty {
                     await MainActor.run {
                         self.isAnalyzing = false
                         self.statusIsError = true
-                        self.statusBanner = "图里没有识别到文字，而当前模型（\(cfg.activeModelName)）不能直接看图；可以换成 Gemini、GPT-4o 或 Qwen-VL"
+                        self.statusBanner = forceOCRFallback
+                            ? "已选择仅用本机 OCR 文字，但图里没有识别到文字；如需直接看图请重新识别并确认发送原图"
+                            : "图里没有识别到文字，而当前模型（\(cfg.activeModelName)）不能直接看图；可以换成 Gemini、GPT-4o 或 Qwen-VL"
                     }
                     return
                 }
