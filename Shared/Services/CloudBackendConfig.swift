@@ -36,6 +36,8 @@ public struct CloudBackendConfig: Codable, Equatable {
     public var e2eeSalt: String = ""
     /// 同步主密钥来源（nil 表示尚未配置）。用于 UI 准确显示当前密钥状态与密码派生密钥的局限性。
     public var syncKeySource: String?
+    /// 当前保存的同步主密钥所属账号 userID（登出后保留独立密钥时用于校验重新登录的是同一账号）。
+    public var syncKeyOwnerUserID: String = ""
     /// true 表示当前为 iPhone 端侧离线加密账号（无需电脑服务器即可注册、设头像与本地同步，接入服务器后可随时升级云同步）
     public var isLocalOnlyAccount: Bool = false
     /// 第六部分合规铁律：分析功能默认关闭（零收集），由用户显式授权开启并与登录解耦
@@ -64,6 +66,7 @@ public struct CloudBackendConfig: Codable, Equatable {
         apiKeyPrefix = try c.decodeIfPresent(String.self, forKey: .apiKeyPrefix) ?? ""
         e2eeSalt = try c.decodeIfPresent(String.self, forKey: .e2eeSalt) ?? ""
         syncKeySource = try c.decodeIfPresent(String.self, forKey: .syncKeySource)
+        syncKeyOwnerUserID = try c.decodeIfPresent(String.self, forKey: .syncKeyOwnerUserID) ?? ""
         isLocalOnlyAccount = try c.decodeIfPresent(Bool.self, forKey: .isLocalOnlyAccount) ?? false
         habitAnalysisEnabled = try c.decodeIfPresent(Bool.self, forKey: .habitAnalysisEnabled) ?? false
         autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? true
@@ -296,15 +299,21 @@ public enum CloudCredentialStore {
     }
 
     public static func clearAll() {
+        clearSessionArtifacts(keepSyncMasterSecret: false)
+    }
+
+    /// 登出时清理会话与 API Key 等凭证；`keepSyncMasterSecret: true` 用于保留用户本机随机/导入的独立同步主密钥，
+    /// 避免重新登录同一账号后丢失唯一副本（密码派生密钥可重新派生，仍按 `false` 清理）。
+    public static func clearSessionArtifacts(keepSyncMasterSecret: Bool) {
         deleteKeychain(account: "auth_session")
         deleteKeychain(account: "customer_api_key")
-        deleteKeychain(account: "e2ee_master_secret")
         deleteKeychain(account: "pending_passkey_auth")
+        if !keepSyncMasterSecret { deleteKeychain(account: "e2ee_master_secret") }
         var secrets = loadFallback()
         secrets.session = nil
         secrets.apiKey = nil
-        secrets.e2eeMasterSecretB64 = nil
         secrets.pendingPasskeyAuth = nil
+        if !keepSyncMasterSecret { secrets.e2eeMasterSecretB64 = nil }
         persistFallbackOrCleanup(secrets)
     }
 

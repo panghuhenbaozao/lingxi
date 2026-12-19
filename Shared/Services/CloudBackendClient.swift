@@ -26,120 +26,6 @@ public enum CloudBackendError: LocalizedError, Equatable {
     }
 }
 
-/// 端侧离线加密账号库（无自建服务器或侧载安装时，直接在 iPhone 上完成加盐哈希注册与登录，永不因无后端而卡死）。
-private enum LocalAccountVault {
-    private static let fileName = "lingxi_local_accounts.json"
-
-    struct Record: Codable, Equatable {
-        var userID: String
-        var email: String
-        var username: String
-        var passwordSalt: String
-        var passwordHash: String
-        var e2eeSalt: String
-        var createdAt: Date
-    }
-
-    static func loadAll() -> [Record] {
-        AppGroup.readJSON([Record].self, from: fileName) ?? []
-    }
-
-    private static func saveAll(_ list: [Record]) {
-        _ = AppGroup.writeJSON(list, to: fileName, protected: true)
-    }
-
-    private static func hashPassword(_ password: String, salt: String) -> String {
-        let digest = SHA256.hash(data: Data((salt + "|" + password).utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func register(email: String, username: String, password: String) throws -> Record {
-        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard cleanEmail.contains("@"), cleanEmail.count >= 5 else {
-            throw CloudBackendError.badRequest("请输入有效的邮箱地址")
-        }
-        guard password.count >= 6 else {
-            throw CloudBackendError.badRequest("密码长度不能少于 6 位")
-        }
-        var all = loadAll()
-        if all.contains(where: { $0.email == cleanEmail }) {
-            throw CloudBackendError.badRequest("该邮箱已在本机注册，请直接切换「登录」")
-        }
-        let salt = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let e2ee = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let cleanName = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackName = cleanEmail.components(separatedBy: "@").first ?? "灵犀用户"
-        let rec = Record(
-            userID: "local-" + UUID().uuidString.lowercased(),
-            email: cleanEmail,
-            username: cleanName.isEmpty ? fallbackName : cleanName,
-            passwordSalt: salt,
-            passwordHash: hashPassword(password, salt: salt),
-            e2eeSalt: e2ee,
-            createdAt: Date()
-        )
-        all.append(rec)
-        saveAll(all)
-        return rec
-    }
-
-    static func mirrorServerAccount(userID: String, email: String, username: String, password: String, e2eeSalt: String) {
-        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !cleanEmail.isEmpty, !password.isEmpty else { return }
-        var all = loadAll()
-        all.removeAll { $0.email == cleanEmail }
-        let salt = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let rec = Record(
-            userID: userID,
-            email: cleanEmail,
-            username: username,
-            passwordSalt: salt,
-            passwordHash: hashPassword(password, salt: salt),
-            e2eeSalt: e2eeSalt,
-            createdAt: Date()
-        )
-        all.append(rec)
-        saveAll(all)
-    }
-
-    static func authenticate(account: String, password: String) throws -> Record {
-        let clean = account.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !clean.isEmpty, !password.isEmpty else {
-            throw CloudBackendError.badRequest("请输入邮箱和密码")
-        }
-        let all = loadAll()
-        guard let rec = all.first(where: { $0.email == clean || $0.username.lowercased() == clean }) else {
-            throw CloudBackendError.unauthorized("未连接自建云端，且本机尚未注册该账号；请点「免费注册」或「一键创建本机账号」立即登录。")
-        }
-        guard hashPassword(password, salt: rec.passwordSalt) == rec.passwordHash else {
-            throw CloudBackendError.unauthorized("密码不正确，请重新输入")
-        }
-        return rec
-    }
-
-    static func upsertQuick(username: String, email: String) -> Record {
-        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cleanName = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        var all = loadAll()
-        if let existing = all.first(where: { $0.email == cleanEmail }) {
-            return existing
-        }
-        let salt = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let e2ee = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let rec = Record(
-            userID: "local-" + UUID().uuidString.lowercased(),
-            email: cleanEmail,
-            username: cleanName.isEmpty ? "灵犀用户" : cleanName,
-            passwordSalt: salt,
-            passwordHash: "",
-            e2eeSalt: e2ee,
-            createdAt: Date()
-        )
-        all.append(rec)
-        saveAll(all)
-        return rec
-    }
-}
 
 /// 中国大陆强制 IPv4 + TLS 1.3 SNI 直连引擎（使用系统原生 Network.framework + 完整苹果证书链校验，
 /// 自动规避国内 4G/5G 蜂窝网络 IPv6 黑洞、UDP/QUIC 限速与偶发丢包节点）。
@@ -1052,16 +938,29 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         )
     }
 
-    private func clearLocalSignOutState() {
-        CloudCredentialStore.clearAll()
+    private func clearLocalSignOutState(preserveIndependentSyncKey: Bool = true) {
+        let oldCfg = CloudBackendConfig.load()
+        let oldSource = oldCfg.syncKeySource.flatMap { CloudCredentialStore.SyncMasterKeySource(rawValue: $0) }
+        let hasIndependentKey = (oldSource == .randomRecoveryKey || oldSource == .importedRecoveryKey)
+            && CloudCredentialStore.loadE2EEMasterSecret() != nil
+        let keepIndependentKey = preserveIndependentSyncKey && hasIndependentKey
+        let ownerUserID = oldCfg.syncKeyOwnerUserID.isEmpty ? oldCfg.userID : oldCfg.syncKeyOwnerUserID
+        CloudCredentialStore.clearSessionArtifacts(keepSyncMasterSecret: keepIndependentKey)
         var cfg = CloudBackendConfig.load()
         cfg.userID = ""
         cfg.email = ""
         cfg.username = ""
         cfg.apiKeyPrefix = ""
         cfg.e2eeSalt = ""
-        cfg.syncKeySource = nil
         cfg.isLocalOnlyAccount = false
+        if keepIndependentKey {
+            // 随机/导入主密钥只有本机这一份：登出保留并在下次登录校验账号归属，避免旧云端密文永久不可解。
+            cfg.syncKeySource = oldSource?.rawValue
+            cfg.syncKeyOwnerUserID = ownerUserID
+        } else {
+            cfg.syncKeySource = nil
+            cfg.syncKeyOwnerUserID = ""
+        }
         cfg.save()
     }
 
@@ -1097,12 +996,23 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         }
         var cfg = CloudBackendConfig.load()
         // 切换账号时清除上一账号的客户端主密钥与盐，避免误用旧账号密钥加密/解密新账号数据（fail closed）。
-        if !cfg.userID.isEmpty, cfg.userID != userID {
+        // 登出后保留独立主密钥时 cfg.userID 已清空，因此同时用 syncKeyOwnerUserID 校验归属。
+        let keyOwner = cfg.syncKeyOwnerUserID.isEmpty ? cfg.userID : cfg.syncKeyOwnerUserID
+        if !keyOwner.isEmpty, keyOwner != userID {
             CloudCredentialStore.saveE2EEMasterSecret(nil)
             cfg.syncKeySource = nil
+            cfg.syncKeyOwnerUserID = ""
+            cfg.e2eeSalt = ""
+        } else if !cfg.userID.isEmpty, cfg.userID != userID {
+            CloudCredentialStore.saveE2EEMasterSecret(nil)
+            cfg.syncKeySource = nil
+            cfg.syncKeyOwnerUserID = ""
             cfg.e2eeSalt = ""
         }
         cfg.userID = userID
+        if cfg.syncKeySource != nil, cfg.syncKeyOwnerUserID.isEmpty {
+            cfg.syncKeyOwnerUserID = userID
+        }
         cfg.email = (dict["email"] as? String) ?? cfg.email
         cfg.username = (dict["username"] as? String) ?? cfg.username
         cfg.apiKeyPrefix = (dict["apiKeyPrefix"] as? String) ?? cfg.apiKeyPrefix
@@ -1182,6 +1092,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
 
     /// 生成并保存 256 位随机客户端同步主密钥，返回恢复密钥（`LXS1-...`）供 UI 展示/复制。
     /// 主密钥只写入本机 Keychain/受保护回退，不上传服务端；调用方必须在 UI 中提醒用户离线保存恢复密钥。
+    /// 若账号已有旧密钥：先用旧密钥合并云端数据，再切换新密钥并清空账本全量重加密推送，避免旧密文导致拉取游标永久冻结。
     @discardableResult
     public func generateRandomSyncMasterKey() async throws -> String {
         try await hydrateAccountIdentityIfNeeded()
@@ -1190,15 +1101,21 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             testingMasterSecret = secret
             return SyncMasterKey.encodeRecoveryKey(secret)
         }
+        let hadOldKey = currentSyncCipher().hasMasterSecret
+        if hadOldKey {
+            try await prepareForSyncKeyChange()
+        }
         CloudCredentialStore.saveE2EEMasterSecret(secret)
         guard CloudCredentialStore.loadE2EEMasterSecret() == secret else {
             throw CloudBackendError.badRequest("无法保存同步主密钥：本机安全存储不可用，请检查钥匙串权限后重试。")
         }
         setSyncKeySource(.randomRecoveryKey)
+        await finishSyncKeyChange(hadOldKey: hadOldKey)
         return SyncMasterKey.encodeRecoveryKey(secret)
     }
 
     /// 导入恢复密钥并保存为客户端同步主密钥；格式无效时抛 `CloudBackendError.badRequest`。
+    /// 若本机已有不同的旧密钥且已登录云端：先合并旧密钥云端数据，再切换并全量重加密推送。
     public func importSyncMasterKey(recoveryKey: String) async throws {
         let secret = try SyncMasterKey.decodeRecoveryKeyThrowing(recoveryKey)
         try await hydrateAccountIdentityIfNeeded()
@@ -1206,11 +1123,41 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             testingMasterSecret = secret
             return
         }
+        let oldSecret = currentSyncCipher().masterSecret
+        let hadOldKey = oldSecret != nil && oldSecret != secret
+        if hadOldKey {
+            try await prepareForSyncKeyChange()
+        }
         CloudCredentialStore.saveE2EEMasterSecret(secret)
         guard CloudCredentialStore.loadE2EEMasterSecret() == secret else {
             throw CloudBackendError.badRequest("无法保存同步主密钥：本机安全存储不可用，请检查钥匙串权限后重试。")
         }
         setSyncKeySource(.importedRecoveryKey)
+        await finishSyncKeyChange(hadOldKey: hadOldKey)
+    }
+
+    /// 更换同步主密钥前的旧密钥云端合并：重置游标并用旧密钥拉取合并，使随后全量重加密不丢远端数据。
+    private func prepareForSyncKeyChange() async throws {
+        guard testingConfiguration == nil, isRealCloudAuthenticated else { return }
+        let ledgerStore = SyncLedgerStore()
+        let original = ledgerStore.load()
+        var reset = original
+        reset.cursors = [:]
+        ledgerStore.save(reset)
+        do {
+            _ = try await SyncEngine(sync: self, source: SyncEngine.makeFullSyncSource()).syncNow()
+        } catch {
+            ledgerStore.save(original)
+            throw CloudBackendError.badRequest("更换同步主密钥前需要先用旧密钥完成一次云端同步，请检查网络后重试：\(error.localizedDescription)")
+        }
+    }
+
+    /// 更换同步主密钥后的全量重加密推送：清空账本并用新密钥重新封装推送本地+已合并的云端数据。
+    private func finishSyncKeyChange(hadOldKey: Bool) async {
+        guard testingConfiguration == nil, hadOldKey else { return }
+        SyncLedgerStore().save(SyncLedger())
+        guard isRealCloudAuthenticated, !LingxiSettings.load().incognitoModeEnabled else { return }
+        _ = try? await syncAllImportantDataAndHabits()
     }
 
     /// 导出当前本机同步主密钥对应的恢复密钥（无主密钥时返回 nil）。
@@ -1224,6 +1171,11 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         guard testingConfiguration == nil else { return }
         var cfg = CloudBackendConfig.load()
         cfg.syncKeySource = source?.rawValue
+        if source != nil {
+            cfg.syncKeyOwnerUserID = cfg.userID
+        } else {
+            cfg.syncKeyOwnerUserID = ""
+        }
         cfg.save()
     }
 
@@ -1247,13 +1199,18 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         }
         var updated = CloudBackendConfig.load()
         if apiKeyOnlySession || needsServerIdentity {
-            if !updated.userID.isEmpty, updated.userID != uid {
+            let keyOwner = updated.syncKeyOwnerUserID.isEmpty ? updated.userID : updated.syncKeyOwnerUserID
+            if !keyOwner.isEmpty, keyOwner != uid {
                 // 账号切换：清除上一账号的客户端主密钥与来源标记，fail closed 直到为新账号配置/导入密钥。
                 CloudCredentialStore.saveE2EEMasterSecret(nil)
                 updated.syncKeySource = nil
+                updated.syncKeyOwnerUserID = ""
                 updated.e2eeSalt = ""
             }
             updated.userID = uid
+            if updated.syncKeySource != nil, updated.syncKeyOwnerUserID.isEmpty {
+                updated.syncKeyOwnerUserID = uid
+            }
             if let email = user["email"] as? String, !email.isEmpty { updated.email = email }
             if let username = user["username"] as? String, !username.isEmpty { updated.username = username }
             if let prefix = user["apiKeyPrefix"] as? String, !prefix.isEmpty { updated.apiKeyPrefix = prefix }
@@ -1823,7 +1780,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             _ = try await requestJSON(method: "DELETE", path: "/api/v1/compliance/account", body: nil, requireAuth: true)
         }
         TypingHabitTracker.shared.clearAllLocalHabits()
-        await signOut()
+        clearLocalSignOutState(preserveIndependentSyncKey: false)
     }
 
     private func decodeProfile(from dict: [String: Any]) -> UserTypingHabitProfile? {

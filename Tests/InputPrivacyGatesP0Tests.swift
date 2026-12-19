@@ -64,7 +64,8 @@ final class InputPrivacyGatePolicyTests: XCTestCase {
             isFullAccess: false, isIncognito: false, isSecureField: false,
             isTypingStatsEnabled: true, userLearningEnabled: true
         ))
-        XCTAssertFalse(PrivacyGate.allowsTypingHabitTracking(
+        // 学习开关与独立打字统计解耦：关闭词库学习不关闭每日打字统计。
+        XCTAssertTrue(PrivacyGate.allowsTypingHabitTracking(
             isFullAccess: true, isIncognito: false, isSecureField: false,
             isTypingStatsEnabled: true, userLearningEnabled: false
         ))

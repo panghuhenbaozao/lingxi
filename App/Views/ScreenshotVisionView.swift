@@ -155,6 +155,24 @@ struct ScreenshotVisionView: View {
             .onDisappear {
                 streamTask?.cancel()
             }
+            // 已在截屏识图弹窗内再次收到“已确认”的外部深链时，sheet 不会重新 onAppear；这里响应一次性请求。
+            .onChange(of: appState.pendingDeleteScreenshotAssetID) { newValue in
+                guard let pendingID = newValue, !pendingID.isEmpty else { return }
+                appState.pendingDeleteScreenshotAssetID = nil
+                guard DeepLinkPolicy.isValidScreenshotAssetID(pendingID) else {
+                    statusIsError = true
+                    statusBanner = "删除请求的参数无效，已忽略，未删除任何照片"
+                    return
+                }
+                currentAssetID = pendingID
+                Task { await deleteAssetByID(pendingID) }
+            }
+            .onChange(of: appState.screenshotAutoAnalyze) { shouldAnalyze in
+                guard shouldAnalyze else { return }
+                appState.screenshotAutoAnalyze = false
+                guard !isAnalyzing else { return }
+                Task { await loadLatestScreenshot(autoRun: true) }
+            }
             .onChange(of: photoPickerItem) { newItem in
                 guard let newItem else { return }
                 isLoadingImage = true

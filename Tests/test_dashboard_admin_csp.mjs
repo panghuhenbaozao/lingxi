@@ -17,6 +17,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
+import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 
 const TEST_FILE = "Tests/test_dashboard_admin_csp.mjs";
@@ -668,6 +669,54 @@ test("看板 relay：配对令牌校验、强制 LXRL2 加密、密钥只走请�
   assert.equal(streamCall.headers["X-Relay-Channel-Secret"], RELAY_SECRET, "实时流也必须用请求头携带密钥");
   assert.equal(streamCall.headers.Accept, "text/event-stream");
   assert.ok(!streamCall.url.includes("code="), "SSE URL 不得携带配对码或密钥");
+});
+
+test("relay SSE：使用真实换行分隔帧、自动重连，且自托管 HTML 无双重转义", async () => {
+  const html = await renderDashboard();
+  assert.ok(html.includes("buf.indexOf('\\n\\n')"), "Worker 渲染脚本应使用 JS 换行转义");
+  assert.ok(!html.includes("buf.indexOf('\\\\n\\\\n')"), "Worker 渲染脚本不得出现字面反斜杠+n");
+  assert.ok(html.includes("实时通道重连中"), "Worker 看板应包含流结束后的重连逻辑");
+  const serverHtml = readFileSync(new URL("../Server/dashboard.html", import.meta.url), "utf8");
+  assert.ok(serverHtml.includes("buf.indexOf('\\n\\n')"), "自托管 HTML 应使用真实 JS 换行转义（单反斜杠）");
+  assert.ok(!serverHtml.includes("buf.indexOf('\\\\n\\\\n')"), "自托管 HTML 不得包含双反斜杠（字面反斜杠+n）");
+  assert.ok(serverHtml.includes("实时通道重连中"), "自托管看板应包含流结束后的重连逻辑");
+
+  const streamChunk = new TextEncoder().encode('data: {"items":[]}\n\n');
+  const storage = createStorage();
+  const routes = [
+    OPEN_ROUTE,
+    {
+      match: (url, method) => method === "GET" && url.startsWith("/api/v1/relay/stream"),
+      respond: () => ({
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            let sent = false;
+            return {
+              async read() {
+                if (!sent) { sent = true; return { done: false, value: streamChunk }; }
+                return { done: true };
+              }
+            };
+          }
+        }
+      })
+    },
+    {
+      match: (url, method) => method === "GET" && url.startsWith("/api/v1/relay/clipboard"),
+      respond: () => stubResponse(200, { items: [] })
+    }
+  ];
+  const { document, calls } = await runDashboard({ html, storage, routes, promptImpl: () => null });
+  await waitFor(() => document.byId.get("k-users").textContent === "3 / 2", { label: "KPI 渲染" });
+  document.byId.get("relay-token").value = RELAY_TOKEN;
+  document.dispatch("click", makeEvent(findByAction(document, "connectSSE")));
+  await waitFor(
+    () => calls.filter((c) => c.method === "GET" && c.url.startsWith("/api/v1/relay/clipboard")).length >= 2,
+    { label: "SSE 帧触发 loadRelay 重新拉取" }
+  );
+  assert.ok(calls.some((c) => c.url === "/api/v1/relay/stream"), "应发起流式连接");
 });
 
 test("事件绑定：tab 切换、data-action 委托、input/keydown 均通过 addEventListener 生效", async () => {

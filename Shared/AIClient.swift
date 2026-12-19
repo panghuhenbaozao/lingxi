@@ -678,8 +678,10 @@ final class AIClient {
                     do {
                         try await dispatchVisionWithKeys(cfg: config, model: chosenModel, sysPrompt: finalSystem)
                     } catch {
-                        // 多模态识图同样支持瞬时故障自动容灾切换（仅在备用通道支持视觉时切入）
+                        // 多模态识图同样支持瞬时故障自动容灾切换（仅在备用通道支持视觉时切入）。
+                        // 护盾开启时用户只确认了主服务商的未脱敏原图，禁止 failover 到未在确认中列名的备用服务商。
                         if !receivedOutput,
+                           !(config.privacyShieldEnabled && confirmUnredactedImage),
                            Self.shouldTriggerFailover(for: error, featureTag: featureTag),
                            let backup = config.resolvedFailoverConfig() {
                             let backupModel = backup.config.resolvedVisionModel()

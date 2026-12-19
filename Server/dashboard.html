@@ -1004,32 +1004,44 @@
       if (badge) badge.textContent = '实时通道已连接 (' + tokenInfo.pairCode + ')';
       showToast('已连接高熵配对通道：' + tokenInfo.pairCode);
       loadRelayItems();
-      try {
-        const res = await fetch('/api/v1/relay/stream', {
-          method: 'GET',
-          headers: { 'Accept': 'text/event-stream', 'X-Relay-Channel-Secret': tokenInfo.secret },
-          signal: ctrl ? ctrl.signal : undefined
-        });
-        if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
-          if (badge) badge.textContent = '实时通道不可用';
-          return;
-        }
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        let buf = '';
-        while (relayStreamAbort === ctrl) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          buf += dec.decode(chunk.value || new Uint8Array(), { stream: true });
-          let idx;
-          while ((idx = buf.indexOf('\\n\\n')) >= 0) {
-            const frame = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            if (frame.split('\\n').some(line => line.indexOf('data:') === 0)) loadRelayItems();
+      let retryDelay = 800;
+      while (relayStreamAbort === ctrl) {
+        let received = false;
+        try {
+          const res = await fetch('/api/v1/relay/stream', {
+            method: 'GET',
+            headers: { 'Accept': 'text/event-stream', 'X-Relay-Channel-Secret': tokenInfo.secret },
+            signal: ctrl ? ctrl.signal : undefined
+          });
+          if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+            if (badge) badge.textContent = res.status === 401 || res.status === 403 ? '实时通道鉴权失败' : '实时通道不可用';
+            return;
           }
+          if (badge) badge.textContent = '实时通道已连接 (' + tokenInfo.pairCode + ')';
+          retryDelay = 800;
+          const reader = res.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          while (relayStreamAbort === ctrl) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            received = true;
+            buf += dec.decode(chunk.value || new Uint8Array(), { stream: true });
+            let idx;
+            while ((idx = buf.indexOf('\n\n')) >= 0) {
+              const frame = buf.slice(0, idx);
+              buf = buf.slice(idx + 2);
+              if (frame.split('\n').some(line => line.indexOf('data:') === 0)) loadRelayItems();
+            }
+          }
+        } catch (_) {
+          if (relayStreamAbort !== ctrl) return;
         }
-      } catch (_) {
-        if (relayStreamAbort === ctrl && badge) badge.textContent = '实时通道已断开';
+        if (relayStreamAbort !== ctrl) return;
+        if (badge) badge.textContent = '实时通道重连中 (' + tokenInfo.pairCode + ')';
+        const wait = received ? retryDelay : Math.min(retryDelay * 2, 8000);
+        await new Promise(resolve => setTimeout(resolve, wait));
+        retryDelay = Math.min(retryDelay * 2, 8000);
       }
     }
     async function lxRelayPushText(text, senderDevice) {
@@ -1122,7 +1134,7 @@
       await apiJSON('POST', '/api/v1/community/packs', {
         name,
         category: '社区共创',
-        tsv: tsv.replace(/\\t/g, '\t').replace(/\\n/g, '\n')
+        tsv: tsv.replace(/\t/g, '\t').replace(/\n/g, '\n')
       });
       document.getElementById('new-pack-name').value = '';
       document.getElementById('new-pack-tsv').value = '';

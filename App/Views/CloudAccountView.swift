@@ -510,7 +510,7 @@ struct CloudAccountView: View {
                 Task { await generateSyncMasterKey() }
             }
         } message: {
-            Text("现有云端同步内容是用旧密钥加密的，换成新密钥后将无法解密；需要其他设备导入新恢复密钥。请先保存旧恢复密钥。")
+            Text("更换后会用新密钥重新加密并同步本机与已合并的云端数据；其他设备需要导入新恢复密钥才能继续解密同步。请先保存旧恢复密钥。")
         }
     }
 

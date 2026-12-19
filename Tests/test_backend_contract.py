@@ -537,10 +537,17 @@ class BackendContractTests(unittest.TestCase):
         self.assertTrue(relay_migration.exists(), "CloudflareWorker/migrations/0002_relay_e2ee.sql must exist")
         auth_migration = migration_dir / "0003_auth_hardening.sql"
         self.assertTrue(auth_migration.exists(), "CloudflareWorker/migrations/0003_auth_hardening.sql must exist")
+        post_deploy_dir = ROOT / "CloudflareWorker" / "migrations_post_deploy"
+        drop_migration = post_deploy_dir / "0005_drop_legacy_relay.sql"
+        self.assertTrue(drop_migration.exists(), "CloudflareWorker/migrations_post_deploy/0005_drop_legacy_relay.sql must exist")
+        # 0005 is deliberately outside `migrations/` so pre-deploy `wrangler d1 migrations apply` cannot drop
+        # the legacy table before the new Worker is live.
+        self.assertFalse((migration_dir / "0005_drop_legacy_relay.sql").exists(),
+                         "0005 must not be auto-applied before deploy")
 
         conn = sqlite3.connect(":memory:")
         try:
-            for path in sorted(migration_dir.glob("*.sql")):
+            for path in sorted(migration_dir.glob("*.sql")) + sorted(post_deploy_dir.glob("*.sql")):
                 conn.executescript(path.read_text(encoding="utf-8"))
             tables = {
                 row[0]
@@ -560,8 +567,12 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn((1, "0001_initial_schema"), applied)
         self.assertIn((2, "0002_relay_e2ee"), applied)
         self.assertIn((3, "0003_auth_hardening"), applied)
+        self.assertIn((5, "0005_drop_legacy_relay"), applied)
         self.assertIn("clipboard_relays_v2", tables)
-        self.assertNotIn("clipboard_relays", tables, "legacy plaintext relay table must be dropped by migration 0002")
+        self.assertNotIn("clipboard_relays", tables, "legacy plaintext relay table must be dropped by migration 0005")
+        self.assertNotIn("DROP TABLE", relay_migration.read_text(encoding="utf-8").split("INSERT OR IGNORE", 1)[0],
+                         "0002 must stay additive so the old Worker keeps working during rollout")
+        self.assertIn("DROP TABLE IF EXISTS clipboard_relays", drop_migration.read_text(encoding="utf-8"))
         self.assertEqual(relay_columns, ["id", "channel_id", "item_id", "ciphertext", "sender_device", "created_at", "expires_at"])
         for forbidden in ("pair_code", "content_text", "extracted_code", "category"):
             self.assertNotIn(forbidden, relay_columns)
@@ -1966,7 +1977,7 @@ class BackendContractTests(unittest.TestCase):
         self.assertTrue(migration_path.exists(), "CloudflareWorker/migrations/0004_sync_and_rate_limits.sql must exist")
         conn = sqlite3.connect(":memory:")
         try:
-            for path in sorted(migration_dir.glob("*.sql")):
+            for path in sorted(migration_dir.glob("*.sql")) + sorted((ROOT / "CloudflareWorker" / "migrations_post_deploy").glob("*.sql")):
                 conn.executescript(path.read_text(encoding="utf-8"))
             # 0004 must be idempotent-ish (safe to re-run).
             conn.executescript(migration_path.read_text(encoding="utf-8"))
@@ -2025,6 +2036,17 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("excluded.lamport_ts > sync_records.lamport_ts", worker_src)
         self.assertIn("consumeRateLimit", worker_src)
         self.assertIn("consume_rate_limit", server_src)
+
+    def test_worker_b2b_missing_service_key_returns_401(self):
+        # 契约对齐：缺少 X-Service-Key / 无效 Service Key 必须是 401（不是 403/500），Python 与 Worker 一致。
+        if self.server is not None:
+            code, body = self.request_json("GET", "/api/v1/b2b/aggregate-profiles")
+            self.assertEqual(code, 401, f"missing X-Service-Key must return 401, got {code}: {body}")
+            self.assertEqual(body.get("error", {}).get("code"), "UNAUTHORIZED")
+            code_bad, body_bad = self.request_json(
+                "GET", "/api/v1/b2b/aggregate-profiles", headers={"X-Service-Key": "lxb_live_invalid"}
+            )
+            self.assertEqual(code_bad, 401, f"invalid X-Service-Key must return 401, got {code_bad}: {body_bad}")
 
 
 if __name__ == "__main__":

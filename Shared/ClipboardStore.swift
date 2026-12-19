@@ -101,6 +101,7 @@ enum ClipboardClassifier {
         if trimmed.contains(SideloadConfigBridge.tokenPrefix)
             || trimmed.contains(KeyboardConfigTransfer.receiptPrefix)
             || trimmed.contains(KeyboardDataReceipt.prefix)
+            || trimmed.contains(ClipboardRelayCrypto.prefix)
             || trimmed.uppercased().contains(ClipboardRelayCrypto.pairingTokenPrefix + ".") {
             return true
         }

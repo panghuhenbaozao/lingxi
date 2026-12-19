@@ -383,6 +383,34 @@ final class SyncEnvelopeP0Tests: PrivacyIsolatedTestCase {
         XCTAssertEqual(client.exportSyncRecoveryKey(), freshKey)
         XCTAssertNil(client.openPayloadIfNeeded(sealed))
     }
+
+    func testSignOutPreservesIndependentSyncMasterKeyForSameAccount() async throws {
+        let previousCfg = CloudBackendConfig.load()
+        defer {
+            CloudCredentialStore.clearAll()
+            previousCfg.save()
+        }
+        CloudCredentialStore.clearAll()
+        let secret = SyncMasterKey.generateMasterSecret()
+        CloudCredentialStore.saveE2EEMasterSecret(secret)
+        var cfg = CloudBackendConfig()
+        cfg.userID = "acct-preserve-key"
+        cfg.email = "preserve@lingxi.test"
+        cfg.e2eeSalt = salt
+        cfg.syncKeySource = CloudCredentialStore.SyncMasterKeySource.randomRecoveryKey.rawValue
+        cfg.syncKeyOwnerUserID = "acct-preserve-key"
+        cfg.save()
+
+        let client = CloudBackendClient(timeout: 1)
+        await client.signOut()
+
+        XCTAssertEqual(CloudCredentialStore.loadE2EEMasterSecret(), secret, "随机主密钥只有本机一份，普通登出不得销毁")
+        let after = CloudBackendConfig.load()
+        XCTAssertEqual(after.syncKeySource, CloudCredentialStore.SyncMasterKeySource.randomRecoveryKey.rawValue)
+        XCTAssertEqual(after.syncKeyOwnerUserID, "acct-preserve-key")
+        XCTAssertEqual(after.userID, "")
+        XCTAssertNil(CloudCredentialStore.loadSession())
+    }
 }
 
 private extension SyncEnvelopeCipher {
