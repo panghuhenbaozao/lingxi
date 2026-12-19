@@ -109,6 +109,23 @@ def line_limit_errors(allowlist: dict) -> tuple[list[str], list[str]]:
             warnings.append(
                 f"{rel}: {lines} lines (< allowlist {allowed}). Lower the allowlist to lock in the gain."
             )
+    test_limits = allowlist.get("test_max_swift_lines", {})
+    test_default = int(allowlist.get("default_max_test_swift_lines", 800))
+    for path in swift_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if not rel.startswith("Tests/"):
+            continue
+        lines = count_lines(path)
+        allowed = int(test_limits.get(rel, test_default))
+        if lines > allowed:
+            errors.append(
+                f"{rel}: {lines} lines > test limit {allowed}. Split the test file or lower it; "
+                "new test files must stay under the test-line ceiling."
+            )
+        elif rel in test_limits and lines < allowed:
+            warnings.append(
+                f"{rel}: {lines} lines (< test allowlist {allowed}). Lower the test allowlist to lock in the gain."
+            )
     return errors, warnings
 
 

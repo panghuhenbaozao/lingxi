@@ -53,6 +53,14 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(1, len(errs))
         self.assertIn("CHANGELOG.md", errs[0])
 
+    def test_test_line_ceiling_ratchet_enforced(self):
+        allowlist = ci_guardrails.load_allowlist()
+        self.assertEqual(800, allowlist.get("default_max_test_swift_lines"))
+        self.assertIn("Tests/LingxiTests.swift", allowlist.get("test_max_swift_lines", {}))
+        errors, warnings = ci_guardrails.line_limit_errors(allowlist)
+        self.assertEqual([], errors)
+        self.assertEqual([], warnings)
+
 
 if __name__ == "__main__":
     unittest.main()

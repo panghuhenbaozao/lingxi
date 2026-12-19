@@ -1,5 +1,9 @@
 {
   "max_swift_lines": {},
   "default_max_swift_lines": 2000,
+  "test_max_swift_lines": {
+    "Tests/LingxiTests.swift": 967
+  },
+  "default_max_test_swift_lines": 800,
   "max_readme_lines": 150
 }
