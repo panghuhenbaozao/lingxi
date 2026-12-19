@@ -59,7 +59,7 @@
   - [AppGroup.swift](file:///D:/Lingxi/Shared/AppGroup.swift) 默认启用 `FileProtectionType.completeUntilFirstUserAuthentication`；
   - [ClipboardStore.swift](file:///D:/Lingxi/Shared/ClipboardStore.swift) `ClipboardClassifier.isSensitiveContent` 自动识别并屏蔽 18 位身份证号、Luhn 校验银行卡号、PEM 私钥与显式密码串，不进顶栏横幅、不落历史。
 - **L2 密钥学**：
-  - `Argon2id/HKDF-SHA256` 派生主密钥，密码永不上传；
+  - 客户端使用 100,000 轮 `PBKDF2-HMAC-SHA256` 从密码和账户盐派生本地主密钥材料，再以 `HKDF-SHA256` 派生同步专用密钥；密码不上传；
   - [SyncCrypto.swift](file:///D:/Lingxi/Shared/Services/SyncCrypto.swift) 同时支持 `ChaCha20-Poly1305` (`sealChaChaPoly` / `openChaChaPoly`) 与 `AES-256-GCM`；
   - 支持 `POST /api/v1/auth/password/change`（携带 `rotateE2EESalt: true`）进行密码变更、盐值轮换与端侧全量重加密事务。
 - **L3 传输**：

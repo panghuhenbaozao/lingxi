@@ -9,7 +9,7 @@
 
 ## 1. 语料来源与性质
 
-- **纯合成**：`Tools/data/lingxi_input_eval.json` 中 200 条用例全部为人工构造，
+- **纯合成**：`Tools/data/lingxi_input_eval.json` 中 329 条用例全部为人工构造，
   不含任何真实用户输入、私人数据、账号、密钥或内部信息。
 - **期望值来源**：期望词来自仓库内既有词库数据源（`Tools/data/rime_ice/*`、
   `Tools/data/extra_words.txt`、`Tools/data/wowtype/*`、`Tools/data/china_geo.tsv`）
@@ -97,7 +97,7 @@
 ## 5. 运行方式
 
 ```powershell
-# 全量 200 条，打印完整报告
+# 全量 329 条，打印完整报告
 python Tools/evaluate_input_quality.py
 
 # 仅打印基线摘要

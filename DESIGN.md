@@ -52,7 +52,7 @@
 | accent | #2F5BFF | #5B82FF |
 | accentSoft | #EEF2FF | #1A2444 |
 
-字体、动效与热区统一走 `Design.TypeScale`（动态字号语义档位）、`Design.Motion`（`press` / `appear` / `toast`）与 `Design.HitTarget.minimum`（44pt）。卡片圆角 18pt、次级容器 12pt、输入框 10pt。基本间距 4/8/12/16/20/24/32pt，组内紧凑，组间 20–24pt。浅色卡片保留轻量投影，深色模式下 `LXCard` / `LXGroupCard` 自动零阴影并用细描边区分高程，避免每层都套一张卡片。
+字体、动效与热区统一走 `Design.TypeScale`（动态字号语义档位）、`Design.Motion`（`press` / `appear` / `toast`）与 `Design.HitTarget.minimum`（44pt）。卡片圆角 8pt、次级容器 6pt、输入框 8pt；胶囊继续使用全圆角。基本间距 4/8/12/16/20/24/32pt，组内紧凑，组间 20–24pt。浅色卡片保留轻量投影，深色模式下 `LXCard` / `LXGroupCard` 自动零阴影并用细描边区分高程，避免每层都套一张卡片。
 
 颜色用于语义，不能单独表示成功、失败或选中；需同时有文字/图标。正文对比度目标 4.5:1，图形与大字目标 3:1；涉及主题自定义与按钮混合色的组合仍需单独实测，旧版对比度表不作为现版本验证证据。
 

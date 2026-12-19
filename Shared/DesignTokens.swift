@@ -90,9 +90,9 @@ enum Design {
     }
 
     enum Radius {
-        static let card: CGFloat = 18
-        static let cardSmall: CGFloat = 12
-        static let input: CGFloat = 10
+        static let card: CGFloat = 8
+        static let cardSmall: CGFloat = 6
+        static let input: CGFloat = 8
         static let full: CGFloat = 9999
     }
 
