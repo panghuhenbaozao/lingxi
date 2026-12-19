@@ -392,6 +392,10 @@ public final class SyncEngine {
                 let page = try await sync.pull(namespace: ns, since: cursor)
                 pagesFetched += 1
                 pulled.append(contentsOf: page.changes)
+                if page.undecryptable > 0 {
+                    // 防御性熔断：即使某 SyncService 未钳制 nextCursor，也不推进游标避免永久跳过密文
+                    break
+                }
                 let advanced = page.nextCursor > cursor
                 if advanced {
                     cursor = page.nextCursor

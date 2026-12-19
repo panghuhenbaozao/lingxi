@@ -102,11 +102,22 @@ public struct SyncPage: Equatable, Codable {
     public let nextCursor: UInt64
     /// 是否还有更多（分页拉取）
     public let hasMore: Bool
+    /// 本页无法用当前密钥解密的记录数；> 0 时客户端禁止推进游标
+    public let undecryptable: Int
 
-    public init(changes: [SyncChange], nextCursor: UInt64, hasMore: Bool) {
+    public init(changes: [SyncChange], nextCursor: UInt64, hasMore: Bool, undecryptable: Int = 0) {
         self.changes = changes
         self.nextCursor = nextCursor
         self.hasMore = hasMore
+        self.undecryptable = max(0, undecryptable)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        changes = try c.decode([SyncChange].self, forKey: .changes)
+        nextCursor = try c.decode(UInt64.self, forKey: .nextCursor)
+        hasMore = try c.decode(Bool.self, forKey: .hasMore)
+        undecryptable = max(0, try c.decodeIfPresent(Int.self, forKey: .undecryptable) ?? 0)
     }
 }
 

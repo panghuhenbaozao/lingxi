@@ -1111,7 +1111,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         // 若本页存在无法用当前密钥解密的远端记录，禁止静默推进游标跳过服务端独有数据。
         let safeNextCursor = undecryptableCount > 0 ? since : nextCursor
         let safeHasMore = undecryptableCount > 0 ? false : hasMore
-        return SyncPage(changes: changes, nextCursor: safeNextCursor, hasMore: safeHasMore)
+        return SyncPage(changes: changes, nextCursor: safeNextCursor, hasMore: safeHasMore, undecryptable: undecryptableCount)
     }
 
     public func push(_ changes: [SyncChange]) async throws -> [SyncConflict] {

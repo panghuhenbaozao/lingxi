@@ -435,6 +435,24 @@ final class SyncAndBackupTests: XCTestCase {
         XCTAssertEqual(mock.pullCalls.count, 1, "Stalled remote cursor with hasMore=true must break immediately")
     }
 
+    func testSyncEngineDoesNotAdvanceCursorOnUndecryptablePage() async throws {
+        let ledgerFile = "test_ledger_undecryptable.json"
+        let mock = MockSyncService(
+            pullResult: SyncPage(changes: [], nextCursor: 42, hasMore: true, undecryptable: 2)
+        )
+        let (engine, url) = makeEngineFixture(mock, testFile: "test_sync_undecryptable.json", ledgerFile: ledgerFile)
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: AppGroup.fileURL(ledgerFile))
+        }
+
+        let report = try await engine.syncNow()
+        XCTAssertEqual(report.pulled, 0)
+        XCTAssertEqual(mock.pullCalls.count, 1, "Undecryptable page must stop pagination immediately")
+        let savedLedger = SyncLedgerStore(fileName: ledgerFile).load()
+        XCTAssertEqual(savedLedger.cursors[SyncNamespace.settings.rawValue] ?? 0, 0, "Cursor must not advance past undecryptable records")
+    }
+
     func testChinaDirectHTTPParserRejectsTruncatedAndSanitizesCRLF() {
         let reqData = ChinaDirectIPv4Transport.buildHTTP11Request(
             host: "example.com\r\nX-Injected: evil",
