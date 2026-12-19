@@ -1511,6 +1511,17 @@ final class FlagshipFeatureTests: XCTestCase {
         ]
         XCTAssertTrue(PersonalFillCardStore.vModeTriggers.contains("yx"))
         XCTAssertTrue(PersonalFillCardStore.vModeTriggers.contains("dh"))
+        let addressOnlyCard = PersonalFillCard(
+            title: "仅有地址",
+            kind: .homeAddress,
+            fields: [PersonalCardField(label: "地址", value: "上海市浦东新区张江高科技园区 88 号")]
+        )
+        for body in ["yx", "youxiang", "dh", "dianhua", "shouji", "cp", "chepai", "kp", "kaipiao", "shuihao"] {
+            XCTAssertTrue(PersonalFillCardStore.vModeCandidates(forBody: body, cards: [addressOnlyCard]).isEmpty,
+                          "特定查询 \(body) 无匹配时不得回退到其他名片")
+        }
+        XCTAssertTrue(PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: "youxiang", cards: [addressOnlyCard]).isEmpty)
+        XCTAssertTrue(PersonalFillCardStore.vModeCandidates(forBody: "mp", cards: [addressOnlyCard]).contains("上海市浦东新区张江高科技园区 88 号"))
         XCTAssertTrue(PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: "youxiang", cards: cards).contains("chen@lingxi.dev"))
         XCTAssertTrue(PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: "shouji", cards: cards).contains("13900001234"))
         XCTAssertTrue(PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: "dizhi", cards: cards).contains(where: { $0.contains("张江高科技园区") }))

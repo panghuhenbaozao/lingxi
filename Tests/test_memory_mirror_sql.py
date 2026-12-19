@@ -15,6 +15,15 @@ class MemoryMirrorSQLTests(unittest.TestCase):
         section = source.split("func upsertVaultNote(", 1)[1].split("func fetchVaultNotes(", 1)[0]
         cls.note_sql = re.search(r'let sql = """(.*?)"""', section, re.DOTALL).group(1)
         cls.link_sql = re.search(r'let linkSQL = "([^"]+)"', section).group(1)
+        delete_section = source.split("func deleteMemory(id:", 1)[1].split(
+            "// MARK: - 4.", 1
+        )[0]
+        cls.delete_memory_source = delete_section
+        digest_delete = re.search(
+            r'executeBoundDelete\(\s*"([^"]*autopilot_meta[^"]*)"\s*,\s*"persona_digest"\s*\)',
+            delete_section,
+        )
+        cls.persona_digest_delete_sql = digest_delete.group(1) if digest_delete else None
         version_section = source.split("private func promptDataVersionUnsafe()", 1)[1].split(
             "func invalidatePromptContextCache()", 1
         )[0]
@@ -43,7 +52,37 @@ class MemoryMirrorSQLTests(unittest.TestCase):
                 from_slug TEXT, to_slug TEXT, relation TEXT, weight REAL,
                 updated_at INTEGER, UNIQUE(from_slug, to_slug)
             );
+            CREATE TABLE autopilot_meta (
+                meta_key TEXT PRIMARY KEY, meta_value TEXT, updated_at INTEGER
+            );
         """)
+
+    def test_delete_memory_removes_only_the_stale_persona_digest(self):
+        self.assertIsNotNone(
+            self.persona_digest_delete_sql,
+            "deleteMemory must remove the derived prompt digest in its transaction",
+        )
+        self.db.executemany(
+            "INSERT INTO autopilot_meta VALUES (?, ?, 0)",
+            [
+                ("persona_digest", "contains forgotten detail"),
+                ("last_autopilot_run_at", "123"),
+            ],
+        )
+
+        self.db.execute(self.persona_digest_delete_sql, ("persona_digest",))
+
+        self.assertEqual(
+            [("last_autopilot_run_at", "123")],
+            self.db.execute("SELECT meta_key, meta_value FROM autopilot_meta").fetchall(),
+        )
+
+    def test_delete_memory_scrubs_the_generated_moc_copy(self):
+        self.assertIn(
+            "scrubGeneratedPersonaDigestNoteUnsafe",
+            self.delete_memory_source,
+            "Clearing meta alone leaves the generated MOC available to Graph-RAG",
+        )
 
     def upsert_note(self, required_memory_id):
         values = (
@@ -61,6 +100,39 @@ class MemoryMirrorSQLTests(unittest.TestCase):
             ("manual-memory-fact-id", "index-note", "related", 1.0, 0, "manual-memory-fact-id")[:self.link_sql.count("?")],
         )
         self.db.commit()
+
+    def test_direct_vault_note_deletion_broadcasts_cache_invalidation(self):
+        source = (ROOT / "Shared/AICognitiveMemoryDB.swift").read_text(encoding="utf-8")
+        delete_section = source.split("func deleteVaultNote(", 1)[1].split(
+            "/// 合并两条重复原子笔记", 1
+        )[0]
+
+        self.assertIn(
+            "AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)",
+            delete_section,
+        )
+
+    def test_clear_all_data_broadcasts_cache_invalidation(self):
+        source = (ROOT / "Shared/AICognitiveMemoryDB.swift").read_text(encoding="utf-8")
+        clear_section = source.split("func clearAllData()", 1)[1].split(
+            "// MARK: - Private Helpers", 1
+        )[0]
+
+        self.assertIn(
+            "AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)",
+            clear_section,
+        )
+
+    def test_cognitive_memory_restore_broadcasts_cache_invalidation(self):
+        source = (ROOT / "Shared/AICognitiveMemoryDB.swift").read_text(encoding="utf-8")
+        restore_section = source.split("func restore(data: Data)", 1)[1].split(
+            "private func openAndMigrateIfNeeded()", 1
+        )[0]
+
+        self.assertIn(
+            "AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)",
+            restore_section,
+        )
 
     def test_external_committed_deletion_changes_prompt_data_version(self):
         self.db.execute("INSERT INTO learned_memories VALUES ('fact-id', 'user_manual')")

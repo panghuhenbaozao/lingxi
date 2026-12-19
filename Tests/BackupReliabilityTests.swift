@@ -130,6 +130,29 @@ final class BackupReliabilityTests: XCTestCase {
         XCTAssertNotNil(db.fetchVaultNote(slug: note.slug))
     }
 
+    func testCognitiveMemoryRestoreBroadcastsCrossProcessCacheInvalidation() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = AICognitiveMemoryDB(url: directory.appendingPathComponent("memory.sqlite"))
+        db.upsertVaultNote(ObsidianVaultNote(
+            title: "缓存恢复通知测试",
+            folder: .wiki,
+            summary: "恢复后应重新读取",
+            bodyMarkdown: "笔记正文",
+            source: "user_manual"
+        ))
+        let snapshot = try db.backupData()
+        let notification = expectation(description: "keyboard process receives cognitive restore invalidation")
+        let observer = AppGroupNotifications.Observer(name: AppGroupNotifications.cognitiveMemoryChanged) {
+            notification.fulfill()
+        }
+        defer { withExtendedLifetime(observer) {} }
+
+        try db.restore(data: snapshot)
+
+        wait(for: [notification], timeout: 1.0)
+    }
+
     func testDryRunRestoreValidatesPayloadWithoutMutatingLiveFiles() throws {
         let validPayload = LingxiBackup.Payload(
             schemaVersion: LingxiBackup.currentSchemaVersion,

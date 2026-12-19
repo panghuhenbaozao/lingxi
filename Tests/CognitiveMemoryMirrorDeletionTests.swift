@@ -4,7 +4,7 @@ import XCTest
 
 final class CognitiveMemoryMirrorDeletionTests: XCTestCase {
     func testFailedDeletionRollsBackAndCanBeRetried() throws {
-        for table in ["learned_memories", "vault_notes", "vault_links"] {
+        for table in ["learned_memories", "vault_notes", "vault_links", "autopilot_meta"] {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("lingxi-delete-rollback-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -20,7 +20,10 @@ final class CognitiveMemoryMirrorDeletionTests: XCTestCase {
                 source: "user_manual"
             )
             let mirrorSlug = "manual-memory-rollback-id"
+            let digest = "删除后不应保留在画像里的内容"
+            let mocSlug = AICognitiveMemoryDB.normalizeSlug("AI 个人记忆总览")
             db.upsertMemory(memory, isIncognito: false)
+            db.setMeta("persona_digest", value: digest)
             db.upsertVaultNote(ObsidianVaultNote(
                 slug: mirrorSlug,
                 title: memory.content,
@@ -28,8 +31,17 @@ final class CognitiveMemoryMirrorDeletionTests: XCTestCase {
                 bodyMarkdown: memory.content,
                 source: "user_manual"
             ), extraLinks: [(toTitle: "index-note", relation: "related")], isIncognito: false)
+            db.upsertVaultNote(ObsidianVaultNote(
+                title: "AI 个人记忆总览",
+                folder: .index,
+                summary: digest,
+                bodyMarkdown: "本机记忆总览\n- 核心画像：\(digest)\n- 其他索引",
+                source: "local_auto"
+            ), isIncognito: false)
             XCTAssertEqual(db.fetchMemories().count, 1, table)
+            XCTAssertTrue(db.promptContextBlock().contains(digest), table)
             XCTAssertNotNil(db.fetchVaultNote(slug: mirrorSlug), table)
+            XCTAssertEqual(db.fetchVaultNote(slug: mocSlug)?.summary, digest, table)
             XCTAssertTrue(db.fetchAllVaultLinks().contains { $0.fromSlug == mirrorSlug }, table)
 
             var handle: OpaquePointer?
@@ -42,13 +54,21 @@ final class CognitiveMemoryMirrorDeletionTests: XCTestCase {
 
             XCTAssertFalse(db.deleteMemory(id: memory.id), table)
             XCTAssertEqual(db.fetchMemories().first?.id, memory.id, table)
+            XCTAssertEqual(db.getMeta("persona_digest"), digest, table)
+            XCTAssertTrue(db.promptContextBlock().contains(digest), table)
             XCTAssertNotNil(db.fetchVaultNote(slug: mirrorSlug), table)
+            XCTAssertTrue(db.fetchVaultNote(slug: mocSlug)?.bodyMarkdown.contains(digest) == true, table)
             XCTAssertTrue(db.fetchAllVaultLinks().contains { $0.fromSlug == mirrorSlug }, table)
 
             XCTAssertEqual(sqlite3_exec(opened, "DROP TRIGGER reject_delete;", nil, nil, nil), SQLITE_OK)
             XCTAssertTrue(db.deleteMemory(id: memory.id), table)
             XCTAssertTrue(db.fetchMemories().isEmpty, table)
+            XCTAssertNil(db.getMeta("persona_digest"), table)
+            XCTAssertFalse(db.promptContextBlock().contains(digest), table)
             XCTAssertNil(db.fetchVaultNote(slug: mirrorSlug), table)
+            let scrubbedMOC = try XCTUnwrap(db.fetchVaultNote(slug: mocSlug), table)
+            XCTAssertEqual(scrubbedMOC.summary, "本机个人档案索引。", table)
+            XCTAssertFalse(scrubbedMOC.bodyMarkdown.contains(digest), table)
             XCTAssertFalse(db.fetchAllVaultLinks().contains { $0.fromSlug == mirrorSlug || $0.toSlug == mirrorSlug }, table)
         }
     }
@@ -77,6 +97,76 @@ final class CognitiveMemoryMirrorDeletionTests: XCTestCase {
         XCTAssertTrue(db.deleteMemory(id: memory.id))
 
         wait(for: [notification], timeout: 1.0)
+    }
+
+    func testDeletingMissingMemoryDoesNotClearPersonaDigest() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lingxi-delete-missing-memory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let db = AICognitiveMemoryDB(url: directory.appendingPathComponent("memory.sqlite"))
+        let digest = "仍然有效的用户画像"
+        db.setMeta("persona_digest", value: digest)
+
+        _ = db.deleteMemory(id: "missing-memory-id")
+
+        XCTAssertEqual(db.getMeta("persona_digest"), digest)
+        XCTAssertTrue(db.promptContextBlock().contains(digest))
+    }
+
+    func testDirectVaultNoteDeletionBroadcastsCrossProcessCacheInvalidation() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lingxi-delete-vault-note-notification-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let db = AICognitiveMemoryDB(url: directory.appendingPathComponent("memory.sqlite"))
+        let note = ObsidianVaultNote(
+            slug: "direct-delete-notification",
+            title: "直接删除通知测试",
+            summary: "测试跨进程失效",
+            bodyMarkdown: "测试正文",
+            source: "user_manual"
+        )
+        db.upsertVaultNote(note, isIncognito: false)
+        let notification = expectation(description: "keyboard process receives vault note deletion")
+        let observer = AppGroupNotifications.Observer(name: AppGroupNotifications.cognitiveMemoryChanged) {
+            notification.fulfill()
+        }
+        defer { withExtendedLifetime(observer) {} }
+
+        db.deleteVaultNote(slug: note.slug)
+
+        wait(for: [notification], timeout: 1.0)
+        XCTAssertNil(db.fetchVaultNote(slug: note.slug))
+    }
+
+    func testClearingAllCognitiveDataBroadcastsCrossProcessCacheInvalidation() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lingxi-clear-memory-notification-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let db = AICognitiveMemoryDB(url: directory.appendingPathComponent("memory.sqlite"))
+        db.upsertMemory(CognitiveMemoryFact(
+            id: "clear-all-notification-id",
+            category: "偏好",
+            memoryKey: "clear_all_notification_test",
+            content: "清空通知测试",
+            source: "user_manual"
+        ), isIncognito: false)
+        let notification = expectation(description: "keyboard process receives clear-all invalidation")
+        let observer = AppGroupNotifications.Observer(name: AppGroupNotifications.cognitiveMemoryChanged) {
+            notification.fulfill()
+        }
+        defer { withExtendedLifetime(observer) {} }
+
+        db.clearAllData()
+
+        wait(for: [notification], timeout: 1.0)
+        XCTAssertTrue(db.fetchMemories().isEmpty)
+        XCTAssertTrue(db.fetchVaultNotes().isEmpty)
     }
 
     func testCrossProcessDeletionNotificationInvalidatesCachedPromptContext() throws {

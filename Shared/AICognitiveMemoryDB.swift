@@ -375,15 +375,19 @@ final class AICognitiveMemoryDB {
     }
 
     func restore(data: Data) throws {
+        var didRestore = false
         lock.lock()
         defer {
             lock.unlock()
             AmbientContextRecallEngine.invalidateCache()
+            if didRestore {
+                AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)
+            }
         }
         guard let db else { throw SQLiteSnapshot.SnapshotError.unavailable }
         try SQLiteSnapshot.restore(data, to: db, requiredTables: ["typing_events", "learned_memories", "autopilot_decisions", "vocab_learning_log", "vault_notes", "vault_links"])
-        cachedPromptBlock = ""
-        cachedPromptBlockAt = 0
+        didRestore = true
+        invalidatePromptCacheUnsafe()
     }
 
     private func openAndMigrateIfNeeded() {
@@ -883,7 +887,9 @@ final class AICognitiveMemoryDB {
                 }
                 return sqlite3_step(stmt) == SQLITE_DONE
             }
-            let memoryDeleted = executeBoundDelete("DELETE FROM learned_memories WHERE id = ?;", id)
+            let memoryDeleteSucceeded = executeBoundDelete("DELETE FROM learned_memories WHERE id = ?;", id)
+            let didDeleteMemory = memoryDeleteSucceeded && sqlite3_changes(db) > 0
+            let personaDigest = didDeleteMemory ? (getMeta("persona_digest") ?? "") : ""
             let mirrorSlug = Self.manualMemoryVaultSlug(for: id)
             var deletedMirrorSlugs: [String] = []
             let mirrorDeleteSucceeded = executeBoundDelete(
@@ -893,6 +899,12 @@ final class AICognitiveMemoryDB {
             if mirrorDeleteSucceeded, sqlite3_changes(db) > 0 {
                 deletedMirrorSlugs.append(mirrorSlug)
             }
+            let personaDigestDeleteSucceeded = !didDeleteMemory || executeBoundDelete(
+                    "DELETE FROM autopilot_meta WHERE meta_key = ?;",
+                    "persona_digest"
+                )
+            let personaDigestNoteScrubSucceeded = !didDeleteMemory
+                || scrubGeneratedPersonaDigestNoteUnsafe(removing: personaDigest)
 
             var legacyDeleteSucceeded = true
             if let legacyMirror, legacyMirror.slug != mirrorSlug {
@@ -920,7 +932,9 @@ final class AICognitiveMemoryDB {
             let linksDeleted = deletedMirrorSlugs.allSatisfy {
                 executeBoundDelete("DELETE FROM vault_links WHERE from_slug = ? OR to_slug = ?;", $0)
             }
-            if legacyLookupSucceeded && memoryDeleted && mirrorDeleteSucceeded && legacyDeleteSucceeded && linksDeleted {
+            if legacyLookupSucceeded && memoryDeleteSucceeded && mirrorDeleteSucceeded
+                && personaDigestDeleteSucceeded && personaDigestNoteScrubSucceeded
+                && legacyDeleteSucceeded && linksDeleted {
                 deletionCommitted = sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK
                 if !deletionCommitted {
                     sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
@@ -1494,17 +1508,21 @@ final class AICognitiveMemoryDB {
 
     func deleteVaultNote(slug: String) {
         let key = Self.normalizeSlug(slug)
+        var didDeleteNote = false
         lock.lock()
         defer {
             lock.unlock()
             AmbientContextRecallEngine.invalidateCache()
+            if didDeleteNote {
+                AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)
+            }
         }
         openAndMigrateIfNeeded()
         guard let db else { return }
-        for sql in [
+        for (index, sql) in [
             "DELETE FROM vault_notes WHERE slug = ?;",
             "DELETE FROM vault_links WHERE from_slug = ? OR to_slug = ?;"
-        ] {
+        ].enumerated() {
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 defer { sqlite3_finalize(stmt) }
@@ -1512,7 +1530,10 @@ final class AICognitiveMemoryDB {
                 if sql.contains("OR") {
                     sqlite3_bind_text(stmt, 2, key, -1, Self.sqliteTransient)
                 }
-                sqlite3_step(stmt)
+                let result = sqlite3_step(stmt)
+                if index == 0, result == SQLITE_DONE, sqlite3_changes(db) > 0 {
+                    didDeleteNote = true
+                }
             }
         }
         invalidatePromptCacheUnsafe()
@@ -1639,12 +1660,18 @@ final class AICognitiveMemoryDB {
     }
 
     func clearAllData() {
+        var shouldNotify = false
         lock.lock()
         defer {
             lock.unlock()
             AmbientContextRecallEngine.invalidateCache()
+            if shouldNotify {
+                AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)
+            }
         }
         openAndMigrateIfNeeded()
+        guard db != nil else { return }
+        shouldNotify = true
         execUnsafe("DELETE FROM typing_events;")
         execUnsafe("DELETE FROM learned_memories;")
         execUnsafe("DELETE FROM autopilot_decisions;")
@@ -1675,6 +1702,37 @@ final class AICognitiveMemoryDB {
     private func colString(_ stmt: OpaquePointer, _ idx: Int32) -> String {
         guard let cstr = sqlite3_column_text(stmt, idx) else { return "" }
         return String(cString: cstr)
+    }
+
+    private func scrubGeneratedPersonaDigestNoteUnsafe(removing digest: String) -> Bool {
+        guard var note = fetchVaultNote(slug: "AI 个人记忆总览") else { return true }
+        guard note.source == "local_auto" else { return true }
+        guard let db else { return false }
+
+        note.summary = "本机个人档案索引。"
+        note.bodyMarkdown = note.bodyMarkdown
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("- 核心画像：") }
+            .map { line in
+                digest.isEmpty ? line : line.replacingOccurrences(of: digest, with: "")
+            }
+            .joined(separator: "\n")
+
+        var stmt: OpaquePointer?
+        let sql = """
+        UPDATE vault_notes
+        SET summary = ?, body_markdown = ?, updated_at = ?
+        WHERE slug = ? AND source = 'local_auto';
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, note.summary, -1, Self.sqliteTransient)
+        sqlite3_bind_text(stmt, 2, note.bodyMarkdown, -1, Self.sqliteTransient)
+        sqlite3_bind_int64(stmt, 3, Int64(Date().timeIntervalSince1970))
+        sqlite3_bind_text(stmt, 4, note.slug, -1, Self.sqliteTransient)
+        return sqlite3_step(stmt) == SQLITE_DONE
     }
 
     private func inferDomain(for word: String) -> String {
