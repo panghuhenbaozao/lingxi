@@ -45,10 +45,18 @@ enum SQLiteSnapshot {
 
     private static func cleanupSQLiteFiles(at url: URL) {
         let fm = FileManager.default
-        try? fm.removeItem(at: url)
-        try? fm.removeItem(atPath: url.path + "-wal")
-        try? fm.removeItem(atPath: url.path + "-shm")
-        try? fm.removeItem(atPath: url.path + "-journal")
+        for (label, path) in [
+            ("快照", url.path),
+            ("WAL", url.path + "-wal"),
+            ("SHM", url.path + "-shm"),
+            ("journal", url.path + "-journal")
+        ] where fm.fileExists(atPath: path) {
+            do {
+                try fm.removeItem(atPath: path)
+            } catch {
+                Redactor.diagnose("清理 SQLite \(label) 临时文件失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     private static func withSource<T>(_ data: Data, requiredTables: Set<String>, requiredColumns: [String: Set<String>], body: (OpaquePointer) throws -> T) throws -> T {

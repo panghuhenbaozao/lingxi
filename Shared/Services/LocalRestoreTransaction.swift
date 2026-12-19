@@ -40,7 +40,11 @@ enum LocalRestoreTransaction {
             return files.count
         } catch {
             // Keep the journal if rollback is interrupted; the next attempt retries it before applying new data.
-            _ = try? recover(directory: directory, write: writer)
+            do {
+                _ = try recover(directory: directory, write: writer)
+            } catch {
+                Redactor.diagnose("恢复本地快照回滚失败：\(error.localizedDescription)")
+            }
             throw error
         }
     }

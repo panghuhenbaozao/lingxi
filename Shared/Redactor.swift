@@ -1,4 +1,5 @@
 import Foundation
+import os.log
 
 /// 日志与诊断输出脱敏器：确保密钥、令牌、敏感 URL 参数及个人隐私标识不会写入本地诊断或错误报告。
 enum Redactor {
@@ -109,6 +110,15 @@ enum Redactor {
         if components.user != nil { components.user = nil }
         if components.password != nil { components.password = nil }
         return redact(components.string ?? urlString)
+    }
+
+    private static let diagnosticsLog = OSLog(subsystem: "com.lingxi.ime", category: "diagnostics")
+
+    /// 将诊断信息经脱敏后写入系统日志（不落正文、不联网），避免关键异常被静默吞没。
+    static func diagnose(_ message: String) {
+        let safe = redact(message)
+        guard !safe.isEmpty else { return }
+        os_log("%{public}@", log: diagnosticsLog, type: .default, safe as NSString)
     }
 
     private static func passesLuhn(_ digits: String) -> Bool {

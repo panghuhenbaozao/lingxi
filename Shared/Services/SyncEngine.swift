@@ -109,7 +109,13 @@ public final class SnapshotSyncSource: SyncDataSource {
             guard let entry = entries.first(where: { $0.namespace == change.namespace }) else { continue }
             let url = AppGroup.fileURL(entry.fileName)
             if change.tombstone {
-                try? FileManager.default.removeItem(at: url)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    do {
+                        try FileManager.default.removeItem(at: url)
+                    } catch {
+                        Redactor.diagnose("清理同步快照文件失败：\(error.localizedDescription)")
+                    }
+                }
             } else {
                 // 绝对禁止将未解密的 LXE1/LXE2 密文覆写进本地 JSON 配置文件
                 if Self.rawCiphertextPrefixes.contains(where: { change.ciphertext.starts(with: $0) }) {
