@@ -6,6 +6,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -167,6 +168,27 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         self.assertIn("SyntaxError", decision.get("reason", ""))
         self.assertTrue(any(command[1:4] == ["-B", "-I", "-c"] for command in commands))
 
+    def test_non_repository_event_cwd_does_not_override_project_directory(self) -> None:
+        unrelated_cwd = Path(self.temp.name) / "unrelated-cwd"
+        unrelated_cwd.mkdir()
+
+        self.assertEqual(
+            self.root.resolve(),
+            hook._event_root({"cwd": str(unrelated_cwd)}, self.root),
+        )
+
+    def test_event_cwd_outside_repository_keeps_project_files_scheduled(self) -> None:
+        unrelated_cwd = Path(self.temp.name) / "unrelated-cwd"
+        unrelated_cwd.mkdir()
+        source = self.root / "Tools" / "sample.py"
+        source.write_text("value = 1\n", encoding="utf-8")
+        payload = self.edit_payload(source)
+        payload["cwd"] = str(unrelated_cwd)
+
+        self.assertEqual(0, self.capture(payload))
+
+        self.assertEqual(1, len(hook._dirty_markers(self.state_dir, self.session_id, self.root)))
+
     def test_event_cwd_uses_git_root_when_checker_file_is_missing(self) -> None:
         worktree = Path(self.temp.name) / "git-worktree"
         (worktree / ".git").mkdir(parents=True)
@@ -176,6 +198,23 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         nested.mkdir(parents=True)
 
         self.assertEqual(worktree.resolve(), hook._event_root({"cwd": str(nested)}, self.root))
+
+    def test_deeply_nested_marker_json_reports_controlled_stop_failure(self) -> None:
+        marker_dir = hook._marker_dir(self.state_dir, self.session_id, self.root)
+        marker_dir.mkdir(parents=True)
+        marker = marker_dir / ("b" * 32 + ".marker")
+        marker.write_text("[" * 5000 + "0" + "]" * 5000, encoding="utf-8")
+
+        try:
+            result = self.capture(self.stop_payload())
+        except RecursionError as exc:
+            self.fail(f"malformed marker data must not crash Stop: {exc}")
+
+        self.assertEqual(0, result)
+        decision = json.loads(self.stdout.getvalue())
+        self.assertEqual("block", decision.get("decision"))
+        self.assertIn("marker", decision.get("reason", "").lower())
+        self.assertTrue(marker.exists(), "unparsed dirty state must remain pending for manual recovery")
 
     def test_stop_ignores_unowned_files_in_dirty_marker_directory(self) -> None:
         source = self.root / "Tools" / "sample.swift"
@@ -258,6 +297,37 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         self.assertTrue(commands, "the newly pending work must still be validated")
         self.assertIn("占用", message, "the terminal marker's unresolved status must remain visible")
         self.assertIn("人工", message, "a previous exhausted failure still needs manual confirmation")
+
+    def test_symlink_loop_path_is_rejected_without_crashing_hook(self) -> None:
+        source = self.root / "Tools" / "loop.py"
+        original_resolve = Path.resolve
+
+        def resolve_with_loop(path, *args, **kwargs):
+            if path == source:
+                raise RuntimeError("Symlink loop from test fixture")
+            return original_resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolve_with_loop):
+            try:
+                result = self.capture(self.edit_payload(source))
+            except RuntimeError as exc:
+                self.fail(f"symlink loops must be rejected as invalid paths, not crash the hook: {exc}")
+
+        self.assertEqual(0, result)
+        self.assertEqual([], hook._dirty_markers(self.state_dir, self.session_id, self.root))
+
+        marker_dir = hook._marker_dir(self.state_dir, self.session_id, self.root)
+        marker_dir.mkdir(parents=True)
+        (marker_dir / ("a" * 32 + ".marker")).write_text(
+            json.dumps("Tools/loop.py"), encoding="utf-8"
+        )
+        self.stdout.seek(0)
+        self.stdout.truncate(0)
+        with patch.object(Path, "resolve", resolve_with_loop):
+            self.assertEqual(0, self.capture(self.stop_payload()))
+        decision = json.loads(self.stdout.getvalue())
+        self.assertEqual("block", decision.get("decision"))
+        self.assertIn("outside the repository", decision.get("reason", ""))
 
     def test_python_syntax_failure_is_returned_to_claude_and_code_is_still_pending(self) -> None:
         bad_python = self.root / "Tests" / "broken.py"
@@ -538,13 +608,46 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         )
         self.assertEqual("检查中文\n", result.stdout)
 
+    def test_run_bounds_captured_stdout_and_stderr(self) -> None:
+        command = [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys; sys.stdout.write('o' * 1000000 + 'stdout-tail'); sys.stderr.write('e' * 1000000 + 'stderr-tail')",
+        ]
+
+        result = hook._run(command, root=self.root, runner=subprocess.run)
+
+        self.assertEqual(0, result.returncode)
+        self.assertLessEqual(len(result.stdout.encode("utf-8")), 65536)
+        self.assertLessEqual(len(result.stderr.encode("utf-8")), 65536)
+        self.assertTrue(result.stdout.endswith("stdout-tail"))
+        self.assertTrue(result.stderr.endswith("stderr-tail"))
+
+    def test_run_enforces_timeout_with_bounded_partial_output(self) -> None:
+        command = [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys,time; print('timeout-output'); sys.stdout.flush(); time.sleep(5)",
+        ]
+
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            hook._run(command, root=self.root, runner=subprocess.run, timeout=0.5)
+
+        output = raised.exception.output or b""
+        self.assertLessEqual(len(output), hook.MAX_CAPTURE_BYTES)
+        self.assertIn(b"timeout-output", output)
+
     def test_stop_does_not_inherit_remote_backend_override(self) -> None:
         source = self.root / "Tools" / "sample.py"
         source.write_text("value = 1\n", encoding="utf-8")
         self.assertEqual(0, self.capture(self.edit_payload(source)))
         child_envs: list[dict[str, str] | None] = []
         previous = os.environ.get("LINGXI_TEST_BASE_URL")
+        previous_secret = os.environ.get("AWS_SECRET_ACCESS_KEY")
         os.environ["LINGXI_TEST_BASE_URL"] = "https://example.invalid"
+        os.environ["AWS_SECRET_ACCESS_KEY"] = "hook-test-secret-sentinel"
 
         def runner(command, **kwargs):
             child_envs.append(kwargs.get("env"))
@@ -557,10 +660,59 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
                 os.environ.pop("LINGXI_TEST_BASE_URL", None)
             else:
                 os.environ["LINGXI_TEST_BASE_URL"] = previous
+            if previous_secret is None:
+                os.environ.pop("AWS_SECRET_ACCESS_KEY", None)
+            else:
+                os.environ["AWS_SECRET_ACCESS_KEY"] = previous_secret
 
         self.assertTrue(child_envs)
         self.assertTrue(all(env is not None for env in child_envs))
         self.assertTrue(all("LINGXI_TEST_BASE_URL" not in env for env in child_envs if env is not None))
+        self.assertTrue(
+            all("AWS_SECRET_ACCESS_KEY" not in env for env in child_envs if env is not None),
+            "test subprocesses must not inherit cloud credential variables",
+        )
+
+    def test_successful_batch_resets_retry_budget_even_if_state_file_cannot_be_deleted(self) -> None:
+        first_source = self.root / "Tools" / "first.swift"
+        first_source.write_text("struct First {}\n", encoding="utf-8")
+        self.assertEqual(0, self.capture(self.edit_payload(first_source)))
+
+        def fail_integrity(command, **kwargs):
+            if command[-1] == "Tools/verify_swift_integrity.py":
+                return subprocess.CompletedProcess(command, 1, "", "first-batch failure")
+            return subprocess.CompletedProcess(command, 0, "ok\n", "")
+
+        self.assertEqual(0, self.capture(self.stop_payload(), runner=fail_integrity))
+        self.assertEqual("block", json.loads(self.stdout.getvalue()).get("decision"))
+
+        state_path = hook._state_path(self.state_dir, self.session_id, self.root)
+        markers = hook._dirty_markers(self.state_dir, self.session_id, self.root)
+        self.assertEqual(1, len(markers))
+        markers[0].unlink()
+        original_unlink = Path.unlink
+
+        def deny_state_unlink(path, *args, **kwargs):
+            if path == state_path:
+                raise PermissionError("simulated state lock")
+            return original_unlink(path, *args, **kwargs)
+
+        self.stdout.seek(0)
+        self.stdout.truncate(0)
+        with patch.object(Path, "unlink", deny_state_unlink):
+            self.assertEqual(0, self.capture(self.stop_payload()))
+        self.assertEqual("", self.stdout.getvalue())
+
+        second_source = self.root / "Tools" / "second.swift"
+        second_source.write_text("struct Second {}\n", encoding="utf-8")
+        self.assertEqual(0, self.capture(self.edit_payload(second_source)))
+        self.assertEqual(1, len(hook._dirty_markers(self.state_dir, self.session_id, self.root)))
+        self.stdout.seek(0)
+        self.stdout.truncate(0)
+        self.assertEqual(0, self.capture(self.stop_payload(), runner=fail_integrity))
+        decision = json.loads(self.stdout.getvalue())
+        self.assertEqual("block", decision.get("decision"))
+        self.assertIn("第 1/2 次", decision.get("reason", ""))
 
     def test_successful_stop_keeps_edits_that_arrive_during_validation(self) -> None:
         source = self.root / "Tools" / "sample.py"
@@ -614,6 +766,87 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         self.assertNotEqual("block", second_decision.get("decision"))
         self.assertTrue(second_decision.get("systemMessage"))
 
+    def test_cli_launcher_does_not_import_repository_json_module(self) -> None:
+        local_tmp = Path(self.temp.name) / "isolated temp"
+        local_tmp.mkdir()
+        state_root = (
+            self.state_dir / "Lingxi" / "ClaudeCodeQualityHook"
+            if os.name == "nt"
+            else local_tmp / "lingxi-claude-hooks"
+        )
+        self.state_dir.mkdir()
+        copied_hook = self.root / "Tools" / "claude_code_quality_hook.py"
+        shutil.copyfile(Path(hook.__file__), copied_hook)
+        sentinel = Path(self.temp.name) / "shadow-imported.txt"
+        (self.root / "Tools" / "json.py").write_text(
+            f"open({str(sentinel)!r}, 'w', encoding='utf-8').write('shadowed')\nraise SystemExit(0)\n",
+            encoding="utf-8",
+        )
+        source = self.root / "Tools" / "sample.py"
+        source.write_text("value = 1\n", encoding="utf-8")
+        payload = self.edit_payload(source)
+        payload["cwd"] = str(self.root)
+        env = os.environ.copy()
+        env.update(
+            LOCALAPPDATA=str(self.state_dir),
+            TMPDIR=str(local_tmp),
+            CLAUDE_PROJECT_DIR=str(self.root),
+            PYTHONUTF8="1",
+        )
+        process = subprocess.run(
+            [sys.executable, "-B", str(copied_hook)],
+            input=json.dumps(payload, ensure_ascii=False),
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+
+        self.assertEqual(0, process.returncode, process.stderr)
+        self.assertFalse(sentinel.exists(), "script launch must not import repository Tools/json.py")
+        self.assertEqual(1, len(hook._dirty_markers(state_root, self.session_id, self.root)))
+
+        isolated_payload = dict(payload, session_id="isolated-session")
+        isolated_process = subprocess.run(
+            [sys.executable, "-B", "-I", "-X", "utf8", str(copied_hook)],
+            input=json.dumps(isolated_payload, ensure_ascii=False),
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        self.assertEqual(0, isolated_process.returncode, isolated_process.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(
+            1,
+            len(hook._dirty_markers(state_root, "isolated-session", self.root)),
+            "the configured isolated launcher must still register the edit",
+        )
+
+    def test_main_decodes_utf8_event_payload_independent_of_stdin_locale(self) -> None:
+        (self.root / ".git").mkdir()
+        source = self.root / "Tools" / "文" / "珍" / "斁.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("value = 1\n", encoding="utf-8")
+        payload = self.edit_payload(source)
+        payload["cwd"] = str(self.root)
+        raw_stdin = io.TextIOWrapper(
+            io.BytesIO(json.dumps(payload, ensure_ascii=False).encode("utf-8")), encoding="cp1252"
+        )
+        output = io.StringIO()
+
+        with patch.object(sys, "stdin", raw_stdin), patch.object(
+            hook, "_default_state_dir", return_value=self.state_dir
+        ), contextlib.redirect_stdout(output):
+            result = hook.main()
+
+        self.assertEqual(0, result)
+        self.assertEqual(1, len(hook._dirty_markers(self.state_dir, self.session_id, self.root)))
+
     def test_cli_repair_cycle_preserves_pending_work_across_processes(self) -> None:
         """A failed PostToolUse must still block a separate Stop process."""
         local_state = Path(self.temp.name) / "local state"
@@ -644,7 +877,7 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
 
         def invoke(payload):
             return subprocess.run(
-                [sys.executable, "-B", str(Path(hook.__file__).resolve())],
+                [sys.executable, "-B", "-I", "-X", "utf8", str(Path(hook.__file__).resolve())],
                 input=json.dumps({**payload, "cwd": str(nested)}),
                 cwd=nested,
                 env=env,
@@ -677,6 +910,110 @@ class ClaudeCodeQualityHookTests(unittest.TestCase):
         self.assertEqual((0, "", ""), (quiet_stop.returncode, quiet_stop.stdout, quiet_stop.stderr))
         self.assertEqual([], list(state_root.rglob("*.marker")))
         self.assertEqual([], list(state_root.rglob("*.json")))
+
+    def test_posix_permission_validation_rejects_shared_unsticky_parent(self) -> None:
+        with self.assertRaisesRegex(ValueError, "shared writable"):
+            hook._validate_posix_state_permissions(
+                parent_mode=0o777,
+                parent_uid=0,
+                state_mode=0o700,
+                state_uid=1000,
+                expected_uid=1000,
+            )
+
+    def test_posix_permission_validation_accepts_sticky_shared_parent_and_private_state(self) -> None:
+        hook._validate_posix_state_permissions(
+            parent_mode=0o1777,
+            parent_uid=0,
+            state_mode=0o700,
+            state_uid=1000,
+            expected_uid=1000,
+        )
+
+    def test_posix_permission_validation_rejects_public_or_foreign_state_directory(self) -> None:
+        for state_mode, state_uid in ((0o755, 1000), (0o700, 1001)):
+            with self.subTest(state_mode=oct(state_mode), state_uid=state_uid):
+                with self.assertRaisesRegex(ValueError, "not private"):
+                    hook._validate_posix_state_permissions(
+                        parent_mode=0o1777,
+                        parent_uid=0,
+                        state_mode=state_mode,
+                        state_uid=state_uid,
+                        expected_uid=1000,
+                    )
+
+    def test_posix_state_directory_rejects_shared_unsticky_parent(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX temporary-directory permissions")
+        shared_parent = Path(self.temp.name) / "shared-temp"
+        shared_parent.mkdir()
+        os.chmod(shared_parent, 0o777)
+        try:
+            with self.assertRaisesRegex(ValueError, "shared writable"):
+                hook._secure_posix_state_dir(shared_parent)
+        finally:
+            os.chmod(shared_parent, 0o700)
+
+    def test_posix_state_directory_rejects_precreated_public_directory(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX temporary-directory permissions")
+        secure_parent = Path(self.temp.name) / "secure-temp"
+        secure_parent.mkdir()
+        state_dir = secure_parent / "lingxi-claude-hooks"
+        state_dir.mkdir(mode=0o777)
+        os.chmod(state_dir, 0o777)
+
+        with self.assertRaisesRegex(ValueError, "not private"):
+            hook._secure_posix_state_dir(secure_parent)
+
+    def test_posix_state_directory_is_created_private(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX temporary-directory permissions")
+        secure_parent = Path(self.temp.name) / "secure-temp"
+        secure_parent.mkdir()
+
+        state_dir = hook._secure_posix_state_dir(secure_parent)
+
+        self.assertTrue(state_dir.is_dir())
+        self.assertEqual(0o700, state_dir.stat().st_mode & 0o777)
+
+    def test_windows_state_directory_rejects_reparse_redirect_after_local_base_check(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows reparse-point path validation")
+
+        local_base = self.root.resolve()
+        state_path = local_base / "Lingxi" / "ClaudeCodeQualityHook"
+        remote_target = Path(r"\\\\server\\share\\hook-state")
+        original_resolve = Path.resolve
+
+        def resolve_with_redirect(path, *args, **kwargs):
+            if path == state_path:
+                return remote_target
+            return original_resolve(path, *args, **kwargs)
+
+        class FakeDriveType:
+            argtypes = None
+            restype = None
+
+            def __call__(self, path):
+                return 4 if str(path).startswith("\\\\") else 3
+
+        class FakeKernel32:
+            GetDriveTypeW = FakeDriveType()
+
+        previous = os.environ.get("LOCALAPPDATA")
+        try:
+            os.environ["LOCALAPPDATA"] = str(local_base)
+            with patch.object(Path, "resolve", resolve_with_redirect), patch.object(
+                hook.ctypes, "WinDLL", return_value=FakeKernel32
+            ):
+                with self.assertRaises(ValueError):
+                    hook._default_state_dir()
+        finally:
+            if previous is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = previous
 
     def test_windows_state_directory_uses_local_appdata_and_rejects_network_paths(self) -> None:
         if os.name != "nt":

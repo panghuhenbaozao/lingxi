@@ -8,13 +8,32 @@ It excludes Xcode, the slower engine prototype, and the server self-test.
 """
 from __future__ import annotations
 
+import sys
+
+# When launched as a script, Python puts Tools/ on sys.path before importing
+# this file. Remove that repository-controlled import location before loading
+# standard libraries such as json or subprocess.
+if __name__ == "__main__" and sys.path:
+    script_path = __file__
+    separator = max(script_path.rfind("/"), script_path.rfind("\\"))
+    script_directory = script_path[:separator] if separator >= 0 else ""
+    first_path = sys.path[0]
+    matches_script_directory = (
+        first_path.casefold() == script_directory.casefold()
+        if sys.platform == "win32"
+        else first_path == script_directory
+    )
+    if matches_script_directory:
+        sys.path.pop(0)
+
 import ctypes
 import hashlib
 import json
 import os
+import stat
 import subprocess
-import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +43,8 @@ MAX_STOP_ATTEMPTS = 2
 COMMAND_TIMEOUT_SECONDS = 180
 STOP_BUDGET_SECONDS = 240
 STATE_RETENTION_SECONDS = 30 * 24 * 60 * 60
+MAX_MARKER_BYTES = 256 * 1024
+MAX_CAPTURE_BYTES = 64 * 1024
 CODE_EXTENSIONS = {".py", ".js", ".mjs", ".swift"}
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -35,9 +56,60 @@ def _state_key(session_id: str, root: Path) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
+def _validate_posix_state_permissions(
+    *,
+    parent_mode: int,
+    parent_uid: int,
+    state_mode: int,
+    state_uid: int,
+    expected_uid: int,
+) -> None:
+    shared_write_bits = parent_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    parent_is_writable = bool(shared_write_bits)
+    sticky_shared_parent = bool(parent_mode & stat.S_ISVTX and shared_write_bits)
+    if parent_is_writable and not sticky_shared_parent:
+        raise ValueError("Hook temp directory is shared writable without sticky protection")
+    if parent_uid != expected_uid and not sticky_shared_parent:
+        raise ValueError("Hook temp directory is not owned by the current user")
+    if state_uid != expected_uid or state_mode & 0o077:
+        raise ValueError("Hook state directory is not private to the current user")
+
+
+def _secure_posix_state_dir(temp_root: Path) -> Path:
+    try:
+        resolved_parent = temp_root.resolve(strict=True)
+        parent_info = resolved_parent.stat()
+        expected_uid = os.geteuid()
+        _validate_posix_state_permissions(
+            parent_mode=parent_info.st_mode,
+            parent_uid=parent_info.st_uid,
+            state_mode=0o700,
+            state_uid=expected_uid,
+            expected_uid=expected_uid,
+        )
+        state_dir = resolved_parent / "lingxi-claude-hooks"
+        try:
+            state_dir.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        state_info = state_dir.lstat()
+        if stat.S_ISLNK(state_info.st_mode) or not stat.S_ISDIR(state_info.st_mode):
+            raise ValueError("Hook state path must be a real directory")
+        _validate_posix_state_permissions(
+            parent_mode=parent_info.st_mode,
+            parent_uid=parent_info.st_uid,
+            state_mode=state_info.st_mode,
+            state_uid=state_info.st_uid,
+            expected_uid=expected_uid,
+        )
+        return state_dir.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Could not secure POSIX hook state directory: {exc}") from exc
+
+
 def _default_state_dir() -> Path:
     if os.name != "nt":
-        return Path(tempfile.gettempdir()) / "lingxi-claude-hooks"
+        return _secure_posix_state_dir(Path(tempfile.gettempdir()))
 
     local_appdata = os.environ.get("LOCALAPPDATA", "")
     base = Path(local_appdata)
@@ -53,9 +125,14 @@ def _default_state_dir() -> Path:
         get_drive_type.restype = ctypes.c_uint
         if not base.drive or get_drive_type(str(base.anchor)) != 3:
             raise ValueError("LOCALAPPDATA must be on a fixed local drive")
+        state_dir = (base / "Lingxi" / "ClaudeCodeQualityHook").resolve()
+        if not state_dir.drive or str(state_dir).startswith(("\\\\", "//")):
+            raise ValueError("Hook state directory must resolve to a local path")
+        if get_drive_type(str(state_dir.anchor)) != 3:
+            raise ValueError("Hook state directory must be on a fixed local drive")
     except (AttributeError, OSError, RuntimeError) as exc:
         raise ValueError("Could not verify that LOCALAPPDATA is on a fixed local drive") from exc
-    return base.resolve() / "Lingxi" / "ClaudeCodeQualityHook"
+    return state_dir
 
 
 def _is_hex_id(value: str, length: int) -> bool:
@@ -92,12 +169,22 @@ def _mark_dirty(state_dir: Path, session_id: str, root: Path, path: Path) -> Non
 def _marker_paths(markers: Sequence[Path], root: Path) -> list[Path]:
     paths: list[Path] = []
     for marker in markers:
-        raw = marker.read_text(encoding="utf-8")
+        with marker.open("rb") as stream:
+            raw_bytes = stream.read(MAX_MARKER_BYTES + 1)
+        if len(raw_bytes) > MAX_MARKER_BYTES:
+            raise ValueError(f"Dirty marker is too large: {marker.name}")
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Dirty marker is not UTF-8: {marker.name}") from exc
         if not raw:
             # Markers from older versions have no file identity. Ignore only
             # those markers so newer markers in the same batch are still checked.
             continue
-        relative = json.loads(raw)
+        try:
+            relative = json.loads(raw)
+        except RecursionError as exc:
+            raise ValueError(f"Dirty marker is nested too deeply: {marker.name}") from exc
         if not isinstance(relative, str) or not relative:
             raise ValueError(f"Invalid dirty marker: {marker.name}")
         path = _inside_root(root, relative)
@@ -144,10 +231,11 @@ def _save_state(state_dir: Path, session_id: str, root: Path, state: Mapping[str
 
 
 def _clear_state(state_dir: Path, session_id: str, root: Path) -> None:
+    path = _state_path(state_dir, session_id, root)
     try:
-        _state_path(state_dir, session_id, root).unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
     except OSError:
-        pass
+        _save_state(state_dir, session_id, root, {"attempts": 0, "terminal_markers": []})
 
 
 def _cleanup_expired_state(
@@ -243,10 +331,6 @@ def _event_root(payload: Mapping[str, Any], project_dir: Path) -> Path:
             repository_root = _find_repository_root(candidate)
             if repository_root is not None:
                 return repository_root
-            try:
-                return candidate.resolve(strict=True)
-            except (OSError, RuntimeError):
-                pass
     repository_root = _find_repository_root(project_dir)
     if repository_root is not None:
         return repository_root
@@ -265,8 +349,73 @@ def _inside_root(root: Path, candidate: str) -> Path | None:
         resolved = path.resolve()
         resolved.relative_to(resolved_root)
         return resolved
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _capture_tail(stream: Any, tail: bytearray) -> None:
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                return
+            tail.extend(chunk)
+            if len(tail) > MAX_CAPTURE_BYTES:
+                del tail[: len(tail) - MAX_CAPTURE_BYTES]
+    except (OSError, ValueError):
+        return
+
+
+def _decode_output(tail: bytearray) -> str:
+    return bytes(tail).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _run_bounded_process(
+    command: Sequence[str],
+    *,
+    root: Path,
+    env: Mapping[str, str],
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    argv = list(command)
+    stdout_tail = bytearray()
+    stderr_tail = bytearray()
+    with subprocess.Popen(
+        argv,
+        cwd=root,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(env),
+    ) as process:
+        assert process.stdout is not None and process.stderr is not None
+        readers = (
+            threading.Thread(target=_capture_tail, args=(process.stdout, stdout_tail), daemon=True),
+            threading.Thread(target=_capture_tail, args=(process.stderr, stderr_tail), daemon=True),
+        )
+        for reader in readers:
+            reader.start()
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            returncode = process.wait()
+            for reader in readers:
+                reader.join(timeout=1)
+            raise subprocess.TimeoutExpired(
+                argv,
+                timeout,
+                output=bytes(stdout_tail),
+                stderr=bytes(stderr_tail),
+            )
+        for reader in readers:
+            reader.join(timeout=1)
+    return subprocess.CompletedProcess(
+        argv,
+        returncode,
+        _decode_output(stdout_tail),
+        _decode_output(stderr_tail),
+    )
 
 
 def _run(
@@ -276,12 +425,24 @@ def _run(
     runner: Runner,
     timeout: int = COMMAND_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    child_env = os.environ.copy()
-    child_env.pop("LINGXI_TEST_BASE_URL", None)
-    child_env.pop("LINGXI_TEST_ADMIN_TOKEN", None)
-    child_env.pop("PYTHONUTF8", None)
-    child_env.pop("PYTHONIOENCODING", None)
+    allowed_environment = {
+        "appdata", "comspec", "homedrive", "homepath", "home", "lang", "lc_all",
+        "lc_ctype", "lc_messages", "localappdata", "os", "path", "pathext",
+        "processor_architecture", "programdata", "systemdrive", "systemroot", "temp",
+        "tmp", "tmpdir", "tz", "userprofile", "windir",
+    }
+    child_env = {
+        name: value for name, value in os.environ.items()
+        if name.casefold() in allowed_environment
+    }
     child_env["PYTHONUTF8"] = "1"
+    if runner is subprocess.run:
+        return _run_bounded_process(
+            command,
+            root=root,
+            env=child_env,
+            timeout=timeout,
+        )
     return runner(
         list(command),
         cwd=root,
@@ -442,7 +603,13 @@ def _handle_stop(
                 )
             )
         else:
-            _clear_state(state_dir, session_id, root)
+            try:
+                _clear_state(state_dir, session_id, root)
+            except OSError as exc:
+                return _report_stop_issue(
+                    payload,
+                    f"无法重置本地自动检查状态。{type(exc).__name__}: {exc}",
+                )
         return 0
 
     attempts = int(state.get("attempts", 0))
@@ -482,10 +649,7 @@ def _handle_stop(
             if marker.name not in active_names and marker.name not in state["terminal_markers"]
         ]
         try:
-            if state["terminal_markers"]:
-                _save_state(state_dir, session_id, root, state)
-            else:
-                _clear_state(state_dir, session_id, root)
+            _save_state(state_dir, session_id, root, state)
         except OSError as exc:
             return _report_stop_issue(
                 payload,
@@ -595,7 +759,12 @@ def handle_event(
 
 def main() -> int:
     try:
-        payload = json.load(sys.stdin)
+        stdin_buffer = getattr(sys.stdin, "buffer", None)
+        if stdin_buffer is None:
+            raw_input = sys.stdin.read()
+            payload = json.loads(raw_input)
+        else:
+            payload = json.loads(stdin_buffer.read().decode("utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError):
         return 0
     if not isinstance(payload, Mapping):
