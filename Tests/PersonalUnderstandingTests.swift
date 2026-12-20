@@ -552,11 +552,11 @@ final class PersonalUnderstandingTests: PrivacyIsolatedTestCase {
         XCTAssertTrue(LingxiBackup.jsonFileNames.contains(PersonalUnderstandingStore.fileName),
                       "个人理解应进入本地加密备份范围")
 
-        // 模拟另一沙盒：清空后通过 LXBRIDGE1 口令恢复
-        XCTAssertTrue(PersonalUnderstandingStore.clear())
-        XCTAssertEqual(PersonalUnderstandingStore.load(), PersonalUnderstandingProfile())
+        // 先在已保存状态下导出口令（口令携带当时快照），再模拟另一沙盒清空后通过 LXBRIDGE1 恢复
         let token = try XCTUnwrap(SideloadConfigBridge.exportLocalConfigHandoffTokenFromMainApp())
         XCTAssertTrue(token.hasPrefix(SideloadConfigBridge.tokenPrefix))
+        XCTAssertTrue(PersonalUnderstandingStore.clear())
+        XCTAssertEqual(PersonalUnderstandingStore.load(), PersonalUnderstandingProfile())
 
         XCTAssertTrue(SideloadConfigBridge.importPairingToken(token))
         let restored = PersonalUnderstandingStore.load()
