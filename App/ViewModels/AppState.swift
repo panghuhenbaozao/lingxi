@@ -20,9 +20,11 @@ final class AppState: ObservableObject {
     private let settingsSaveDebouncer = MainActorDebouncer(delay: 0.35)
     private let themeSaveDebouncer = MainActorDebouncer(delay: 0.35)
     private let aiConfigSaveDebouncer = MainActorDebouncer(delay: 0.35)
+    private let cloudConfigSaveDebouncer = MainActorDebouncer(delay: 0.35)
     private var lastPersistedSettings: LingxiSettings
     private var lastPersistedTheme: ThemeCustomization
     private var lastPersistedAIConfig: AIConfig
+    private var lastPersistedCloudConfig: CloudBackendConfig
     @Published private(set) var isSettingsReadOnlySafeMode = false
     @Published private(set) var settingsSafeModeBackupURL: URL?
 
@@ -37,7 +39,14 @@ final class AppState: ObservableObject {
                 if settings.heightPreset != oldValue.heightPreset || settings.handedness != oldValue.handedness {
                     changed += ["keyboardHeightOffset", "keySpacingScale"]
                 }
-                settings.aiAutopilotPausedKeys = Array(Set(settings.aiAutopilotPausedKeys + changed)).sorted()
+                if !changed.isEmpty {
+                    let merged = Array(Set(settings.aiAutopilotPausedKeys + changed)).sorted()
+                    if merged != settings.aiAutopilotPausedKeys {
+                        isRefreshingState = true
+                        settings.aiAutopilotPausedKeys = merged
+                        isRefreshingState = false
+                    }
+                }
             }
             settingsSaveDebouncer.schedule { [weak self] in
                 self?.persistSettingsNow()
@@ -71,11 +80,13 @@ final class AppState: ObservableObject {
     @Published var cloudConfig: CloudBackendConfig {
         didSet {
             guard !isRefreshingState, cloudConfig != oldValue else { return }
-            cloudConfig.save()
+            cloudConfigSaveDebouncer.schedule { [weak self] in
+                self?.persistCloudConfigNow()
+            }
         }
     }
-    @Published var habitProfile: UserTypingHabitProfile = TypingHabitTracker.shared.currentProfile()
-    @Published var aiInsightReport: AIAutoInsightReport? = AIAutoInsightService.loadCachedReport()
+    @Published var habitProfile: UserTypingHabitProfile = UserTypingHabitProfile()
+    @Published var aiInsightReport: AIAutoInsightReport? = nil
     @Published var isRunningAIInsight: Bool = false
     @Published var isRunningAutopilot: Bool = false
     @Published var isRunningObsidianLearn: Bool = false
@@ -88,7 +99,7 @@ final class AppState: ObservableObject {
     /// 最近 500 条明细 + 400 天按来源汇总；用量页、预算和统计页都读这一份
     @Published var aiUsage = AIUsageSnapshot()
     /// 隔离沙盒下键盘数据最近一次带回的时间
-    @Published var keyboardDataImport = KeyboardDataImportState.load()
+    @Published var keyboardDataImport = KeyboardDataImportState()
     /// 带回的数据显示键盘正在用另一个服务时，询问 App 要不要也切换；不自动切换
     @Published var keyboardServiceSuggestion: KeyboardServiceSuggestion? = nil
     /// 单一弹窗路由，杜绝多个 `.sheet(isPresented:)` 互相覆盖或吞掉弹窗
@@ -117,8 +128,8 @@ final class AppState: ObservableObject {
     @Published var customWords: [CustomWordEntry] = []
     @Published var userWords: [UserWordEntry] = []
     @Published var isKeyboardEnabled: Bool = false
-    @Published var keyboardHeartbeat: KeyboardPermissionHeartbeat? = KeyboardPermissionHeartbeat.load()
-    @Published var configTransferState = KeyboardConfigTransfer.load() {
+    @Published var keyboardHeartbeat: KeyboardPermissionHeartbeat? = nil
+    @Published var configTransferState = KeyboardConfigTransfer.State() {
         didSet { refreshConfigurationDeliveryStatus() }
     }
     @Published private(set) var configTransferStatus: KeyboardConfigTransfer.Status = .notTransferred
@@ -149,7 +160,9 @@ final class AppState: ObservableObject {
     /// 不属于某个具体页面的结果提示（例如从浏览器回到 App 完成登录），在首页底部显示
     @Published var globalToastMessage: String? = nil
     @Published var globalErrorMessage: String? = nil
-    @Published var typingStatsSummary: TypingStatsStore.Summary = TypingStatsStore.shared.summary()
+    @Published var typingStatsSummary: TypingStatsStore.Summary = TypingStatsStore.Summary(
+        totalChars: 0, totalActiveSeconds: 0, averageCharsPerMinute: 0, streakDays: 0, todayChars: 0, dayCount: 0
+    )
     @Published var customBgPreview: UIImage?
     @Published var userAvatarImage: UIImage?
     /// 各 Tab 右上角头像打开的账号页
@@ -182,7 +195,7 @@ final class AppState: ObservableObject {
     }
 
     /// 各服务最近一次测试结果（只在 App 内保存）
-    @Published var aiServiceHealth: [String: AIServiceHealthRecord] = AIServiceHealthStore.load()
+    @Published var aiServiceHealth: [String: AIServiceHealthRecord] = [:]
 
     /// 键盘已通过心跳回传确认「允许完全访问」处于开启状态
     var isKeyboardFullAccessConfirmed: Bool {
@@ -224,7 +237,9 @@ final class AppState: ObservableObject {
         self.lastPersistedTheme = initialTheme
         self.aiConfig = initialAIConfig
         self.lastPersistedAIConfig = initialAIConfig
-        self.cloudConfig = Self.loadNormalizedCloudConfig()
+        let initialCloudConfig = Self.loadNormalizedCloudConfig()
+        self.cloudConfig = initialCloudConfig
+        self.lastPersistedCloudConfig = initialCloudConfig
         refreshCriticalSessionStatus()
         if !startupErrors.isEmpty {
             globalErrorMessage = startupErrors.joined(separator: "\n")
@@ -241,6 +256,7 @@ final class AppState: ObservableObject {
         settingsSaveDebouncer.flushNow()
         themeSaveDebouncer.flushNow()
         aiConfigSaveDebouncer.flushNow()
+        cloudConfigSaveDebouncer.flushNow()
     }
 
     /// 用户完成备份或确认继续使用当前版本覆盖后，可显式退出只读安全保护模式。
@@ -302,6 +318,12 @@ final class AppState: ObservableObject {
         refreshConfigurationDeliveryStatus()
         scheduleAutoSyncIfNeeded()
         return true
+    }
+
+    private func persistCloudConfigNow() {
+        cloudConfigSaveDebouncer.cancel()
+        cloudConfig.save()
+        lastPersistedCloudConfig = cloudConfig
     }
 
     private func registerSharedContainerObservers() {
@@ -500,6 +522,7 @@ final class AppState: ObservableObject {
         aiUsage = AIUsageLedgerStore.snapshot()
         aiUsageLedger = aiUsage.entries
         keyboardDataImport = KeyboardDataImportState.load()
+        aiServiceHealth = AIServiceHealthStore.load()
         cognitiveStats = AICognitiveMemoryDB.shared.loadStats()
         loadCustomBackgroundPreview()
         loadUserAvatar()
@@ -509,6 +532,7 @@ final class AppState: ObservableObject {
         settingsSaveDebouncer.cancel()
         themeSaveDebouncer.cancel()
         aiConfigSaveDebouncer.cancel()
+        cloudConfigSaveDebouncer.cancel()
         isRefreshingState = true
         defer { isRefreshingState = false }
         settings = LingxiSettings.load(force: true)
@@ -518,6 +542,7 @@ final class AppState: ObservableObject {
         aiConfig = AIConfig.load()
         lastPersistedAIConfig = aiConfig
         cloudConfig = Self.loadNormalizedCloudConfig()
+        lastPersistedCloudConfig = cloudConfig
         refreshCriticalSessionStatus()
         refreshDeferredStores()
     }
@@ -556,7 +581,11 @@ final class AppState: ObservableObject {
                 self.refreshAll()
             } else {
                 self.habitProfile = TypingHabitTracker.shared.currentProfile()
-                self.cloudConfig = CloudBackendConfig.load()
+                self.isRefreshingState = true
+                let loadedCloud = CloudBackendConfig.load()
+                self.cloudConfig = loadedCloud
+                self.lastPersistedCloudConfig = loadedCloud
+                self.isRefreshingState = false
             }
         }
     }

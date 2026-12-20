@@ -590,11 +590,23 @@ struct ScreenshotVisionView: View {
     }
 
     private func loadFromPasteboard() {
-        // hasImages 只读类型信息，不会触发「允许粘贴」提示；确认有图片后再读取
-        if UIPasteboard.general.hasImages, let img = UIPasteboard.general.image {
-            setPreview(img, assetID: nil, fromPasteboard: true, badge: "剪贴板截屏")
-        } else {
+        // hasImages 只读类型信息，不会触发「允许粘贴」提示；确认有图片后再读取并降采样防内存暴涨
+        guard UIPasteboard.general.hasImages else {
             toast = "剪贴板里没有图片，先截屏或复制一张图片"
+            return
+        }
+        Task {
+            let downsampled: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let img = UIPasteboard.general.image else { return nil }
+                return ImageDownsampler.downsample(image: img, maxPixelSize: 1024)
+            }.value
+            await MainActor.run {
+                if let img = downsampled {
+                    setPreview(img, assetID: nil, fromPasteboard: true, badge: "剪贴板截屏")
+                } else {
+                    toast = "剪贴板里没有图片，先截屏或复制一张图片"
+                }
+            }
         }
     }
 
@@ -603,12 +615,18 @@ struct ScreenshotVisionView: View {
         defer { Task { @MainActor in self.isLoadingImage = false } }
 
         // 1. 仅在从键盘一键识图跳入时自动读取剪贴板图片，避免常规进入页面触发 iOS 16 系统「允许粘贴」弹窗
-        if autoRun, UIPasteboard.general.hasImages, let img = UIPasteboard.general.image {
-            await MainActor.run {
-                self.setPreview(img, assetID: nil, fromPasteboard: true, badge: "剪贴板截屏")
+        if autoRun, UIPasteboard.general.hasImages {
+            let pasteImg: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let img = UIPasteboard.general.image else { return nil }
+                return ImageDownsampler.downsample(image: img, maxPixelSize: 1024)
+            }.value
+            if let img = pasteImg {
+                await MainActor.run {
+                    self.setPreview(img, assetID: nil, fromPasteboard: true, badge: "剪贴板截屏")
+                }
+                await MainActor.run { self.startVisionAnalysis() }
+                return
             }
-            await MainActor.run { self.startVisionAnalysis() }
-            return
         }
 
         // 2. 自动请求相册读写权限并抓取最新一张系统截屏

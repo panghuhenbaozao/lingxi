@@ -83,7 +83,7 @@ struct CloudAccountView: View {
         .navigationTitle("灵犀账号")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showSignInSheet, onDismiss: {
-            namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+            Task { await reloadNamespaceSummaries() }
             refreshSyncKeyStatus()
         }) {
             AppleStyleSignInSheet()
@@ -123,7 +123,7 @@ struct CloudAccountView: View {
             }
         }
         .task {
-            namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+            await reloadNamespaceSummaries()
             refreshSyncKeyStatus()
             await appState.refreshHabitProfile()
         }
@@ -145,7 +145,7 @@ struct CloudAccountView: View {
             Button("退出", role: .destructive) {
                 Task {
                     await appState.signOutCloudAccount()
-                    namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+                    await reloadNamespaceSummaries()
                     statusBanner = "已退出账号，本机词库完好保留"
                 }
             }
@@ -1050,13 +1050,22 @@ struct CloudAccountView: View {
         }
     }
 
+    private func reloadNamespaceSummaries() async {
+        let summaries = await Task.detached(priority: .utility) {
+            CloudBackendClient.shared.syncNamespaceDashboardSummary()
+        }.value
+        await MainActor.run {
+            namespaceSummaries = summaries
+        }
+    }
+
     private func triggerSyncNow() async {
         guard !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
         do {
             let report = try await appState.syncCloudNow()
-            namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+            await reloadNamespaceSummaries()
             statusBanner = "同步完成：上传 \(report.pushed) 项，下载 \(report.pulled) 项"
         } catch {
             errorBanner = "同步失败：\(error.localizedDescription)"
@@ -1090,7 +1099,7 @@ struct CloudAccountView: View {
         do {
             try await CloudBackendClient.shared.deleteCloudAccountCascade()
             appState.refreshAll()
-            namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+            await reloadNamespaceSummaries()
             statusBanner = "云端账号和服务器上的数据已全部删除，本机词库保留"
         } catch {
             errorBanner = "注销失败：\(error.localizedDescription)"
@@ -1100,7 +1109,7 @@ struct CloudAccountView: View {
     /// P1-9：删除本机离线档案（清理本机会话与加密档案记录，不发任何网络请求）。
     private func deleteLocalProfile() async {
         await appState.deleteLocalAccountProfile()
-        namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+        await reloadNamespaceSummaries()
         statusBanner = "已删除本机档案，本机词库与设置保持不变"
     }
 

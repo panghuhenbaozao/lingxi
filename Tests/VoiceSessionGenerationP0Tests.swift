@@ -199,4 +199,53 @@ final class VoiceSessionGenerationP0Tests: XCTestCase {
         XCTAssertFalse(VoiceCaptureGeneration.isCurrent(cancelled, current: current), "取消后的旧回调必须被忽略")
         XCTAssertTrue(VoiceCaptureGeneration.isCurrent(current, current: current))
     }
+
+    // MARK: - 本机回环 HTTP 分片解析与安全校验
+
+    func testLoopbackHTTPFramingAndSecurityGuards() {
+        XCTAssertTrue(VoiceIPCBridge.constantTimeEqual("abc123", "abc123"))
+        XCTAssertFalse(VoiceIPCBridge.constantTimeEqual("abc123", "abc124"))
+        XCTAssertFalse(VoiceIPCBridge.constantTimeEqual("abc", "abcd"))
+
+        let body = "{\"action\":\"start\"}"
+        let raw = "POST /voice/command HTTP/1.1\r\nHost: 127.0.0.1:48921\r\nX-Lingxi-Voice-Token: secret-tok\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+        let partial = Data(raw.utf8.prefix(raw.utf8.count - 4))
+        XCTAssertEqual(VoiceIPCBridge.parseLoopbackHTTPRequest(partial), .incomplete)
+
+        guard case .complete(let req) = VoiceIPCBridge.parseLoopbackHTTPRequest(Data(raw.utf8)) else {
+            return XCTFail("完整请求应解析成功")
+        }
+        XCTAssertEqual(req.method, "POST")
+        XCTAssertEqual(req.path, "/voice/command")
+        XCTAssertEqual(String(data: req.body, encoding: .utf8), body)
+        XCTAssertNil(VoiceIPCBridge.validateLoopbackRequest(req, expectedToken: "secret-tok"))
+        XCTAssertEqual(VoiceIPCBridge.validateLoopbackRequest(req, expectedToken: "wrong-tok"), 401)
+
+        let withOrigin = VoiceIPCBridge.LoopbackHTTPRequest(
+            method: "POST",
+            path: "/voice/command",
+            headers: ["host": "127.0.0.1:48921", "origin": "https://evil.example", "x-lingxi-voice-token": "secret-tok"],
+            body: Data(body.utf8)
+        )
+        XCTAssertEqual(VoiceIPCBridge.validateLoopbackRequest(withOrigin, expectedToken: "secret-tok"), 403)
+
+        let badHost = VoiceIPCBridge.LoopbackHTTPRequest(
+            method: "GET",
+            path: "/voice/state",
+            headers: ["host": "rebind.evil.example", "x-lingxi-voice-token": "secret-tok"],
+            body: Data()
+        )
+        XCTAssertEqual(VoiceIPCBridge.validateLoopbackRequest(badHost, expectedToken: "secret-tok"), 403)
+
+        let legacyGetCmd = VoiceIPCBridge.LoopbackHTTPRequest(
+            method: "GET",
+            path: "/voice/cmd",
+            headers: ["host": "127.0.0.1:48921", "x-lingxi-voice-token": "secret-tok"],
+            body: Data()
+        )
+        XCTAssertEqual(VoiceIPCBridge.validateLoopbackRequest(legacyGetCmd, expectedToken: "secret-tok"), 405)
+
+        let huge = Data(repeating: 0x41, count: VoiceIPCBridge.maxLoopbackRequestBytes + 1)
+        XCTAssertEqual(VoiceIPCBridge.parseLoopbackHTTPRequest(huge), .payloadTooLarge)
+    }
 }

@@ -36,6 +36,8 @@ final class VoiceLiveTranslatorController: ObservableObject {
     private var translateStreamTask: Task<Void, Never>?
     private var lastTranslatedSnapshot = ""
     private var pausedBackgroundEngineWasWarm = false
+    private var sessionGen: UInt64 = 0
+    private var tapInstalled = false
 
     func selectMode(_ newMode: VoiceTranslateMode) {
         guard mode != newMode else { return }
@@ -168,15 +170,20 @@ final class VoiceLiveTranslatorController: ObservableObject {
                 restoreBackgroundEngineIfNeeded()
                 return
             }
+            sessionGen &+= 1
+            let activeGen = sessionGen
             inputNode.removeTap(onBus: 0)
+            tapInstalled = false
             // 使用 format: nil 自动匹配当前硬件采样率，蓝牙耳机切换绝不崩溃
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 req.append(buffer)
                 let level = Self.computeNormalizedLevel(from: buffer)
                 Task { @MainActor [weak self] in
-                    self?.audioLevel = level
+                    guard let self, self.sessionGen == activeGen, self.isRecording else { return }
+                    self.audioLevel = level
                 }
             }
+            tapInstalled = true
             audioEngine.prepare()
             try audioEngine.start()
 
@@ -187,7 +194,7 @@ final class VoiceLiveTranslatorController: ObservableObject {
 
             recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.sessionGen == activeGen else { return }
                     if let result {
                         let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty && text != self.transcript {
@@ -214,10 +221,14 @@ final class VoiceLiveTranslatorController: ObservableObject {
         }
     }
 
-    func stop(runFinalTranslate: Bool, aiConfig: AIConfig = AIConfig.load()) {
+    func stop(runFinalTranslate: Bool, aiConfig: AIConfig? = nil) {
+        sessionGen &+= 1
         if audioEngine.isRunning {
             audioEngine.stop()
+        }
+        if tapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
         }
         recognitionRequest?.endAudio()
         recognitionRequest = nil
@@ -230,7 +241,8 @@ final class VoiceLiveTranslatorController: ObservableObject {
         let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         if runFinalTranslate && !clean.isEmpty {
             statusText = "正在完成最终转换…"
-            triggerTranslationNow(for: clean, aiConfig: aiConfig, recordHistory: true)
+            let effectiveConfig = aiConfig ?? AIConfig.load()
+            triggerTranslationNow(for: clean, aiConfig: effectiveConfig, recordHistory: true)
         } else if clean.isEmpty {
             statusText = "点下方麦克风开始说话（\(mode.shortTitle)）"
         }

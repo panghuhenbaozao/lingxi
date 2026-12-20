@@ -9,6 +9,7 @@ final class AISpeechSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
     @Published var activeID: String?
 
     private let synth = AVSpeechSynthesizer()
+    private var currentUtterance: AVSpeechUtterance?
 
     override init() {
         super.init()
@@ -28,12 +29,14 @@ final class AISpeechSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
         let utterance = AVSpeechUtterance(string: clean)
         utterance.voice = AVSpeechSynthesisVoice(language: localeID) ?? AVSpeechSynthesisVoice(language: "zh-CN")
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        currentUtterance = utterance
         activeID = id
         isSpeaking = true
         synth.speak(utterance)
     }
 
     func stop() {
+        currentUtterance = nil
         if synth.isSpeaking {
             synth.stopSpeaking(at: .immediate)
         }
@@ -43,6 +46,8 @@ final class AISpeechSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
+            guard self.currentUtterance === utterance else { return }
+            self.currentUtterance = nil
             self.isSpeaking = false
             self.activeID = nil
         }
@@ -50,6 +55,8 @@ final class AISpeechSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDele
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
+            guard self.currentUtterance === utterance else { return }
+            self.currentUtterance = nil
             self.isSpeaking = false
             self.activeID = nil
         }

@@ -411,7 +411,10 @@ private struct DataSyncAndBackupHubView: View {
         }
         .listStyle(.insetGrouped)
         .task {
-            healthScore = EngineHealthAndSustainabilityService.shared.diagnose().healthScore
+            let score = await Task.detached(priority: .utility) {
+                EngineHealthAndSustainabilityService.shared.diagnose().healthScore
+            }.value
+            healthScore = score
         }
         .navigationTitle("云同步与加密备份")
         .navigationBarTitleDisplayMode(.inline)
@@ -872,6 +875,7 @@ struct LexiconSettingsView: View {
     // 导入 / 导出
     @State private var importTarget: ImportTarget?
     @State private var importDraft = ""
+    @State private var importValidCount = 0
     @State private var showFileImporter = false
     @State private var fileImportTarget: ImportTarget = .custom
     @State private var exportDocument: LexiconTextFile?
@@ -1134,15 +1138,17 @@ struct LexiconSettingsView: View {
         let word = newCustomWord.trimmingCharacters(in: .whitespacesAndNewlines)
         let compact = code.lowercased().replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "'", with: "")
         let editing = editingEntryID
+        let previousEntry = editing.flatMap { id in appState.customWords.first { $0.id == id } }
         let existed = editing == nil && appState.customWords.contains { $0.compactCode == compact && $0.word == word }
-        if let editing {
-            appState.deleteCustomWord(id: editing)
-        }
+        // 先写入并校验新条目，确认落盘成功后再清理旧条目，避免写入失败时丢失原条目
         appState.addCustomWord(code: code, word: word)
-        // 以「新条目确实存在」为准判断成功，而不是假定一定成功
         guard appState.customWords.contains(where: { $0.compactCode == compact && $0.word == word }) else {
             errorToast = "保存失败，请检查编码和内容"
             return
+        }
+        if let editing,
+           previousEntry == nil || previousEntry?.compactCode != compact || previousEntry?.word != word {
+            appState.deleteCustomWord(id: editing)
         }
         if editing != nil {
             toast = "已更新「\(compact)」"
@@ -1390,10 +1396,14 @@ struct LexiconSettingsView: View {
         }
     }
 
+    private func recomputeImportValidCount(for target: ImportTarget, draft: String) {
+        importValidCount = target == .custom
+            ? LexiconTSVParser.validCustomCount(draft)
+            : LexiconTSVParser.validUserCount(draft)
+    }
+
     private func importSheet(_ target: ImportTarget) -> some View {
-        let validCount = target == .custom
-            ? LexiconTSVParser.validCustomCount(importDraft)
-            : LexiconTSVParser.validUserCount(importDraft)
+        let validCount = importValidCount
         return NavigationStack {
             Form {
                 Section {
@@ -1467,6 +1477,12 @@ struct LexiconSettingsView: View {
                 } footer: {
                     Text(target.formatHint + " 已有的条目不会被删除，相同的会合并。")
                 }
+            }
+            .onAppear {
+                recomputeImportValidCount(for: target, draft: importDraft)
+            }
+            .onChange(of: importDraft) { newDraft in
+                recomputeImportValidCount(for: target, draft: newDraft)
             }
             .navigationTitle(target.title)
             .navigationBarTitleDisplayMode(.inline)

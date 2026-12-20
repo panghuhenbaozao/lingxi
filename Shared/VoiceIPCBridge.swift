@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// 语音采集会话（session generation）纯规则：键盘面板、WebKit 采集引擎与主 App 后台引擎共用同一套
 /// 单调递增 generation 语义，所有异步回调（getUserMedia、SFSpeech、翻译流、轮询、看门狗）都携带
@@ -165,6 +166,149 @@ enum VoiceIPCBridge {
     static let loopbackPort: UInt16 = 48921
     static let commandFileName = "lingxi_voice_cmd.json"
     static let stateFileName = "lingxi_voice_state.json"
+    static let loopbackTokenFileName = "lingxi_voice_loopback_token.json"
+    static let loopbackTokenHeader = "X-Lingxi-Voice-Token"
+    static let maxLoopbackRequestBytes = 16 * 1024
+
+    private struct LoopbackTokenBox: Codable {
+        let token: String
+    }
+
+    struct LoopbackHTTPRequest: Equatable {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+
+    enum LoopbackHTTPParseStatus: Equatable {
+        case incomplete
+        case payloadTooLarge
+        case malformed
+        case complete(LoopbackHTTPRequest)
+    }
+
+    /// 确保本机回环鉴权令牌存在（仅在 App Group 可用时生成并持久化 256-bit 随机令牌）。
+    @discardableResult
+    static func ensureLoopbackToken() -> String? {
+        guard AppGroup.isAvailable else { return nil }
+        if let existing = loadLoopbackToken(), !existing.isEmpty {
+            return existing
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        guard AppGroup.writeJSON(LoopbackTokenBox(token: hex), to: loopbackTokenFileName, protected: true) else {
+            return nil
+        }
+        return hex
+    }
+
+    static func loadLoopbackToken() -> String? {
+        guard AppGroup.isAvailable else { return nil }
+        guard let box = AppGroup.readJSON(LoopbackTokenBox.self, from: loopbackTokenFileName),
+              !box.token.isEmpty else {
+            return nil
+        }
+        return box.token
+    }
+
+    static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
+    /// 解析本机回环 HTTP/1.1 请求（支持分片到达、校验 Content-Length 上限，杜绝单包截断或超大包 DoS）。
+    static func parseLoopbackHTTPRequest(_ buffer: Data) -> LoopbackHTTPParseStatus {
+        if buffer.count > maxLoopbackRequestBytes {
+            return .payloadTooLarge
+        }
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+        guard let headerRange = buffer.range(of: sep) else {
+            return .incomplete
+        }
+        let headerData = buffer[..<headerRange.lowerBound]
+        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+            return .malformed
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else {
+            return .malformed
+        }
+        let reqParts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard reqParts.count >= 2 else {
+            return .malformed
+        }
+        let method = String(reqParts[0]).uppercased()
+        let rawTarget = String(reqParts[1])
+        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                headers[key] = val
+            }
+        }
+
+        var contentLength = 0
+        if let clRaw = headers["content-length"] {
+            guard let parsedLen = Int(clRaw), parsedLen >= 0 else {
+                return .malformed
+            }
+            contentLength = parsedLen
+        }
+        let totalNeeded = headerRange.upperBound + contentLength
+        if totalNeeded > maxLoopbackRequestBytes {
+            return .payloadTooLarge
+        }
+        if buffer.count < totalNeeded {
+            return .incomplete
+        }
+        let body = contentLength > 0 ? Data(buffer[headerRange.upperBound..<totalNeeded]) : Data()
+        return .complete(LoopbackHTTPRequest(method: method, path: path, headers: headers, body: body))
+    }
+
+    /// 校验回环请求的抗 CSRF/DNS Rebinding 与本地令牌鉴权；通过返回 nil，拒绝返回对应 HTTP 状态码。
+    static func validateLoopbackRequest(_ req: LoopbackHTTPRequest, expectedToken: String?) -> Int? {
+        if let origin = req.headers["origin"], !origin.isEmpty {
+            return 403
+        }
+        if let fetchSite = req.headers["sec-fetch-site"]?.lowercased(),
+           !fetchSite.isEmpty, fetchSite != "none" {
+            return 403
+        }
+        if let host = req.headers["host"]?.lowercased(), !host.isEmpty {
+            let allowedHosts: Set<String> = ["127.0.0.1:\(loopbackPort)", "127.0.0.1"]
+            if !allowedHosts.contains(host) {
+                return 403
+            }
+        }
+        if req.path == "/voice/cmd" {
+            return 405
+        }
+        if let expectedToken, !expectedToken.isEmpty {
+            guard let provided = req.headers[loopbackTokenHeader.lowercased()],
+                  constantTimeEqual(provided, expectedToken) else {
+                return 401
+            }
+        }
+        if (req.method == "GET" && req.path == "/voice/state") ||
+           (req.method == "POST" && req.path == "/voice/command") {
+            return nil
+        }
+        return 404
+    }
 
     static func writeCommandToShared(_ cmd: VoiceIPCCommand) {
         guard AppGroup.isAvailable else { return }
@@ -210,6 +354,9 @@ enum VoiceIPCBridge {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.assumesHTTP3Capable = false
+        if let token = loadLoopbackToken() {
+            req.setValue(token, forHTTPHeaderField: loopbackTokenHeader)
+        }
         do {
             NetworkAuditTracker.record(.voiceLocal)
             let (data, resp) = try await fastSession.data(for: req)
@@ -276,28 +423,18 @@ enum VoiceIPCBridge {
 
         guard !Task.isCancelled else { return validatedSharedState(for: cmd) }
 
-        // 2. 回退本机回环单包 GET 指令（携带 requestID 去重 + sessionID 会话绑定）
-        var comps = URLComponents()
-        comps.scheme = "http"
-        comps.host = "127.0.0.1"
-        comps.port = Int(loopbackPort)
-        comps.path = "/voice/cmd"
-        var queryItems = [
-            URLQueryItem(name: "action", value: cmd.action.rawValue),
-            URLQueryItem(name: "mode", value: cmd.modeRaw),
-            URLQueryItem(name: "req", value: cmd.requestID),
-            // 传递命令创建时间：宿主据此丢弃乱序到达的旧 start（例如已取消会话的 start 晚于 stop 到达）。
-            URLQueryItem(name: "ts", value: String(cmd.timestamp))
-        ]
-        if cmd.sessionID > 0 {
-            queryItems.append(URLQueryItem(name: "sid", value: String(cmd.sessionID)))
-        }
-        comps.queryItems = queryItems
-        guard let url = comps.url else {
+        // 2. 回退本机回环 POST JSON 指令（禁用有副作用的 GET，携带随机回环令牌与 sessionID 会话绑定）
+        guard let url = URL(string: "http://127.0.0.1:\(loopbackPort)/voice/command"),
+              let bodyData = try? JSONEncoder().encode(cmd) else {
             return validatedSharedState(for: cmd)
         }
         var req = URLRequest(url: url)
-        req.httpMethod = "GET"
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token = loadLoopbackToken() {
+            req.setValue(token, forHTTPHeaderField: loopbackTokenHeader)
+        }
         req.assumesHTTP3Capable = false
         do {
             NetworkAuditTracker.record(.voiceLocal)

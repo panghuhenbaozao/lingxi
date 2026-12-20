@@ -181,7 +181,7 @@ struct LocationLexiconView: View {
     }
 
     private var aiGeoConsentMessage: String {
-        let provider = AIConfig.load().outboundProviderLabel
+        let provider = appState.aiConfig.outboundProviderLabel
         return "开启后，在调用 AI（润色、翻译、写作等）时，会把当前城市/区县、附近地标词和当前时段附加到 AI 请求中，发送给你配置的 AI 服务商：\(provider)。不会发送精确经纬度或门牌号。关闭后立即停止附加。"
     }
 

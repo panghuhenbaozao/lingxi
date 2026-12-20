@@ -36,7 +36,9 @@ struct AIWorkbenchSheet: View {
     @State private var isDistillingSkill = false
     @State private var chatError: String?
     @State private var isRunning = false
+    @State private var activeRunGeneration: UInt64 = 0
     @State private var activeTask: Task<Void, Never>?
+    @State private var distillTask: Task<Void, Never>?
     /// 隐私护盾开启时，带图提问会先经过一次性确认，避免静默发送未脱敏的图片像素。
     @State private var showUnredactedImageConfirm = false
     @State private var unredactedImageProviderLabel = ""
@@ -189,6 +191,7 @@ struct AIWorkbenchSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") {
                         activeTask?.cancel()
+                        distillTask?.cancel()
                         speaker.stop()
                         dismiss()
                     }
@@ -201,14 +204,16 @@ struct AIWorkbenchSheet: View {
                             } label: {
                                 Label("新建话题对话", systemImage: "square.and.pencil")
                             }
+                            .disabled(isRunning)
                             Button {
                                 showThreadsSheet = true
                             } label: {
                                 Label("管理全部话题（\(threads.count)）", systemImage: "list.bullet.rectangle")
                             }
+                            .disabled(isRunning)
                             Button {
-                                if let img = UIPasteboard.general.image {
-                                    attachedImage = img
+                                if UIPasteboard.general.hasImages, let img = UIPasteboard.general.image {
+                                    attachedImage = ImageDownsampler.downsample(image: img, maxPixelSize: 1024)
                                     feedback = "已附带剪贴板截图"
                                 } else {
                                     feedback = "剪贴板里没有图片"
@@ -244,6 +249,7 @@ struct AIWorkbenchSheet: View {
                                 } label: {
                                     Label("清空当前话题消息", systemImage: "trash")
                                 }
+                                .disabled(isRunning)
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -331,6 +337,7 @@ struct AIWorkbenchSheet: View {
             }
             .onDisappear {
                 activeTask?.cancel()
+                distillTask?.cancel()
                 speaker.stop()
             }
         }
@@ -859,9 +866,28 @@ struct AIWorkbenchSheet: View {
         }
     }
 
+    @MainActor
+    private func beginActiveRun() -> UInt64 {
+        activeTask?.cancel()
+        activeRunGeneration &+= 1
+        isRunning = true
+        return activeRunGeneration
+    }
+
+    @MainActor
+    private func endActiveRun(_ generation: UInt64) {
+        if activeRunGeneration == generation {
+            isRunning = false
+        }
+    }
+
     private func appendTurnToActiveThread(_ turn: AIChatTurn) {
+        appendTurn(turn, toThreadID: activeThreadID)
+    }
+
+    private func appendTurn(_ turn: AIChatTurn, toThreadID targetID: String) {
         loadThreadsIfNeeded()
-        guard let idx = activeThreadIndex else { return }
+        guard let idx = threads.firstIndex(where: { $0.id == targetID }) else { return }
         if threads[idx].turns.isEmpty && turn.role == "user" {
             let autoTitle = String(turn.content.replacingOccurrences(of: "\n", with: " ").prefix(16))
             if !autoTitle.isEmpty {
@@ -910,6 +936,7 @@ struct AIWorkbenchSheet: View {
 
         let userTurn = AIChatTurn(role: "user", content: text, skillTitle: skill.title, hasImageAttachment: pendingImage != nil)
         appendTurnToActiveThread(userTurn)
+        let targetThreadID = activeThreadID
 
         let historySnapshot = Array(turns.suffix(12))
         let cfg = effectiveChatConfig
@@ -917,7 +944,7 @@ struct AIWorkbenchSheet: View {
         let featureTag = chatFeatureTag
         let trace = AIRouteTrace()
         let visionResolution = AITaskRouter.resolve(config: cfg, task: .vision, preferDeep: false, override: requestRoute)
-        isRunning = true
+        let runGen = beginActiveRun()
         streamingAnswer = ""
         streamingThought = ""
 
@@ -927,14 +954,15 @@ struct AIWorkbenchSheet: View {
             var accAns = ""
             var accThought = ""
             var usedModelName = cfg.resolvedModel(preferDeep: skill.preferDeep)
-            defer {
-                Task { @MainActor in
-                    self.isRunning = false
-                }
-            }
             do {
-                if let img = pendingImage,
-                   let jpeg = img.jpegData(compressionQuality: 0.78) {
+                if let img = pendingImage {
+                    guard let jpeg = img.jpegData(compressionQuality: 0.78) else {
+                        await MainActor.run {
+                            self.chatError = "图片编码失败，请重新选择或截屏后再试"
+                            self.endActiveRun(runGen)
+                        }
+                        return
+                    }
                     let visionModel = visionResolution.model ?? visionResolution.config.resolvedVisionModel()
                     if !forceOCRFallback && ScreenshotOCRService.modelLikelySupportsVision(modelID: visionModel, provider: visionResolution.config.provider) {
                         usedModelName = visionModel
@@ -1040,17 +1068,19 @@ struct AIWorkbenchSheet: View {
                             totalMs: total,
                             serviceName: usedService
                         )
-                        self.appendTurnToActiveThread(assistantTurn)
+                        self.appendTurn(assistantTurn, toThreadID: targetThreadID)
                         AIRecentHistoryStore.record(title: skill.title, output: finalAns, prompt: text)
                     }
                     self.streamingAnswer = ""
                     self.streamingThought = ""
+                    self.endActiveRun(runGen)
                     self.appState.refreshAfterAIRequest()
                 }
             } catch {
                 await MainActor.run {
                     self.streamingAnswer = ""
                     self.streamingThought = ""
+                    self.endActiveRun(runGen)
                     if !Task.isCancelled {
                         self.chatError = AIErrorPresenter.format(error)
                     }
@@ -1064,18 +1094,26 @@ struct AIWorkbenchSheet: View {
         guard !userMsgs.isEmpty else { return }
         isDistillingSkill = true
         let cfg = appState.aiConfig
-        Task {
-            defer { Task { @MainActor in isDistillingSkill = false } }
+        distillTask?.cancel()
+        distillTask = Task {
             do {
                 let goal = "根据以下多轮调教需求，提炼成一个以后在键盘里一键就能复用的写作技能：\(String(userMsgs.prefix(260)))"
                 let tpl = try await AIAutoInsightService.generateCustomPromptTemplate(fromGoal: goal, config: cfg, client: client)
+                guard !Task.isCancelled else {
+                    await MainActor.run { isDistillingSkill = false }
+                    return
+                }
                 await MainActor.run {
+                    isDistillingSkill = false
                     appState.addOrUpdateCustomPrompt(tpl)
                     feedback = "已提炼为键盘技能「\(tpl.title)」"
                 }
             } catch {
                 await MainActor.run {
-                    feedback = "提炼失败：\(AIErrorPresenter.format(error))"
+                    isDistillingSkill = false
+                    if !Task.isCancelled {
+                        feedback = "提炼失败：\(AIErrorPresenter.format(error))"
+                    }
                 }
             }
         }
@@ -1235,21 +1273,25 @@ struct AIWorkbenchSheet: View {
         let msg = strategistInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else { return }
         strategistError = nil
-        isRunning = true
+        let runGen = beginActiveRun()
         let cfg = appState.aiConfig
         activeTask = Task {
-            defer { Task { @MainActor in self.isRunning = false } }
             do {
                 let res = try await AIAutoInsightService.runNegotiationStrategist(message: msg, config: cfg, client: client)
-                if Task.isCancelled { return }
+                if Task.isCancelled {
+                    await MainActor.run { self.endActiveRun(runGen) }
+                    return
+                }
                 await MainActor.run {
                     self.strategistResult = res
                     let summaryText = res.options.map { "\($0.tag)：\($0.reply)" }.joined(separator: "\n")
                     AIRecentHistoryStore.record(title: "博弈军师", output: summaryText, prompt: msg)
+                    self.endActiveRun(runGen)
                     self.appState.refreshAfterAIRequest()
                 }
             } catch {
                 await MainActor.run {
+                    self.endActiveRun(runGen)
                     if !Task.isCancelled {
                         self.strategistError = AIErrorPresenter.format(error)
                     }
@@ -1582,13 +1624,15 @@ struct AIWorkbenchSheet: View {
 
     @MainActor
     private func runArenaPK() async {
+        activeRunGeneration &+= 1
+        let runGen = activeRunGeneration
         isRunning = true
         outA = ""; outB = ""
         thoughtA = ""; thoughtB = ""
         ttftA = nil; ttftB = nil
         msA = nil; msB = nil
         failedA = false; failedB = false
-        defer { isRunning = false }
+        defer { endActiveRun(runGen) }
 
         let cfgA = buildPKConfig(profileID: profileAID, model: modelA)
         let cfgB = buildPKConfig(profileID: profileBID, model: modelB)

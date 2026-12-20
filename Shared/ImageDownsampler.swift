@@ -81,6 +81,26 @@ enum ImageDownsampler {
         return image
     }
 
+    /// 将已解码的 UIImage 按目标长边上限缩放（用于剪贴板等非文件来源，防止大图占用过高内存）。
+    static func downsample(
+        image: UIImage,
+        maxPixelSize: CGFloat = defaultMaxPixelSize
+    ) -> UIImage {
+        let clampedMax = min(defaultMaxPixelSize, max(1.0, maxPixelSize))
+        let pxW = image.size.width * image.scale
+        let pxH = image.size.height * image.scale
+        let longest = max(pxW, pxH)
+        guard longest > clampedMax, longest > 0 else { return image }
+        let ratio = clampedMax / longest
+        let targetSize = CGSize(width: max(1, floor(pxW * ratio)), height: max(1, floor(pxH * ratio)))
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+
     /// 在收到内存警告或扩展切后台时立即释放全部缓存位图。
     static func clearCache() {
         cache.removeAllObjects()

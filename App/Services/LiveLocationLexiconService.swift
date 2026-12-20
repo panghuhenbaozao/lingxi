@@ -22,6 +22,8 @@ final class LiveLocationLexiconService: NSObject, ObservableObject, CLLocationMa
     private let geocoder = CLGeocoder()
     private var locationContinuation: CheckedContinuation<CLLocation, Error>?
     private var authContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
+    private var locationTimeoutTask: Task<Void, Never>?
+    private var authTimeoutTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -230,16 +232,67 @@ final class LiveLocationLexiconService: NSObject, ObservableObject, CLLocationMa
         let current = locationManager.authorizationStatus
         authorizationStatus = current
         guard current == .notDetermined else { return current }
-        return await withCheckedContinuation { cont in
-            self.authContinuation = cont
-            self.locationManager.requestWhenInUseAuthorization()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                self.authTimeoutTask?.cancel()
+                if let prev = self.authContinuation {
+                    self.authContinuation = nil
+                    prev.resume(returning: self.locationManager.authorizationStatus)
+                }
+                self.authContinuation = cont
+                self.authTimeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                    guard let self, let pending = self.authContinuation else { return }
+                    self.authContinuation = nil
+                    pending.resume(returning: self.locationManager.authorizationStatus)
+                }
+                self.locationManager.requestWhenInUseAuthorization()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.authTimeoutTask?.cancel()
+                self.authTimeoutTask = nil
+                if let pending = self.authContinuation {
+                    self.authContinuation = nil
+                    pending.resume(returning: self.locationManager.authorizationStatus)
+                }
+            }
         }
     }
 
-    private func requestSingleLocation() async throws -> CLLocation {
-        try await withCheckedThrowingContinuation { cont in
-            self.locationContinuation = cont
-            self.locationManager.requestLocation()
+    private func requestSingleLocation(timeoutSeconds: TimeInterval = 10) async throws -> CLLocation {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                self.locationTimeoutTask?.cancel()
+                if let prev = self.locationContinuation {
+                    self.locationContinuation = nil
+                    prev.resume(throwing: CancellationError())
+                }
+                self.locationContinuation = cont
+                let ns = UInt64(max(1.0, timeoutSeconds) * 1_000_000_000)
+                self.locationTimeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: ns)
+                    guard let self, let pending = self.locationContinuation else { return }
+                    self.locationContinuation = nil
+                    pending.resume(throwing: NSError(
+                        domain: kCLErrorDomain,
+                        code: CLError.locationUnknown.rawValue,
+                        userInfo: [NSLocalizedDescriptionKey: "定位超时，请检查定位权限或室外信号后重试"]
+                    ))
+                }
+                self.locationManager.requestLocation()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.locationTimeoutTask?.cancel()
+                self.locationTimeoutTask = nil
+                if let pending = self.locationContinuation {
+                    self.locationContinuation = nil
+                    pending.resume(throwing: CancellationError())
+                }
+            }
         }
     }
 
@@ -250,6 +303,8 @@ final class LiveLocationLexiconService: NSObject, ObservableObject, CLLocationMa
         Task { @MainActor in
             self.authorizationStatus = status
             if status != .notDetermined, let cont = self.authContinuation {
+                self.authTimeoutTask?.cancel()
+                self.authTimeoutTask = nil
                 self.authContinuation = nil
                 cont.resume(returning: status)
             }
@@ -260,6 +315,8 @@ final class LiveLocationLexiconService: NSObject, ObservableObject, CLLocationMa
         guard let loc = locations.last else { return }
         Task { @MainActor in
             if let cont = self.locationContinuation {
+                self.locationTimeoutTask?.cancel()
+                self.locationTimeoutTask = nil
                 self.locationContinuation = nil
                 cont.resume(returning: loc)
             }
@@ -269,6 +326,8 @@ final class LiveLocationLexiconService: NSObject, ObservableObject, CLLocationMa
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
             if let cont = self.locationContinuation {
+                self.locationTimeoutTask?.cancel()
+                self.locationTimeoutTask = nil
                 self.locationContinuation = nil
                 cont.resume(throwing: error)
             }

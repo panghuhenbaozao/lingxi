@@ -105,6 +105,24 @@ final class BackgroundVoiceEngine: ObservableObject {
                 self?.handleAudioInterruption(note)
             }
         }
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                self?.handleAudioRouteOrConfigChange(note)
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor in
+                self?.handleAudioRouteOrConfigChange(note)
+            }
+        }
     }
 
     /// 预热后台语音引擎（必须在主 App 前台执行一次）：申请权限 + 启动常驻 `AVAudioEngine` + 启动双通道 IPC。
@@ -243,6 +261,35 @@ final class BackgroundVoiceEngine: ObservableObject {
             try? ensureAudioEngineRunning()
             keepAlivePlayer?.play()
         }
+    }
+
+    private func handleAudioRouteOrConfigChange(_ note: Notification) {
+        guard isWarm else { return }
+        if note.name == AVAudioSession.routeChangeNotification,
+           let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+           let reason = AVAudioSession.RouteChangeReason(rawValue: raw) {
+            switch reason {
+            case .newDeviceAvailable, .oldDeviceUnavailable, .categoryChange, .override, .routeConfigurationChange:
+                break
+            default:
+                return
+            }
+        }
+        if isRecording {
+            stopCapture(runFinalTranslate: !liveState.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        try? ensureAudioEngineRunning()
+        keepAlivePlayer?.play()
+        liveState.engineWarm = isWarm && audioEngine.isRunning
+        broadcastState(force: true)
     }
 
     // MARK: - 极低非零音量保活（volume = 0.001，防止 mediaserverd 将 0.0 静默挂起）
@@ -665,6 +712,7 @@ final class BackgroundVoiceEngine: ObservableObject {
 
     private func startLoopbackServerIfNeeded() {
         guard listener == nil else { return }
+        let expectedToken = VoiceIPCBridge.ensureLoopbackToken()
         guard let port = NWEndpoint.Port(rawValue: VoiceIPCBridge.loopbackPort) else { return }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -672,7 +720,7 @@ final class BackgroundVoiceEngine: ObservableObject {
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
         guard let newListener = try? NWListener(using: params) else { return }
         newListener.newConnectionHandler = { [weak self] conn in
-            self?.handleLoopbackConnection(conn)
+            self?.handleLoopbackConnection(conn, expectedToken: expectedToken)
         }
         newListener.stateUpdateHandler = { [weak self] st in
             if case .failed = st {
@@ -686,58 +734,92 @@ final class BackgroundVoiceEngine: ObservableObject {
         listener = newListener
     }
 
-    private nonisolated func handleLoopbackConnection(_ conn: NWConnection) {
+    private nonisolated static func sendHTTPResponse(
+        _ conn: NWConnection,
+        status: Int,
+        reason: String,
+        body: Data,
+        timeoutWork: DispatchWorkItem
+    ) {
+        timeoutWork.cancel()
+        let header = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private nonisolated func handleLoopbackConnection(_ conn: NWConnection, expectedToken: String?) {
         conn.start(queue: listenerQueue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, _ in
-            guard let self, let data, let raw = String(data: data, encoding: .utf8) else {
-                conn.cancel()
-                return
-            }
-            let firstLine = raw.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
-            let requestTarget: String = {
-                let parts = firstLine.split(separator: " ")
-                return parts.count >= 2 ? String(parts[1]) : ""
-            }()
-            let bodyPart: Data? = raw.range(of: "\r\n\r\n").map { Data(raw[$0.upperBound...].utf8) }
+        let timeoutWork = DispatchWorkItem {
+            conn.cancel()
+        }
+        listenerQueue.asyncAfter(deadline: .now() + 2.0, execute: timeoutWork)
 
-            // 解析单包 GET /voice/cmd?action=...&mode=...&req=...&sid=...&ts=... 或兼容 POST /voice/command JSON Body
-            var parsedCmd: VoiceIPCCommand?
-            if requestTarget.hasPrefix("/voice/cmd"),
-               let comps = URLComponents(string: "http://127.0.0.1\(requestTarget)"),
-               let actionRaw = comps.queryItems?.first(where: { $0.name == "action" })?.value,
-               let action = VoiceIPCCommand.Action(rawValue: actionRaw) {
-                let modeRaw = comps.queryItems?.first(where: { $0.name == "mode" })?.value ?? VoiceTranslateMode.zhToEn.rawValue
-                let reqID = comps.queryItems?.first(where: { $0.name == "req" })?.value ?? UUID().uuidString
-                let sidRaw = comps.queryItems?.first(where: { $0.name == "sid" })?.value ?? ""
-                let tsRaw = comps.queryItems?.first(where: { $0.name == "ts" })?.value ?? ""
-                parsedCmd = VoiceIPCCommand(
-                    action: action,
-                    modeRaw: modeRaw,
-                    requestID: reqID,
-                    timestamp: Double(tsRaw) ?? Date().timeIntervalSince1970,
-                    sessionID: Int(sidRaw) ?? 0
-                )
-            } else if firstLine.contains("POST /voice/command"),
-                      let bodyPart,
-                      !bodyPart.isEmpty,
-                      let cmd = try? JSONDecoder().decode(VoiceIPCCommand.self, from: bodyPart) {
-                parsedCmd = cmd
-            }
-
-            Task { @MainActor in
-                if let parsedCmd {
-                    self.handleCommand(parsedCmd)
-                }
-                self.liveState.engineWarm = self.isWarm && self.audioEngine.isRunning
-                self.liveState.updatedAt = Date().timeIntervalSince1970
-                let json = (try? JSONEncoder().encode(self.liveState)) ?? Data("{}".utf8)
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(json.count)\r\nConnection: close\r\n\r\n"
-                var payload = Data(header.utf8)
-                payload.append(json)
-                conn.send(content: payload, completion: .contentProcessed { _ in
+        func readLoop(accumulated: Data) {
+            let remaining = max(1, VoiceIPCBridge.maxLoopbackRequestBytes - accumulated.count + 1)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
+                guard let self else {
+                    timeoutWork.cancel()
                     conn.cancel()
-                })
+                    return
+                }
+                if error != nil {
+                    timeoutWork.cancel()
+                    conn.cancel()
+                    return
+                }
+                var next = accumulated
+                if let data {
+                    next.append(data)
+                }
+                switch VoiceIPCBridge.parseLoopbackHTTPRequest(next) {
+                case .incomplete:
+                    if isComplete || next.isEmpty {
+                        Self.sendHTTPResponse(conn, status: 400, reason: "Bad Request", body: Data("{\"error\":\"incomplete_request\"}".utf8), timeoutWork: timeoutWork)
+                    } else {
+                        readLoop(accumulated: next)
+                    }
+                case .payloadTooLarge:
+                    Self.sendHTTPResponse(conn, status: 413, reason: "Payload Too Large", body: Data("{\"error\":\"payload_too_large\"}".utf8), timeoutWork: timeoutWork)
+                case .malformed:
+                    Self.sendHTTPResponse(conn, status: 400, reason: "Bad Request", body: Data("{\"error\":\"malformed_request\"}".utf8), timeoutWork: timeoutWork)
+                case .complete(let req):
+                    if let rejectedStatus = VoiceIPCBridge.validateLoopbackRequest(req, expectedToken: expectedToken) {
+                        let reason: String
+                        switch rejectedStatus {
+                        case 401: reason = "Unauthorized"
+                        case 403: reason = "Forbidden"
+                        case 405: reason = "Method Not Allowed"
+                        default: reason = "Not Found"
+                        }
+                        Self.sendHTTPResponse(conn, status: rejectedStatus, reason: reason, body: Data("{\"error\":\"rejected\"}".utf8), timeoutWork: timeoutWork)
+                        return
+                    }
+
+                    var parsedCmd: VoiceIPCCommand?
+                    if req.method == "POST" && req.path == "/voice/command" {
+                        guard !req.body.isEmpty,
+                              let cmd = try? JSONDecoder().decode(VoiceIPCCommand.self, from: req.body) else {
+                            Self.sendHTTPResponse(conn, status: 400, reason: "Bad Request", body: Data("{\"error\":\"invalid_command\"}".utf8), timeoutWork: timeoutWork)
+                            return
+                        }
+                        parsedCmd = cmd
+                    }
+
+                    Task { @MainActor in
+                        if let parsedCmd {
+                            self.handleCommand(parsedCmd)
+                        }
+                        self.liveState.engineWarm = self.isWarm && self.audioEngine.isRunning
+                        self.liveState.updatedAt = Date().timeIntervalSince1970
+                        let json = (try? JSONEncoder().encode(self.liveState)) ?? Data("{}".utf8)
+                        Self.sendHTTPResponse(conn, status: 200, reason: "OK", body: json, timeoutWork: timeoutWork)
+                    }
+                }
             }
         }
+        readLoop(accumulated: Data())
     }
 }
