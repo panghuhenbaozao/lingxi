@@ -1608,7 +1608,7 @@ final class PinyinEngine {
         openEnd: Bool,
         isT9: Bool,
         settings: LingxiSettings,
-        cancellationCheck: (() -> Bool)? = nil
+        cancellationCheck: () -> Bool = { false }
     ) -> [PinyinCandidate] {
         let span = Array(tokens[start..<end])
         if span.contains(where: { $0.kind == .invalid }) {
@@ -1634,9 +1634,8 @@ final class PinyinEngine {
             if cacheOrder.last != key { cacheOrder.removeAll { $0 == key }; cacheOrder.append(key) }
             cachedRows = hit
         } else {
-            let shouldCancel = cancellationCheck ?? { Task.isCancelled }
-            cachedRows = fetchRows(span: span, openEnd: openEnd, isT9: isT9, settings: settings, cancellationCheck: shouldCancel)
-            if shouldCancel() { return [] }
+            cachedRows = fetchRows(span: span, openEnd: openEnd, isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
+            if cancellationCheck() { return [] }
             storeInCache(key: key, rows: cachedRows)
         }
 
