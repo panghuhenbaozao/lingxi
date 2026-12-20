@@ -157,6 +157,9 @@ extension KeyboardViewController {
 
     func handleOpenScreenshotAI() {
         commitRawIfNeeded()
+        // 截图面板会接管当前输入并丢弃组合态；旧候选学习撤销与宿主插入撤销也必须跨过这个边界。
+        lastSelectionUndo = nil
+        clearUndoBuffer()
         if !AppGroup.isAvailable && hasFullAccess {
             _ = tryImportBridgeTokenFromPasteboardIfPresent()
         }
@@ -184,6 +187,9 @@ extension KeyboardViewController {
 
     func handleOpenInKeyboardVoicePanel() {
         commitRawIfNeeded()
+        // 语音面板接管输入与双语实时转换，切入前废弃组合提交和宿主编辑留下的旧撤销入口。
+        lastSelectionUndo = nil
+        clearUndoBuffer()
         if !AppGroup.isAvailable && hasFullAccess {
             _ = tryImportBridgeTokenFromPasteboardIfPresent()
         }

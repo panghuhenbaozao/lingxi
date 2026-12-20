@@ -172,6 +172,7 @@ extension KeyboardViewController {
         currentCandidates = []
 
         if aiPromptDraft != nil && !isPrivateInputContext {
+            clearUndoBuffer()
             insertFinalText(" ", checkPairing: false)
             refreshUI()
             return
@@ -180,6 +181,7 @@ extension KeyboardViewController {
         if isTranslateMode && !isPrivateInputContext {
             // 实时翻译模式下按空格自然输入空格（不误断英文句子）；按回车「译·上屏」或点上方「上屏」提交译文
             if !translateSourceBuffer.isEmpty {
+                clearUndoBuffer()
                 insertFinalText(" ", checkPairing: false)
                 refreshUI()
             }

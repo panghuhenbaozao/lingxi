@@ -10,6 +10,8 @@ extension KeyboardViewController {
             if let top = currentCandidates.first, !top.word.isEmpty {
                 let picked = (cmd == .firstChar) ? String(top.word.prefix(1)) : String(top.word.suffix(1))
                 KeyboardVibrator.shared.candidateTick()
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 insertFinalText(picked, checkPairing: false)
                 clearAllComposing()
                 updateIdleSuggestions()
@@ -19,6 +21,8 @@ extension KeyboardViewController {
             let pasted = readClipboardTextForPaste()
             if let pasted, !pasted.isEmpty {
                 commitRawIfNeeded()
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 insertFinalText(pasted, checkPairing: false)
                 refreshUI()
             }
@@ -35,6 +39,7 @@ extension KeyboardViewController {
         case .cursorLeft:
             commitRawIfNeeded()
             KeyboardVibrator.shared.spaceTick()
+            lastSelectionUndo = nil
             clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1) }
             invalidateHostContextSnapshot()
@@ -42,6 +47,7 @@ extension KeyboardViewController {
         case .cursorRight:
             commitRawIfNeeded()
             KeyboardVibrator.shared.spaceTick()
+            lastSelectionUndo = nil
             clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1) }
             invalidateHostContextSnapshot()
@@ -83,6 +89,7 @@ extension KeyboardViewController {
             guard !targetLine.isEmpty else { return }
             let fixed = OfflineTextLinter.autoFix(targetLine)
             if fixed != targetLine && !fixed.isEmpty {
+                lastSelectionUndo = nil
                 setUndoBuffer(text: targetLine, currentText: fixed, title: "撤销排版")
                 KeyboardVibrator.shared.mediumTap()
                 performEdit {
@@ -101,17 +108,23 @@ extension KeyboardViewController {
             let dates = DateTimeHelper.candidates(forNormalizedPinyin: "riqi")
             let chosen = dates.count > 1 ? dates[1] : (dates.first ?? "")
             if !chosen.isEmpty {
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 insertFinalText(chosen, checkPairing: false)
                 refreshUI()
             }
         case .insertTime:
             commitRawIfNeeded()
             if let t = DateTimeHelper.candidates(forNormalizedPinyin: "shijian").first {
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 insertFinalText(t, checkPairing: false)
                 refreshUI()
             }
         case .newline:
             commitRawIfNeeded()
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             insertFinalText("\n", checkPairing: false)
             refreshUI()
         case .toggleIncognito:
@@ -131,15 +144,19 @@ extension KeyboardViewController {
         feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
         switch action {
         case .moveLeft:
+            lastSelectionUndo = nil
             clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -1) }
         case .moveRight:
+            lastSelectionUndo = nil
             clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1) }
         case .moveUp:
+            lastSelectionUndo = nil
             clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -16) }
         case .moveDown:
+            lastSelectionUndo = nil
             clearUndoBuffer()
             performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 16) }
         case .lineStart:
@@ -147,6 +164,7 @@ extension KeyboardViewController {
             let rev = before.reversed()
             let dist = rev.firstIndex(of: "\n").map { rev.distance(from: rev.startIndex, to: $0) } ?? before.count
             if dist > 0 {
+                lastSelectionUndo = nil
                 clearUndoBuffer()
                 performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: -dist) }
             }
@@ -154,6 +172,7 @@ extension KeyboardViewController {
             let after = textDocumentProxy.documentContextAfterInput ?? ""
             let dist = after.firstIndex(of: "\n").map { after.distance(from: after.startIndex, to: $0) } ?? after.count
             if dist > 0 {
+                lastSelectionUndo = nil
                 clearUndoBuffer()
                 performEdit { self.textDocumentProxy.adjustTextPosition(byCharacterOffset: dist) }
             }
@@ -181,6 +200,7 @@ extension KeyboardViewController {
                         _ = ClipboardStore.record(sel, changeCount: changeCount)
                     },
                     deleteSelection: {
+                        self.lastSelectionUndo = nil
                         self.setUndoBuffer(text: sel, title: "恢复剪切内容", deletedCount: sel.count)
                         self.performEdit { self.textDocumentProxy.deleteBackward() }
                     }
@@ -226,6 +246,8 @@ extension KeyboardViewController {
             if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
                 let formatted = TextFormatterToolbox.collapseBlankLines(sel)
                 if formatted != sel {
+                    lastSelectionUndo = nil
+                    clearUndoBuffer()
                     setUndoBuffer(text: sel, currentText: formatted, title: "撤销合并空行")
                     performEdit {
                         self.textDocumentProxy.deleteBackward()

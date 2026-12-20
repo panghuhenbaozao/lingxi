@@ -144,6 +144,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             self.markUserKeystroke()
             self.lastSpaceTapTime = 0
             self.feedback.triggerKeyFeedback(tone: .letter, settings: self.settings, hasFullAccess: self.hasFullAccess)
+            self.commitRawIfNeeded()
+            self.lastSelectionUndo = nil
+            self.clearUndoBuffer()
             self.insertFinalText(text, checkPairing: true)
             self.updateIdleSuggestions()
         }
@@ -154,8 +157,14 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         }
         v.onSpace = { [weak self] in
             guard let self else { return }
+            self.markUserKeystroke()
+            self.lastSpaceTapTime = 0
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
+            self.commitRawIfNeeded()
+            self.lastSelectionUndo = nil
+            self.clearUndoBuffer()
             self.insertFinalText(" ", checkPairing: false)
+            self.updateIdleSuggestions()
         }
         v.onClose = { [weak self] in
             self?.switchToPanel(.letters)
@@ -775,7 +784,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         ensureHostSnapshot()
         let kb = hostSnapshot.keyboardType.rawValue
         let ret = hostSnapshot.returnKeyType.rawValue
-        return "\(kb)|\(ret)|\(hostSnapshot.isSecure)"
+        return "\(textDocumentProxy.documentIdentifier.uuidString)|\(kb)|\(ret)|\(hostSnapshot.isSecure)"
     }
 
     func markUserKeystroke() {
@@ -1019,6 +1028,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 targetSize: view.bounds.size.width > 10 ? view.bounds.size : CGSize(width: 430, height: 280)
             )
             if schemeOrLayoutChanged {
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 clearAllComposing()
             }
             toolbarHeightConstraint?.constant = effectiveToolbarHeight

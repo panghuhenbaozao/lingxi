@@ -26,6 +26,8 @@ extension KeyboardViewController {
             if !isEnglishMode {
                 isEnglishMode = true
                 shiftState = .shifted
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 clearAllComposing()
                 refreshUI()
             } else {
@@ -37,6 +39,8 @@ extension KeyboardViewController {
             feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
             isEnglishMode = true
             shiftState = (shiftState == .capsLocked) ? .lowercase : .capsLocked
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             clearAllComposing()
             refreshUI()
 
@@ -238,6 +242,8 @@ extension KeyboardViewController {
                     commitRawIfNeeded()
                 }
             }
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             let converted = SmartPunctuation.convert(
                 sym,
                 style: settings.punctuationStyle,
@@ -342,6 +348,8 @@ extension KeyboardViewController {
         case .insertText(let str):
             markUserKeystroke()
             lastSpaceTapTime = 0
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             feedback.triggerKeyFeedback(tone: .letter, settings: settings, hasFullAccess: hasFullAccess)
             // Number/symbol panel keys are explicit choices, including the decimal point.
             insertFinalText(str, checkPairing: true)
@@ -353,6 +361,8 @@ extension KeyboardViewController {
             updateIdleSuggestions()
         case .space:
             markUserKeystroke()
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
             insertFinalText(" ", checkPairing: false)
         case .returnKey:
@@ -443,6 +453,9 @@ extension KeyboardViewController {
         case .toggleQuickSettings:
             switchToPanel(activePanel == .quickSettings ? .letters : .quickSettings)
         case .toggleLayoutQuick:
+            // 切换输入布局会丢弃当前组合态；同时使旧宿主撤销状态失效，避免随后退格消费上一个候选撤销。
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             clearAllComposing()
             if settings.layoutMode == .qwerty26 {
                 settings.layoutMode = .t9Nine
@@ -458,10 +471,16 @@ extension KeyboardViewController {
         case .undoDelete:
             restoreUndoBuffer()
         case .insertOTP(let code):
+            commitRawIfNeeded()
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             insertFinalText(code, checkPairing: false, recordTypingStats: false)
             pasteMonitor.dismissCurrent()
             refreshToolbar()
         case .pasteCaptured(let text):
+            commitRawIfNeeded()
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             insertFinalText(text, checkPairing: false, recordTypingStats: false)
             pasteMonitor.dismissCurrent()
             refreshToolbar()
@@ -548,6 +567,8 @@ extension KeyboardViewController {
             let transformed = transform.apply(to: sel)
             guard transformed != sel else { return }
             // 选区被整体替换：insertText 会覆盖选中内容，撤销时需把 transformed 换回原文。
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             setUndoBuffer(text: sel, currentText: transformed, title: transform.undoTitle)
             KeyboardVibrator.shared.mediumTap()
             performEdit {
@@ -587,7 +608,9 @@ extension KeyboardViewController {
                         isIncognito: settings.incognitoModeEnabled,
                         isSecureField: isSecureField
                     ) != nil {
-                        // 宿主正文被清空：这是纯删除，原文可原样恢复。
+                        // 闪念收件箱动作会清空宿主正文，先隔离此前候选/插入撤销状态。
+                        lastSelectionUndo = nil
+                        clearUndoBuffer()
                         setUndoBuffer(
                             text: originalFull.isEmpty ? match.command : originalFull,
                             title: "恢复已清空内容",
@@ -612,6 +635,9 @@ extension KeyboardViewController {
                     return
                 }
                 if !transformed.isEmpty {
+                    // 离线宏会替换宿主正文，不能让前一步提交产生的候选/插入撤销越过这个编辑边界。
+                    lastSelectionUndo = nil
+                    clearUndoBuffer()
                     setUndoBuffer(
                         text: originalFull.isEmpty ? match.command : originalFull,
                         currentText: transformed,

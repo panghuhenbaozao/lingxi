@@ -14,6 +14,9 @@ extension KeyboardViewController {
                     ? ClipboardStore.items().first?.text : nil,
                 selectedText: self.textDocumentProxy.selectedText
             )
+            self.commitRawIfNeeded()
+            self.lastSelectionUndo = nil
+            self.clearUndoBuffer()
             self.insertFinalText(rendered, checkPairing: false, recordTypingStats: false)
         }
         panel.onSendToAI = { [weak self] text in
@@ -65,6 +68,9 @@ extension KeyboardViewController {
             self.recordAcceptedKeyboardAIInteraction(featureTag: featureTag, text: replacement, outcome: "accepted_replace")
             self.exitTransientAIAndTranslateModes()
             self.lastAIInsertedText = replacement
+            self.commitRawIfNeeded()
+            self.lastSelectionUndo = nil
+            self.clearUndoBuffer()
             self.performEdit {
                 if self.textDocumentProxy.selectedText?.isEmpty != false {
                     for _ in 0..<deleteCount { self.textDocumentProxy.deleteBackward() }
@@ -183,6 +189,9 @@ extension KeyboardViewController {
             guard let self else { return }
             self.feedback.triggerKeyFeedback(tone: .modifier, settings: self.settings, hasFullAccess: self.hasFullAccess)
             self.exitTransientAIAndTranslateModes()
+            self.commitRawIfNeeded()
+            self.lastSelectionUndo = nil
+            self.clearUndoBuffer()
             let currentBefore = self.textDocumentProxy.documentContextBeforeInput ?? ""
             let safeDelete = min(max(0, deleteCount), currentBefore.count)
             self.performEdit {
@@ -275,6 +284,9 @@ extension KeyboardViewController {
                 self.pasteMonitor.dismissCurrent()
             }
             if layoutOrSchemeChanged {
+                // 布局/方案切换会丢弃组合态；旧候选撤销与宿主插入撤销也必须跨过这个边界。
+                self.lastSelectionUndo = nil
+                self.clearUndoBuffer()
                 self.clearAllComposing()
             }
             self.toolbarHeightConstraint?.constant = self.effectiveToolbarHeight

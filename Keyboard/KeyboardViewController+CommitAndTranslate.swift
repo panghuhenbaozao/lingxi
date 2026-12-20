@@ -393,6 +393,9 @@ extension KeyboardViewController {
 
     func insertDirectlyIntoHost(_ text: String) {
         syncInputPrivacyStateIfNeeded()
+        commitRawIfNeeded()
+        lastSelectionUndo = nil
+        clearUndoBuffer()
         // 盘古空格可能在正文前自动补一个空格，撤销时必须删掉「实际插入」的完整内容。
         let willAddLeadingSpace = shouldAllowPanguSpace
             && text != "\n"
@@ -847,6 +850,9 @@ extension KeyboardViewController {
         if result.shouldOfferOTPChoice {
             refreshToolbar()
         } else {
+            commitRawIfNeeded()
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             insertFinalText(text, checkPairing: false, recordTypingStats: false)
             refreshToolbar()
         }

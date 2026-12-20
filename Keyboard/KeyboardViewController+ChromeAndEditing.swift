@@ -6,6 +6,7 @@ extension KeyboardViewController {
     func switchToPanel(_ target: ActivePanel, autoPrepareScreenshot: Bool = true) {
         // AI 面板与内部输入缓冲区不编辑宿主正文；切入时废弃宿主文本的旧撤销入口。
         if target == .ai || aiPromptDraft != nil || isTranslateMode {
+            lastSelectionUndo = nil
             clearUndoBuffer()
         }
         lettersCanvas.resetTransientTouches()
@@ -361,6 +362,8 @@ extension KeyboardViewController {
         if let sel = textDocumentProxy.selectedText, !sel.isEmpty {
             let out = transform(sel)
             if out != sel && !out.isEmpty {
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 setUndoBuffer(text: sel, currentText: out, title: "撤销改写")
                 KeyboardVibrator.shared.mediumTap()
                 performEdit {
@@ -376,6 +379,8 @@ extension KeyboardViewController {
             guard !targetLine.isEmpty else { return }
             let out = transform(targetLine)
             if out != targetLine && !out.isEmpty {
+                lastSelectionUndo = nil
+                clearUndoBuffer()
                 setUndoBuffer(text: targetLine, currentText: out, title: "撤销改写")
                 KeyboardVibrator.shared.mediumTap()
                 performEdit {
