@@ -97,15 +97,17 @@ final class AIPrivacyPayloadP0Tests: PrivacyIsolatedTestCase {
         var cfg = makeShieldedConfig()
         let prepared = AIClient.prepareTextPayload(
             turns: [AIChatTurn(role: "user", content: "电话 \(phone)")],
-            systemInstruction: "你是助手",
+            systemInstruction: "你是助手，回电 \(phone)",
             config: cfg
         )
+        XCTAssertTrue(prepared.systemPrompt.contains("[PHONE_1]"))
         let constraint = AIPrivacyShield.systemConstraint(style: .placeholder, mapping: prepared.mapping)
         XCTAssertTrue(constraint.contains("[PHONE_n]"))
         let finalSystem = prepared.systemPrompt + constraint
         let again = AIPrivacyShield.sanitize(finalSystem, customTerms: cfg.privacyCustomTerms, style: .placeholder)
         XCTAssertFalse(again.sanitizedText.contains(phone))
         XCTAssertTrue(again.sanitizedText.contains("[PHONE_1]"))
+        XCTAssertTrue(again.sanitizedText.contains("[PHONE_n]"))
     }
 
     func testSystemPromptHabitMemoryAndGeoBlocksAreRedacted() {

@@ -335,7 +335,24 @@ struct CognitiveDBStats: Equatable, Sendable {
 /// - 5 张结构化关系表：`typing_events` / `learned_memories` / `autopilot_decisions` / `vocab_learning_log` / `ai_interaction_episodes` + `autopilot_meta`；
 /// - 严格隐私红线：密码框、无痕模式与 L1 敏感形态（银行卡/身份证/密钥/验证码）绝不入库，100% 留存本机。
 final class AICognitiveMemoryDB {
-    static let shared = AICognitiveMemoryDB(url: AppGroup.fileURL("ai_cognitive_memory.sqlite"))
+    private static let sharedLock = NSLock()
+    private static var sharedInstance: AICognitiveMemoryDB?
+    private static var sharedInstanceURL: URL?
+
+    /// 共享实例按当前 `AppGroup.dataDirectory` 解析：生产环境目录稳定，始终复用同一实例；
+    /// 测试隔离目录切换后会重新绑定，避免单例永久指向随后被删除的临时数据库路径。
+    static var shared: AICognitiveMemoryDB {
+        let url = AppGroup.fileURL("ai_cognitive_memory.sqlite")
+        sharedLock.lock()
+        defer { sharedLock.unlock() }
+        if let existing = sharedInstance, sharedInstanceURL == url {
+            return existing
+        }
+        let created = AICognitiveMemoryDB(url: url)
+        sharedInstance = created
+        sharedInstanceURL = url
+        return created
+    }
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private let dbURL: URL

@@ -197,6 +197,11 @@ final class PrivacyZeroNetworkTests: PrivacyIsolatedTestCase {
         XCTAssertTrue(configuration.save()) // 写入的是本组隔离目录。
         let relay = ClipboardRelayService(session: session, sseSession: session)
         let relaySecret = ClipboardRelayCrypto.generateChannelSecret()
+        // SSE 预检要求本机接力配置的通道密钥与订阅参数一致，先写入本组隔离目录。
+        var relayConfig = ClipboardRelayConfig()
+        relayConfig.channelSecret = relaySecret
+        relayConfig.autoRelayEnabled = true
+        XCTAssertTrue(relayConfig.save())
         try setIncognito(false)
         resetNetwork()
         do {
