@@ -789,7 +789,16 @@ extension KeyboardViewController {
     func autoCapitalizeIfNeeded() {
         syncInputPrivacyStateIfNeeded()
         guard isEnglishMode, shiftState != .capsLocked else { return }
-        let before = aiPromptDraft ?? (isTranslateMode ? translateSourceBuffer : (textDocumentProxy.documentContextBeforeInput ?? ""))
+        let before: String
+        if let draft = aiPromptDraft {
+            before = draft
+        } else if isTranslateMode {
+            before = translateSourceBuffer
+        } else if hostSnapshot.isValid, let cached = hostSnapshot.beforeInput {
+            before = cached
+        } else {
+            before = textDocumentProxy.documentContextBeforeInput ?? ""
+        }
         let trait: InputStabilityGuard.HostKeyboardTrait = {
             if aiPromptDraft != nil || isTranslateMode { return .standard }
             switch cachedKeyboardType {
@@ -824,6 +833,43 @@ extension KeyboardViewController {
             shiftState = .lowercase
         }
         refreshCanvas()
+    }
+
+    /// 退格、光标移动或宿主正文变化后，按光标前未闭合的引号重新同步智能引号配对状态，
+    /// 避免状态机与宿主实际文本失步（例如删掉左引号后下一次仍输出右引号）。
+    func syncSmartQuoteStateFromHost() {
+        guard !isPrivateInputContext else {
+            // 安全框/无痕下不读取宿主正文做配对分析，直接复位状态。
+            openDoubleQuote = false
+            openSingleQuote = false
+            return
+        }
+        let before: String
+        if let draft = aiPromptDraft {
+            before = draft
+        } else if isTranslateMode {
+            before = translateSourceBuffer
+        } else if hostSnapshot.isValid, let cached = hostSnapshot.beforeInput {
+            before = cached
+        } else if let live = textDocumentProxy.documentContextBeforeInput {
+            before = live
+        } else {
+            // 宿主无法读取上文时（如光标在框首可能返回 nil）不覆盖已有配对状态，避免误复位。
+            return
+        }
+        var doubleBalance = 0
+        var singleBalance = 0
+        for ch in before {
+            switch ch {
+            case "“": doubleBalance += 1
+            case "”": doubleBalance = max(0, doubleBalance - 1)
+            case "‘": singleBalance += 1
+            case "’": singleBalance = max(0, singleBalance - 1)
+            default: break
+            }
+        }
+        openDoubleQuote = doubleBalance > 0
+        openSingleQuote = singleBalance > 0
     }
 
     // MARK: - 剪贴板与 AI

@@ -789,10 +789,12 @@ extension AIAutoInsightService {
         ) {
             collected += chunk
         }
-        return parseStrategistResult(collected, fallbackMessage: message)
+        return try parseStrategistResult(collected)
     }
 
-    static func parseStrategistResult(_ raw: String, fallbackMessage: String) -> NegotiationStrategistResult {
+    /// 严格解析博弈军师 / 三选一 JSON：解析失败时只保留模型真实原文（单一选项），绝不伪造看似模型生成的回复；
+    /// 模型原文为空时抛出明确错误。
+    static func parseStrategistResult(_ raw: String) throws -> NegotiationStrategistResult {
         let cleaned = extractJSONObjectString(from: raw)
         if let data = cleaned.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -812,12 +814,12 @@ extension AIAutoInsightService {
             }
         }
         let plain = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty else { throw AIClientError.emptyResponse }
+        // 模型未按 JSON 返回：只展示模型真实原文，绝不编造额外的策略选项。
         return NegotiationStrategistResult(
-            subtext: "已为你生成得体回复策略，点击任意气泡直接上屏",
+            subtext: "模型未返回结构化策略，以下为模型原始回复（未生成额外方案）",
             options: [
-                NegotiationStrategyOption(tag: "🛡️ 温和接住", toneLabel: "先缓冲再定夺", reply: plain.isEmpty ? "收到啦，我先核对一下这边的安排，稍后给你准信～" : plain),
-                NegotiationStrategyOption(tag: "🎯 明确边界", toneLabel: "清晰表达条件", reply: "明白你的意思，这件事我这边目前排期比较紧，如果能调整一下时间节点会更稳妥。"),
-                NegotiationStrategyOption(tag: "😄 轻松化解", toneLabel: "友好给台阶", reply: "哈哈收到！这事交给我先评估一下，回头咱再细聊～"),
+                NegotiationStrategyOption(tag: "📝 模型原文", toneLabel: "未结构化", reply: plain)
             ]
         )
     }
@@ -1072,7 +1074,7 @@ extension AIAutoInsightService {
         ) {
             collected += chunk
         }
-        return parseStrategistResult(collected, fallbackMessage: sourceText)
+        return try parseStrategistResult(collected)
     }
 }
 

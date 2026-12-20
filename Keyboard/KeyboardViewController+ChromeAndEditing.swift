@@ -286,8 +286,17 @@ extension KeyboardViewController {
             ? pendingDetectedScreenshot.map { $0.fromPasteboard ? "📷 剪贴板截屏" : "📷 刚截的屏" }
             : nil
 
-        // 精简干扰：不再自动在顶栏弹出语气偏冲提醒，保持输入顶栏纯粹专注
-        let activeImpulseDraft: String? = nil
+        // 语气偏冲提醒：仅在字母面板空闲且非安全/无痕时本地离线评估光标前最后一行，绝不存储或上传。
+        let activeImpulseDraft: String? = {
+            guard !secureNow, !settings.incognitoModeEnabled, !isActivelyComposing, activePanel == .letters else { return nil }
+            let beforeAll = hostSnapshot.isValid
+                ? (hostSnapshot.beforeInput ?? "")
+                : (textDocumentProxy.documentContextBeforeInput ?? "")
+            let trailingLine = String(beforeAll.split(separator: "\n", omittingEmptySubsequences: false).last ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trailingLine.count >= 6, trailingLine.count <= 260 else { return nil }
+            return CommunicationGuardEngine.analyzeEmotion(trailingLine).shouldWarnInKeyboard ? trailingLine : nil
+        }()
 
         let isIdlePredictionMode = !isActivelyComposing && !effectiveCandidates.isEmpty
         let idleFeatureHint = evaluateFeatureHint(

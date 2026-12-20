@@ -554,6 +554,8 @@ final class T9KeyboardCanvasView: UIView {
                         track.trackpadActive = true
                         track.lastTrackpadX = pt.x
                         cancelLongPress(for: touch)
+                        keyViews[track.keyID]?.setTrackpadVisualActive(true)
+                        KeyboardVibrator.shared.softTap()
                     }
                     let delta = pt.x - track.lastTrackpadX
                     if abs(delta) >= 10 {
@@ -594,6 +596,7 @@ final class T9KeyboardCanvasView: UIView {
         stopRepeatDelete()
         for (_, track) in activeTouches {
             keyViews[track.keyID]?.setPressed(false)
+            keyViews[track.keyID]?.setTrackpadVisualActive(false)
         }
         activeTouches.removeAll()
         popupView.hide()
@@ -603,6 +606,7 @@ final class T9KeyboardCanvasView: UIView {
         cancelLongPress(for: touch)
         guard let track = activeTouches.removeValue(forKey: touch) else { return }
         keyViews[track.keyID]?.setPressed(false)
+        if track.trackpadActive { keyViews[track.keyID]?.setTrackpadVisualActive(false) }
 
         if let model = keyModels.first(where: { $0.id == track.keyID }) {
             if case .backspace = model.kind { stopRepeatDelete() }
@@ -699,6 +703,8 @@ final class T9KeyboardCanvasView: UIView {
             case .space:
                 track.trackpadActive = true
                 self.activeTouches[touch] = track
+                self.keyViews[track.keyID]?.setTrackpadVisualActive(true)
+                KeyboardVibrator.shared.softTap()
                 self.onEvent?(.cursorMove(steps: 0))
             default:
                 break
@@ -799,6 +805,8 @@ private final class T9KeyCapView: UIView {
     private var theme: ResolvedTheme?
     private var isSpecial = false
     private var isAccent = false
+    private var isSpaceKey = false
+    private var trackpadActive = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -859,6 +867,12 @@ private final class T9KeyCapView: UIView {
         self.theme = theme
         self.isSpecial = isSpecial
         self.isAccent = isAccent
+        if case .space = kind {
+            isSpaceKey = true
+        } else {
+            isSpaceKey = false
+            trackpadActive = false
+        }
 
         bgView.layer.cornerCurve = .continuous
         bgView.layer.cornerRadius = theme.keyCornerRadius
@@ -951,6 +965,26 @@ private final class T9KeyCapView: UIView {
             bgView.backgroundColor = pressed ? theme.specialKeyPressedFill : theme.specialKeyFill
         } else {
             bgView.backgroundColor = pressed ? theme.keyPressedFill : theme.keyFill
+        }
+    }
+
+    /// 九宫格空格触控板激活时的视觉提示（与 26 键一致：文案变为「◀ 移动光标 ▶」并高亮）。
+    func setTrackpadVisualActive(_ active: Bool) {
+        guard isSpaceKey else { return }
+        trackpadActive = active
+        applySpaceTitle()
+    }
+
+    private func applySpaceTitle() {
+        guard let theme, isSpaceKey else { return }
+        if trackpadActive {
+            titleLabel.text = "◀ 移动光标 ▶"
+            titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+            titleLabel.textColor = theme.candidateHighlight
+        } else {
+            titleLabel.text = "灵犀 · 九键"
+            titleLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
+            titleLabel.textColor = theme.keyHintText
         }
     }
 }

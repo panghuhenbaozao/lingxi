@@ -24,6 +24,12 @@ final class QuickSettingsSheetView: UIView {
     private var isSystemDark: Bool = false
     private var hasFullAccess = true
     private var pendingScrollOffsetY: CGFloat?
+    private var pendingHorizontalOffsets: [Int: CGFloat] = [:]
+    private static let schemeScrollTag = 101
+    private static let packScrollTag = 102
+    private static let skinScrollTag = 103
+    private static let handednessHintTag = 104
+    private var lastLaidOutWidth: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -43,6 +49,10 @@ final class QuickSettingsSheetView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 10, bounds.height > 10 else { return }
+        if abs(bounds.width - lastLaidOutWidth) > 0.5 {
+            lastLaidOutWidth = bounds.width
+            refreshHandednessHintVisibility()
+        }
         scrollView.frame = bounds
         let pad: CGFloat = 10
         let w = max(100, bounds.width - pad * 2)
@@ -58,6 +68,14 @@ final class QuickSettingsSheetView: UIView {
             pendingScrollOffsetY = nil
             let maxY = max(0, contentHeight - scrollView.bounds.height)
             scrollView.contentOffset = CGPoint(x: 0, y: min(max(0, savedY), maxY))
+        }
+        if !pendingHorizontalOffsets.isEmpty {
+            for case let horizontal as UIScrollView in stackView.arrangedSubviews {
+                guard let savedX = pendingHorizontalOffsets[horizontal.tag] else { continue }
+                let maxX = max(0, horizontal.contentSize.width - horizontal.bounds.width)
+                horizontal.contentOffset = CGPoint(x: min(max(0, savedX), maxX), y: 0)
+                pendingHorizontalOffsets.removeValue(forKey: horizontal.tag)
+            }
         }
     }
 
@@ -106,6 +124,10 @@ final class QuickSettingsSheetView: UIView {
     private func rebuild() {
         if pendingScrollOffsetY == nil, scrollView.contentOffset.y > 0 {
             pendingScrollOffsetY = scrollView.contentOffset.y
+        }
+        for case let horizontal as UIScrollView in stackView.arrangedSubviews
+        where [Self.schemeScrollTag, Self.packScrollTag, Self.skinScrollTag].contains(horizontal.tag) {
+            pendingHorizontalOffsets[horizontal.tag] = horizontal.contentOffset.x
         }
         stackView.arrangedSubviews.forEach {
             stackView.removeArrangedSubview($0)
@@ -325,6 +347,7 @@ final class QuickSettingsSheetView: UIView {
         stackView.addArrangedSubview(schemeLabel)
 
         let schemeScroll = LingxiScrollView()
+        schemeScroll.tag = Self.schemeScrollTag
         schemeScroll.showsHorizontalScrollIndicator = false
         schemeScroll.translatesAutoresizingMaskIntoConstraints = false
         schemeScroll.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -370,6 +393,7 @@ final class QuickSettingsSheetView: UIView {
         stackView.addArrangedSubview(packLabel)
 
         let packScroll = LingxiScrollView()
+        packScroll.tag = Self.packScrollTag
         packScroll.showsHorizontalScrollIndicator = false
         packScroll.translatesAutoresizingMaskIntoConstraints = false
         packScroll.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -412,6 +436,17 @@ final class QuickSettingsSheetView: UIView {
             self?.commitSettingsChange { $0.handedness = HandednessMode.allCases[idx] }
         })
 
+        let narrowHint = UILabel()
+        narrowHint.tag = Self.handednessHintTag
+        narrowHint.text = "当前键盘宽度不足 \(Int(KeyboardHandednessLayout.minimumOneHandedWidth))pt，单手侧栏已自动回退为全宽以保护按键舒适度。"
+        narrowHint.font = .systemFont(ofSize: 11.5)
+        narrowHint.textColor = .systemOrange
+        narrowHint.numberOfLines = 0
+        narrowHint.isHidden = !(settings.handedness != .full
+            && bounds.width > 10
+            && bounds.width < KeyboardHandednessLayout.minimumOneHandedWidth)
+        stackView.addArrangedSubview(narrowHint)
+
         // 3. 键盘高度
         stackView.addArrangedSubview(makeSegmentedRow(
             label: "键盘高度",
@@ -443,6 +478,7 @@ final class QuickSettingsSheetView: UIView {
         stackView.addArrangedSubview(skinLabel)
 
         let skinScroll = LingxiScrollView()
+        skinScroll.tag = Self.skinScrollTag
         skinScroll.showsHorizontalScrollIndicator = false
         skinScroll.translatesAutoresizingMaskIntoConstraints = false
         skinScroll.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -608,6 +644,55 @@ final class QuickSettingsSheetView: UIView {
         })
         stackView.addArrangedSubview(row4)
 
+        // 5.1 输入纠错与标点辅助（此前只能在主 App 修改的高频开关）
+        let row5 = UIStackView()
+        row5.axis = .horizontal
+        row5.distribution = .fillEqually
+        row5.spacing = 6
+        row5.addArrangedSubview(makeToggleChip("拼写纠错", on: settings.typoCorrectionEnabled, theme: theme) { [weak self] in
+            self?.commitSettingsChange { $0.typoCorrectionEnabled.toggle() }
+        })
+        row5.addArrangedSubview(makeToggleChip("模糊音", on: settings.fuzzy.isAnyEnabled, theme: theme) { [weak self] in
+            self?.commitSettingsChange { s in
+                if s.fuzzy.isAnyEnabled {
+                    s.fuzzy = FuzzyPinyinOptions()
+                } else {
+                    var f = FuzzyPinyinOptions()
+                    f.zhZ = true
+                    f.chC = true
+                    f.shS = true
+                    s.fuzzy = f
+                }
+            }
+        })
+        row5.addArrangedSubview(makeToggleChip("句首大写", on: settings.autoCapitalizeEnglish, theme: theme) { [weak self] in
+            self?.commitSettingsChange { $0.autoCapitalizeEnglish.toggle() }
+        })
+        stackView.addArrangedSubview(row5)
+
+        let row6 = UIStackView()
+        row6.axis = .horizontal
+        row6.distribution = .fillEqually
+        row6.spacing = 6
+        row6.addArrangedSubview(makeToggleChip("双击句号", on: settings.doubleSpacePeriod, theme: theme) { [weak self] in
+            self?.commitSettingsChange { $0.doubleSpacePeriod.toggle() }
+        })
+        row6.addArrangedSubview(makeToggleChip("括号配对", on: settings.autoPairPunctuation, theme: theme) { [weak self] in
+            self?.commitSettingsChange { $0.autoPairPunctuation.toggle() }
+        })
+        row6.addArrangedSubview(makeToggleChip("智能引号", on: settings.smartQuotePairing, theme: theme) { [weak self] in
+            self?.commitSettingsChange { $0.smartQuotePairing.toggle() }
+        })
+        stackView.addArrangedSubview(row6)
+
+        setNeedsLayout()
+    }
+
+    private func refreshHandednessHintVisibility() {
+        guard let hint = stackView.arrangedSubviews.first(where: { $0.tag == Self.handednessHintTag }) else { return }
+        hint.isHidden = !(settings.handedness != .full
+            && bounds.width > 10
+            && bounds.width < KeyboardHandednessLayout.minimumOneHandedWidth)
         setNeedsLayout()
     }
 

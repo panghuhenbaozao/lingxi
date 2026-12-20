@@ -163,8 +163,13 @@ final class V5FeaturePart1Tests: XCTestCase {
         let stratJSON = """
         {"subtext": "对方想临时加需求但不好直说", "options": [{"tag": "🛡️ 温和太极", "toneLabel": "先缓冲", "reply": "收到啦，我先核对下排期～"}]}
         """
-        let strat = AIAutoInsightService.parseStrategistResult(stratJSON, fallbackMessage: "周末加个班吧")
+        let strat = try AIAutoInsightService.parseStrategistResult(stratJSON)
         XCTAssertEqual(strat.options.first?.tag, "🛡️ 温和太极")
+        // 非 JSON 输出只保留模型原文一个选项，绝不伪造三条看似模型生成的回复
+        let plain = try AIAutoInsightService.parseStrategistResult("好的，我来帮你分析一下。")
+        XCTAssertEqual(plain.options.count, 1)
+        XCTAssertEqual(plain.options.first?.reply, "好的，我来帮你分析一下。")
+        XCTAssertThrowsError(try AIAutoInsightService.parseStrategistResult("   "))
     }
 
     func testV5MixedInputToneFilterTemplatesAndFormatting() throws {

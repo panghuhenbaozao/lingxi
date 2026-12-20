@@ -32,6 +32,7 @@ extension KeyboardViewController {
                 shiftState = .lowercase
                 refreshCanvas()
             }
+            autoCapitalizeIfNeeded()
             return
         }
 
@@ -202,12 +203,16 @@ extension KeyboardViewController {
                 self.textDocumentProxy.deleteBackward()
                 self.textDocumentProxy.insertText(replacement)
             }
+            // 同步本地快照，确保 autoCapitalizeIfNeeded 读到替换后的 ". " 而非旧文本。
             invalidateHostContextSnapshot()
+            refreshHostContextSnapshot(includeSelection: false)
+            autoCapitalizeIfNeeded()
             refreshUI()
             return
         }
         lastSpaceTapTime = now
         insertFinalText(" ", checkPairing: false)
+        autoCapitalizeIfNeeded()
         refreshUI()
     }
 
@@ -395,6 +400,7 @@ extension KeyboardViewController {
             refreshToolbar()
         }
         autoCapitalizeIfNeeded()
+        syncSmartQuoteStateFromHost()
     }
 
     func performSwipeDelete() {
@@ -465,6 +471,7 @@ extension KeyboardViewController {
             }
         }
         invalidateHostContextSnapshot()
+        syncSmartQuoteStateFromHost()
         refreshToolbar()
     }
 

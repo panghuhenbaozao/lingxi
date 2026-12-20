@@ -70,6 +70,7 @@ extension KeyboardViewController {
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 }
                 invalidateHostContextSnapshot()
+                syncSmartQuoteStateFromHost()
                 if !rawComposing.isEmpty {
                     recomputeCandidates()
                 }
@@ -290,6 +291,7 @@ extension KeyboardViewController {
                     self.textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 }
                 invalidateHostContextSnapshot()
+                syncSmartQuoteStateFromHost()
                 if !rawComposing.isEmpty {
                     recomputeCandidates()
                 }

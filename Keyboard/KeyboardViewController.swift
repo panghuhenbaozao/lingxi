@@ -841,8 +841,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
 
             if shouldClearComposing {
                 lastSelectionUndo = nil
-                openDoubleQuote = false
-                openSingleQuote = false
+                syncSmartQuoteStateFromHost()
                 if hostFieldChanged {
                     // 切换到了新输入框：旧框里的 markedText 已不适用，只重置本地标志避免往新框误发空 setMarkedText
                     hasActiveMarkedText = false
@@ -884,8 +883,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                     secondsSinceLastReturn: sinceReturn
                 ) {
                     lastSelectionUndo = nil
-                    openDoubleQuote = false
-                    openSingleQuote = false
+                    syncSmartQuoteStateFromHost()
                     updateIdleSuggestions()
                     autoCapitalizeIfNeeded()
                 }
@@ -1155,6 +1153,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 didAutoSwitchToEnglish = true
                 isEnglishMode = true
                 shiftState = .lowercase
+                // 切到英文后九宫格会切回 26 键，顶部数字行高度需同步重算。
+                updatePreferredHeight()
                 refreshUI()
             } else if shiftState == .shifted {
                 shiftState = .lowercase
@@ -1182,6 +1182,7 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 }
             }
             if needsRefresh {
+                updatePreferredHeight()
                 refreshUI()
             }
         }
