@@ -950,6 +950,7 @@ private final class T9KeyCapView: UIView {
             accessibilityLabel = returnTitle
             accessibilityHint = "轻点执行\(returnTitle)"
         }
+        if isSpaceKey { applySpaceTitle() }
         setPressed(isPressed)
         setNeedsLayout()
     }
