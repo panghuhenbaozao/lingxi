@@ -335,7 +335,7 @@ public enum CloudCredentialStore {
 
     private static let fallbackLockFileName = "lingxi_cloud_credentials.lock"
 
-    private static func mutateFallbackLocked(_ update: (inout FallbackSecrets) -> Void) {
+    private static func mutateFallbackLocked(_ update: @escaping (inout FallbackSecrets) -> Void) {
         let apply = {
             var secrets = loadFallback()
             update(&secrets)
