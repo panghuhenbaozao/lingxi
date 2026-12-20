@@ -93,7 +93,8 @@ struct CustomKeyboardLayoutPack: Codable, Identifiable, Equatable {
             punctuationStyle: settings.punctuationStyle,
             panguSpaceLetters: settings.panguSpaceLetters,
             panguSpaceDigits: settings.panguSpaceDigits,
-            translateFormalTone: settings.translateFormalTone
+            translateFormalTone: settings.translateFormalTone,
+            quickStripTokens: find(id: settings.activeLayoutPackID)?.quickStripTokens ?? []
         )
     }
 
@@ -213,7 +214,28 @@ struct CustomKeyboardLayoutPack: Codable, Identifiable, Equatable {
         ),
     ]
 
+    /// 用户导入的自定义布局包（保存在本机 App Group；键盘与 App 均可按 id 找到）。
+    static let customPacksFileName = "lingxi_custom_layout_packs.json"
+    static let maxCustomPacks = 24
+
+    static func customPacks() -> [CustomKeyboardLayoutPack] {
+        AppGroup.readJSON([CustomKeyboardLayoutPack].self, from: customPacksFileName) ?? []
+    }
+
+    @discardableResult
+    static func saveCustomPack(_ pack: CustomKeyboardLayoutPack) -> Bool {
+        var list = customPacks()
+        if let idx = list.firstIndex(where: { $0.id == pack.id }) {
+            list[idx] = pack
+        } else {
+            list.insert(pack, at: 0)
+        }
+        if list.count > maxCustomPacks { list = Array(list.prefix(maxCustomPacks)) }
+        return AppGroup.writeJSON(list, to: customPacksFileName)
+    }
+
     static func find(id: String) -> CustomKeyboardLayoutPack? {
-        builtInPacks.first { $0.id == id }
+        if let builtIn = builtInPacks.first(where: { $0.id == id }) { return builtIn }
+        return customPacks().first { $0.id == id }
     }
 }

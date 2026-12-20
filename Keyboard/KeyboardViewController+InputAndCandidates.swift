@@ -360,6 +360,14 @@ extension KeyboardViewController {
             return
         }
 
+        let deletedCharForUndo: String? = {
+            guard !isPrivateInputContext, !isRepeat else { return nil }
+            let left: Character? = hostSnapshot.isValid
+                ? hostSnapshot.beforeInput?.last
+                : textDocumentProxy.documentContextBeforeInput?.last
+            guard let left else { return nil }
+            return String(left)
+        }()
         clearUndoBuffer()
         if !englishComposing.isEmpty {
             englishComposing.removeLast()
@@ -370,6 +378,7 @@ extension KeyboardViewController {
         clearMarkedTextIfNeeded()
         recordHabitDelete()
         recordTypingStatsIfAllowed { TypingStatsStore.shared.recordDelete(count: 1, context: $0) }
+        var pairedDelete = false
         performEdit {
             // 成对括号智能退格连删：先用本地快照检查前字是否为左括号/左引号，仅命中时才发 XPC 查右字，
             // 将普通退格的跨进程 XPC 次数降低 95% 以上！
@@ -382,12 +391,18 @@ extension KeyboardViewController {
                "([{（「『《“‘\"'".contains(left),
                let right = self.textDocumentProxy.documentContextAfterInput?.first,
                PairedBracketHelper.isMatchingPair(left: left, right: right) {
+                pairedDelete = true
                 self.textDocumentProxy.adjustTextPosition(byCharacterOffset: 1)
                 self.textDocumentProxy.deleteBackward()
                 self.textDocumentProxy.deleteBackward()
             } else {
                 self.textDocumentProxy.deleteBackward()
             }
+        }
+        // 普通单字符退格也进入撤销历史（成对括号连删与私密上下文除外），
+        // 记录须在删除后的快照更新前完成，以便撤销时校验光标前文本仍是删除后的结果。
+        if !pairedDelete, let deleted = deletedCharForUndo {
+            setUndoBuffer(text: deleted, title: "恢复删除", deletedCount: 1)
         }
         if hostSnapshot.isValid, let cur = hostSnapshot.beforeInput, !cur.isEmpty {
             hostSnapshot.beforeInput = String(cur.dropLast())

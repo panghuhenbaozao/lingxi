@@ -78,7 +78,8 @@ enum LingxiBackup {
         "lingxi_community_subscriptions.json",
         "lingxi_community_custom_packs.json",
         "lingxi_relay_config.json",
-        WritingLibrary.fileName
+        WritingLibrary.fileName,
+        PersonalUnderstandingStore.fileName
     ]
 
     /// 个人词库：通过 SQLite 快照 API 连同 WAL 中的数据备份。

@@ -221,7 +221,20 @@ extension KeyboardViewController {
                 insertDirectlyIntoHost(txt)
             }
         case .selectAll:
-            break
+            lastSelectionUndo = nil
+            clearUndoBuffer()
+            let selector = NSSelectorFromString("selectAll:")
+            var handled = false
+            if let proxy = textDocumentProxy as? NSObject, proxy.responds(to: selector) {
+                _ = proxy.perform(selector, with: nil)
+                handled = true
+            }
+            if handled {
+                refreshHostContextSnapshot(includeSelection: true)
+                refreshToolbar()
+            } else {
+                toolbarView.showTransientNotice("当前输入框不支持全选")
+            }
         case .deleteBackward:
             performBackspace(isRepeat: false)
         case .undo:

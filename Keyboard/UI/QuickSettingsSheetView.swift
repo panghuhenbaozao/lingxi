@@ -401,7 +401,7 @@ final class QuickSettingsSheetView: UIView {
         let packRow = UIStackView()
         packRow.axis = .horizontal
         packRow.spacing = 6
-        for pack in CustomKeyboardLayoutPack.builtInPacks {
+        for pack in CustomKeyboardLayoutPack.builtInPacks + CustomKeyboardLayoutPack.customPacks() {
             let active = (pack.id == settings.activeLayoutPackID)
             let btn = ActionClosureButton(type: .system)
             btn.setTitle(pack.name, for: .normal)

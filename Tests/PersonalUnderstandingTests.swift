@@ -545,4 +545,29 @@ final class PersonalUnderstandingTests: PrivacyIsolatedTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         XCTAssertEqual(try Data(contentsOf: target), data)
     }
+
+    func testPersonalUnderstandingIsIncludedInBackupAndLocalConfigHandoffToken() throws {
+        let stored = profile(items: [item(id: "handoff-1", title: "常用署名", content: "文末署名：小林")])
+        XCTAssertTrue(PersonalUnderstandingStore.save(stored))
+        XCTAssertTrue(LingxiBackup.jsonFileNames.contains(PersonalUnderstandingStore.fileName),
+                      "个人理解应进入本地加密备份范围")
+
+        // 模拟另一沙盒：清空后通过 LXBRIDGE1 口令恢复
+        XCTAssertTrue(PersonalUnderstandingStore.clear())
+        XCTAssertEqual(PersonalUnderstandingStore.load(), PersonalUnderstandingProfile())
+        let token = try XCTUnwrap(SideloadConfigBridge.exportLocalConfigHandoffTokenFromMainApp())
+        XCTAssertTrue(token.hasPrefix(SideloadConfigBridge.tokenPrefix))
+
+        XCTAssertTrue(SideloadConfigBridge.importPairingToken(token))
+        let restored = PersonalUnderstandingStore.load()
+        XCTAssertEqual(restored.preferredName, "小林")
+        XCTAssertTrue(restored.personalizationEnabled)
+        XCTAssertTrue(restored.items.contains { $0.id == "handoff-1" && $0.content == "文末署名：小林" })
+
+        // 非法资料（超长称呼）必须在整批写入前被拒绝，不留下部分导入
+        var invalid = stored
+        invalid.preferredName = String(repeating: "长", count: PersonalUnderstandingStore.maxNameCharacters + 1)
+        XCTAssertFalse(PersonalUnderstandingStore.isValidProfile(invalid))
+        XCTAssertTrue(PersonalUnderstandingStore.isValidProfile(stored))
+    }
 }

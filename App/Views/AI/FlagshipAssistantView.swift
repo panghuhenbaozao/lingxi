@@ -462,9 +462,9 @@ struct FlagshipAssistantView: View {
         VStack(alignment: .leading, spacing: 14) {
             resultHeader(outcome)
             if let result = outcome.result {
-                LXCard { resultBody(result, copy: { copyText($0) }) }
+                LXCard { resultBody(result, copy: { copyText($0, outcome: outcome) }) }
             } else if let raw = outcome.unstructured {
-                LXCard { unstructuredBody(raw) }
+                LXCard { unstructuredBody(raw, outcome: outcome) }
             }
             if isStale {
                 staleBanner
@@ -573,7 +573,7 @@ struct FlagshipAssistantView: View {
         }
     }
 
-    private func unstructuredBody(_ raw: String) -> some View {
+    private func unstructuredBody(_ raw: String, outcome: RunOutcome) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 LXIconTile(icon: "text.document.plaintext", tint: Color(Design.Palette.warning), size: 28)
@@ -630,7 +630,7 @@ struct FlagshipAssistantView: View {
             .buttonStyle(LXCapsuleButtonStyle(prominent: false))
 
             if let result = outcome.result {
-                Button { copyText(result.markdown) } label: {
+                Button { copyText(result.markdown, outcome: outcome) } label: {
                     Text("复制全部").font(.footnote.weight(.semibold)).frame(minHeight: 44)
                 }
                 .buttonStyle(LXCapsuleButtonStyle(prominent: false))
@@ -811,8 +811,18 @@ struct FlagshipAssistantView: View {
         toast = "已保存到最近历史（仅本机）"
     }
 
-    private func copyText(_ text: String) {
+    private func copyText(_ text: String, outcome: RunOutcome? = nil) {
         UIPasteboard.general.string = text
         toast = "已复制到剪贴板"
+        guard let outcome, outcome.snapshot == taskSnapshot, !outcome.snapshot.incognito,
+              !LingxiSettings.load(force: true).incognitoModeEnabled,
+              !ClipboardClassifier.isSensitiveContent(text) else { return }
+        // App 端采纳闭环：把用户真正复制/采用的 AI 结果记入本地认知记忆（无痕或含敏感凭证时不记）。
+        appState.recordAcceptedAIInteractionAndMaybeLearn(
+            featureTag: outcome.intent.featureTag,
+            scene: "flagship_\(outcome.intent.rawValue)",
+            outcome: "accepted_copy",
+            deltaNote: "采纳 \(text.count) 字：\(String(text.prefix(48)))"
+        )
     }
 }

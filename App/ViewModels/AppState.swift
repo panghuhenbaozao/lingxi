@@ -1293,7 +1293,9 @@ final class AppState: ObservableObject {
     }
 
     func recordAcceptedAIInteractionAndMaybeLearn(featureTag: String, scene: String, outcome: String = "accepted", deltaNote: String = "") {
-        guard !settings.incognitoModeEnabled else { return }
+        // 每次重新读盘裁决无痕态（键盘/Intents 可能已切换），并剔除敏感凭证后再落库。
+        let latest = LingxiSettings.load(force: true)
+        guard !latest.incognitoModeEnabled, !ClipboardClassifier.isSensitiveContent(deltaNote) else { return }
         AICognitiveMemoryDB.shared.recordAIInteraction(
             featureTag: featureTag,
             scene: scene,
@@ -1301,8 +1303,8 @@ final class AppState: ObservableObject {
             deltaNote: deltaNote
         )
         ObsidianMemoryVaultEngine.maybeRunPassiveAPISelfLearning(
-            settings: settings,
-            aiConfig: aiConfig,
+            settings: latest,
+            aiConfig: AIConfig.load(force: true),
             db: .shared
         )
     }

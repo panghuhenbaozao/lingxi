@@ -66,6 +66,15 @@ struct PersonalUnderstandingProfile: Codable, Equatable {
     var items: [PersonalMemoryItem] = []
 
     init() {}
+
+    /// 是否包含任何用户填写或确认过的内容（用于决定是否随配置口令导出）。
+    var hasContent: Bool {
+        personalizationEnabled
+            || !items.isEmpty
+            || !preferredName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !preferredStyle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !avoidPhrases.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 /// 可选的本机手动资料补充，不读取认知数据库，不学习、不调用 AI、不上传。
@@ -238,6 +247,11 @@ enum PersonalUnderstandingStore {
             isIncognito: LingxiSettings.load(force: true).incognitoModeEnabled,
             isAIConfigured: true
         ))
+    }
+
+    /// 供配置交接等外部入口在写入前先校验资料是否合法，避免部分应用后才失败。
+    static func isValidProfile(_ profile: PersonalUnderstandingProfile) -> Bool {
+        isValid(profile)
     }
 
     private static func read(at url: URL) -> DiskState {

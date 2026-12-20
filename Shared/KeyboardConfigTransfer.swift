@@ -105,13 +105,13 @@ enum KeyboardConfigTransfer {
     }
 
     static func configurationFingerprint() -> String {
+        // 只对真正随口令传递的本机配置计算指纹：JSON 文件 + 有界快照（40 篇笔记、确认读音、个人理解）。
+        // 不再把整个 SQLite/WAL 或临时交接文件算进去，避免「学了一个词就提示有新配置待传递」。
         let files = [
             "lingxi_settings.json", "lingxi_theme.json", "lingxi_ai_config.json",
             "lingxi_custom_words.json", "lingxi_phrases.json", "personal_fill_cards.json",
             "lingxi_custom_keymap.json", AIConfig.promptsSyncFileName, "lingxi_style_dna.json",
-            "ai_cognitive_memory.sqlite", "ai_cognitive_memory.sqlite-wal",
-            "lingxi_personal_understanding.json", "lingxi_pending_assistant_launch.json",
-            "user_dict.sqlite", "user_dict.sqlite-wal",
+            "lingxi_personal_understanding.json",
             ThemeCustomization.customBackgroundImageName
         ]
         var digest = SHA256()
@@ -119,6 +119,8 @@ enum KeyboardConfigTransfer {
             digest.update(data: Data(name.utf8))
             digest.update(data: Data((AppGroup.fileStamp(of: name) ?? "missing").utf8))
         }
+        digest.update(data: Data("snapshot-v1".utf8))
+        digest.update(data: SideloadConfigBridge.localSnapshotFingerprintData())
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

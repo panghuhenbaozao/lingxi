@@ -128,10 +128,28 @@ extension KeyboardViewController {
         }
         panel.onOpenFlagshipTasks = { [weak self] text in
             guard let self else { return }
-            let request = FlagshipLaunch.makeRequest(intent: .analyze, text: text)
-            if let request, FlagshipLaunch.stage(request), let url = URL(string: "lingxi://assistant?handoff=1") {
+            // 本地规则预选意图（用户仍可在任务助手中改选），减少一次点选。
+            let intent = AssistantTaskPlanner.suggestIntent(for: text)
+            let request = FlagshipLaunch.makeRequest(intent: intent, text: text)
+            // 1) 共享容器可用：一次性文件交接，支持长文。
+            if AppGroup.isAvailable, let request, FlagshipLaunch.stage(request),
+               let url = URL(string: "lingxi://assistant?handoff=1") {
                 self.openURLFromExtension(url) { opened in
                     if !opened { _ = FlagshipLaunch.consume() }
+                }
+                return
+            }
+            // 2) 个人签名隔离沙盒（无 App Group）：直接通过 lingxi:// URL 携带文本交给主 App，
+            //    不依赖共享目录；超长文本放不进 URL 时给出明确的复制粘贴引导。
+            if let request,
+               !ClipboardClassifier.isSensitiveContent(request.text),
+               !LingxiSettings.load(force: true).incognitoModeEnabled,
+               let directURL = FlagshipLaunch.makeURL(intent: intent, text: request.text),
+               directURL.absoluteString.utf8.count <= 64 * 1024 {
+                self.openURLFromExtension(directURL) { opened in
+                    if !opened {
+                        self.aiPanel.outputTextView.text = "无法打开灵犀 App：请确认主 App 已安装，或复制这段文字后到主 App 的任务助手粘贴。"
+                    }
                 }
                 return
             }

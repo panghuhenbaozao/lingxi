@@ -806,6 +806,12 @@ struct AIWorkbenchSheet: View {
                             Button {
                                 UIPasteboard.general.string = turn.content
                                 feedback = "已复制回答"
+                                appState.recordAcceptedAIInteractionAndMaybeLearn(
+                                    featureTag: "workbench_chat",
+                                    scene: "workbench",
+                                    outcome: "accepted_copy",
+                                    deltaNote: "采纳 \(turn.content.count) 字：\(String(turn.content.prefix(48)))"
+                                )
                             } label: {
                                 Label("复制", systemImage: "doc.on.doc")
                             }
@@ -1237,6 +1243,12 @@ struct AIWorkbenchSheet: View {
                                     Button {
                                         UIPasteboard.general.string = opt.reply
                                         feedback = "已复制「\(opt.tag)」回复"
+                                        appState.recordAcceptedAIInteractionAndMaybeLearn(
+                                            featureTag: "ai_strategist",
+                                            scene: "workbench_strategist",
+                                            outcome: "accepted_copy",
+                                            deltaNote: "采纳 \(opt.reply.count) 字：\(String(opt.reply.prefix(48)))"
+                                        )
                                     } label: {
                                         Label("复制", systemImage: "doc.on.doc")
                                     }

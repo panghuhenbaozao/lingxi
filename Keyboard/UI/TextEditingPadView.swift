@@ -99,6 +99,12 @@ final class TextEditingPadView: UIView {
             ("繁⇄简", .toggleTraditional),
             ("去空行", .formatCollapseLines),
         ], smartStyle: true))
+
+        // 第 5 行：全选 + 盘古空格（补全已定义但此前无入口的动作）
+        bodyStack.addArrangedSubview(makeRow([
+            ("全选", .selectAll),
+            ("盘古空格", .formatPanguSpace),
+        ], smartStyle: true))
     }
 
     private func makeRow(_ items: [(String, EditAction)], smartStyle: Bool) -> UIStackView {

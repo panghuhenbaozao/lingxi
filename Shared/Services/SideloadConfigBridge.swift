@@ -35,6 +35,8 @@ public enum SideloadConfigBridge {
         public let customWordsJSON: Data?
         public let vaultNotesJSON: Data?
         public let confirmedPronunciationsJSON: Data?
+        /// 本机手动填写的「个人理解与偏好」快照（含称呼/表达偏好/避免用语/已确认条目）。
+        public let personalUnderstandingJSON: Data?
 
         public init(
             serverBaseURL: String,
@@ -55,7 +57,8 @@ public enum SideloadConfigBridge {
             schemaVersion: Int? = nil,
             transferID: UUID? = nil,
             createdAt: Date? = nil,
-            expiresAt: Date? = nil
+            expiresAt: Date? = nil,
+            personalUnderstandingJSON: Data? = nil
         ) {
             self.schemaVersion = schemaVersion
             self.transferID = transferID
@@ -76,6 +79,7 @@ public enum SideloadConfigBridge {
             self.customWordsJSON = customWordsJSON
             self.vaultNotesJSON = vaultNotesJSON
             self.confirmedPronunciationsJSON = confirmedPronunciationsJSON
+            self.personalUnderstandingJSON = personalUnderstandingJSON
         }
     }
 
@@ -150,6 +154,7 @@ public enum SideloadConfigBridge {
         var customWordsData: Data?
         var vaultNotesData: Data?
         var pronunciationData: Data?
+        var personalUnderstandingData: Data?
         var quickPhrasesData: Data?
         var backgroundData: Data?
         if includeLocalSnapshots {
@@ -170,10 +175,12 @@ public enum SideloadConfigBridge {
             cardsData = try? encoder.encode(cards)
             let cWords = CustomWordStore.load(force: true)
             customWordsData = try? encoder.encode(cWords)
-            let pronunciations = UserLexicon().allEntries(limit: 512).filter {
-                $0.isPinned && LexiconTSVParser.normalizedPersonalPinyin(word: $0.word, pinyin: $0.py) == $0.py
-            }.map { ConfirmedPronunciation(word: $0.word, pinyin: $0.py) }
+            let pronunciations = exportablePronunciations()
             pronunciationData = try? encoder.encode(pronunciations)
+            let understanding = PersonalUnderstandingStore.load()
+            if understanding.hasContent {
+                personalUnderstandingData = try? encoder.encode(understanding)
+            }
             quickPhrasesData = try? encoder.encode(QuickPhraseStore.load())
             if let imageURL = ThemeCustomization.load(force: true).customBackgroundURL {
                 guard let imageData = try? Data(contentsOf: imageURL), imageData.count <= 2 * 1024 * 1024 else { return nil }
@@ -207,7 +214,8 @@ public enum SideloadConfigBridge {
             schemaVersion: 2,
             transferID: UUID(),
             createdAt: createdAt,
-            expiresAt: createdAt.addingTimeInterval(KeyboardConfigTransfer.lifetime)
+            expiresAt: createdAt.addingTimeInterval(KeyboardConfigTransfer.lifetime),
+            personalUnderstandingJSON: personalUnderstandingData
         )
         guard let rawJSON = try? JSONEncoder().encode(payload), rawJSON.count <= maxDecodedBytes else { return nil }
         // 超 2KB 时启用苹果原生零依赖 LZFSE 压缩（带 4 字节 LZFS 魔数），使携带 40 篇 Obsidian 笔记与名片的口令依旧短小轻快
@@ -226,6 +234,34 @@ public enum SideloadConfigBridge {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
         return tokenPrefix + b64u
+    }
+
+    /// 本机确认读音快照（置顶且拼音合法，最多 512 条），供口令导出与配置指纹共用。
+    /// 先取全量再过滤置顶/合法，避免非置顶学习词把低频置顶读音挤出 512 上限。
+    static func exportablePronunciations() -> [ConfirmedPronunciation] {
+        Array(UserLexicon().allEntries(limit: -1).filter {
+            $0.isPinned && LexiconTSVParser.normalizedPersonalPinyin(word: $0.word, pinyin: $0.py) == $0.py
+        }.prefix(512)).map { ConfirmedPronunciation(word: $0.word, pinyin: $0.py) }
+    }
+
+    /// 配置交接指纹使用的本机快照摘要：与口令实际携带的有界笔记 / 确认读音 / 个人理解保持一致，
+    /// 不再把整个 SQLite/WAL 文件或临时交接文件算进指纹。
+    static func localSnapshotFingerprintData() -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var data = Data()
+        if let notes = try? encoder.encode(AICognitiveMemoryDB.shared.fetchVaultNotes(limit: 40)) {
+            data.append(notes)
+        }
+        data.append(0)
+        if let pronunciations = try? encoder.encode(exportablePronunciations()) {
+            data.append(pronunciations)
+        }
+        data.append(0)
+        if let understanding = try? encoder.encode(PersonalUnderstandingStore.load()) {
+            data.append(understanding)
+        }
+        return data
     }
 
     /// 主 App 生成一次性本机传递口令，同时记录批次，只有键盘回执后才显示已生效。
@@ -372,6 +408,9 @@ public enum SideloadConfigBridge {
         let incomingPronunciations = payload.confirmedPronunciationsJSON.flatMap {
             try? decoder.decode([ConfirmedPronunciation].self, from: $0)
         }
+        let incomingUnderstanding = payload.personalUnderstandingJSON.flatMap {
+            try? decoder.decode(PersonalUnderstandingProfile.self, from: $0)
+        }
         guard (payload.aiConfigJSON == nil || incomingAI != nil),
               (payload.settingsJSON == nil || incomingSettings != nil),
               (payload.themeJSON == nil || incomingTheme != nil),
@@ -379,6 +418,9 @@ public enum SideloadConfigBridge {
               (payload.customWordsJSON == nil || incomingWords != nil),
               (payload.quickPhrasesJSON == nil || incomingPhrases != nil),
               (payload.vaultNotesJSON == nil || incomingNotes != nil),
+              (payload.personalUnderstandingJSON == nil || (incomingUnderstanding.map {
+                  PersonalUnderstandingStore.isValidProfile($0)
+              } ?? false)),
               (payload.confirmedPronunciationsJSON == nil || (incomingPronunciations.map {
                   $0.count <= 512 && $0.allSatisfy { LexiconTSVParser.normalizedPersonalPinyin(word: $0.word, pinyin: $0.pinyin) == $0.pinyin }
               } ?? false)),
@@ -489,6 +531,18 @@ public enum SideloadConfigBridge {
             )
             if notesSaved { importedParts.append("记忆库(\(incomingNotes.count))") }
             else { failedParts.append("记忆库") }
+        }
+        if let incomingUnderstanding, incomingUnderstanding.hasContent {
+            // 合并键盘端已有条目（按 id 去重，主 App 为准），避免覆盖键盘侧新增内容。
+            let existing = PersonalUnderstandingStore.load()
+            var merged = incomingUnderstanding
+            let incomingIDs = Set(incomingUnderstanding.items.map(\.id))
+            let localOnly = existing.items.filter { !incomingIDs.contains($0.id) }
+            if !localOnly.isEmpty {
+                merged.items = Array((incomingUnderstanding.items + localOnly).prefix(PersonalUnderstandingStore.maxItems))
+            }
+            if PersonalUnderstandingStore.save(merged) { importedParts.append("个人理解") }
+            else { failedParts.append("个人理解") }
         }
         if let incomingSettings {
             if incomingSettings.save() {

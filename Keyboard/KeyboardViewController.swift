@@ -1216,6 +1216,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
             bodyH = isCompactLandscape ? max(baseH, 194) : max(baseH, 296)
         } else if activePanel == .clipboard || activePanel == .emoji {
             bodyH = isCompactLandscape ? max(baseH, 184) : max(baseH, 268)
+        } else if activePanel == .editPad {
+            // 编辑台为 5 行按钮，保证每行有足够可点高度。
+            bodyH = isCompactLandscape ? max(baseH, 214) : max(baseH, 286)
         } else {
             bodyH = baseH
         }

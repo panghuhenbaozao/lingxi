@@ -310,6 +310,10 @@ struct CustomSwipeKeymapEditorView: View {
                     toast = "文件不是有效的灵犀布局包"
                     return
                 }
+                guard CustomKeyboardLayoutPack.saveCustomPack(pack) else {
+                    toast = "布局包保存失败，请检查存储空间后重试"
+                    return
+                }
                 pack.apply(to: &appState.settings)
                 loadDrafts()
                 toast = "已导入并启用布局包「\(pack.name)」"
