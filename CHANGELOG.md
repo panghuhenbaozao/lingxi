@@ -10,6 +10,15 @@
 
 ### Fixed
 - 键盘撤销边界：切换宿主输入框、直接/滑动切换中英文、键盘消失（`viewWillDisappear`）时同时清除 `lastSelectionUndo` 与撤销缓冲，避免旧字段的候选学习撤销被新字段退格消费。
+- 键盘输入体验：英文标点/空格后重新触发句首自动大写（本地快照同步，避免读到旧文本）；退格、左滑删除、光标移动与宿主正文变化后按未闭合引号重新同步智能引号状态（私密上下文不读正文）；普通单字符退格进入撤销历史（非私密、非连删）。
+- T9 空格触控板补齐「◀ 移动光标 ▶」视觉高亮与轻触觉反馈，松手/重置时复位；宿主自动切英文或滑动切换语言后重新计算键盘高度（T9 与数字行场景）。
+- 恢复本地离线「语气偏冲」提醒（仅字母面板空闲、非安全框、非无痕时评估光标前最后一行）。
+- 博弈军师/三选一解析失败不再伪造三条回复：只返回模型原文单一选项（空输出抛错），并补充 XCTest 断言。
+- 侧载配置交接：`lingxi://assistant` 深度分析在无 App Group 隔离沙盒下改用 URL 直传文本（超长/敏感/无痕时明确提示），并用本地规则预选任务意图。
+- 配置交接载荷与指纹对齐：`LXBRIDGE1` 口令与加密备份纳入「个人理解与偏好」，导入前校验并按 id 合并；指纹只对实际携带的 JSON 与有界快照（40 篇笔记、置顶确认读音、个人理解）计算，不再因整库 SQLite/WAL 或临时交接文件变化误报「有新配置待传递」。
+- App 端 AI 采纳闭环：旗舰任务助手与工作台复制结果时记录本地采纳交互（实时读盘判断无痕、敏感凭证不落库），此前仅键盘端写入。
+- 自定义布局包：导入包持久化到 App Group，`find(id:)` 与快捷设置可识别自定义包，导出时保留 `quickStripTokens`；编辑台新增「全选」「盘古空格」入口并提高 5 行布局最小高度。
+- 隐私隔离测试不再污染全局认知库单例：`AICognitiveMemoryDB.shared` 随当前 `AppGroup.dataDirectory` 重新绑定，修复 V76 侧载桥测试在隔离用例之后失败的问题；`build-ipa` 失败摘要改为提取 XCTest 失败行。
 - `pr-checks` 在运行 Python 单测前安装 PyYAML，避免 5 个 workflow YAML 守卫用例在 CI 中静默跳过；`deploy-worker` 的 PR/push 路径过滤补齐 `Server/**` 与 `docs/api/contract.json`，Wrangler 固定为 `4.147.0`；`build-ipa` 的 XcodeGen 固定为 `2.44.1`；`verify_swift_integrity` 的 Lingxi target 纳入 `Keyboard/Engine/PinyinSyllables.swift`。
 - 无痕隐私收口：工作台话题/旧会话保存、用量合并与迁移禁止新增持久化；显式清空与删除使用磁盘数据，不把无痕内存对话写回。
 - 云同步与跨屏接力入口增加无痕门禁；同步派生的 Token 刷新继承门禁并保留并发刷新去重。
@@ -18,6 +27,9 @@
 - Cloudflare Access 部分/畸形配置 fail-closed；严格拒绝到期断言，保留 Access 与 ADMIN_TOKEN 双层鉴权。部署流程拒绝单边 Access 配置并修正 Bash 密钥长度检查。
 
 ### Added
+- `Tests/EngineInputEvalBaselineTests.swift`：把 329 条 `Tools/data/lingxi_input_eval.json`（全拼/小鹤/T9/五笔）接入 Swift 原生引擎测试并输出基线报告附件；`project.yml` 将评测集加入 `LingxiTests` 资源。
+- `Tests/PersonalUnderstandingTests.swift` 新增个人理解进入加密备份与 `LXBRIDGE1` 口令往返、非法资料校验的 XCTest。
+- 快捷设置新增拼写纠错、模糊音（平翘舌）、句首大写、双击句号、括号配对、智能引号开关；重建时保留方案/布局包/皮肤横条滚动位置；窄屏单手模式回退时显示说明。
 - `Tests/test_keyboard_undo_boundaries.py`、`Tests/test_privacy_shield_tokens.py`、`Tests/test_verify_swift_integrity.py` 与 `AIPrivacyPayloadP0Tests.testShieldRedactsLingxiTokensAndBearerHeaders`：在无 Xcode 环境对撤销边界、护盾令牌规则与静态完整性 target 覆盖做回归；Swift XCTest 仍待 macOS 实跑。
 - 首批任务工作区与个人理解：六类任务输入/目标/语气、结构化结论与草稿、取消/旧结果隔离、明确历史保存；用户手动维护的个人偏好/事实/项目/假设与来源/有效期/AI参考授权。首页试打与配置保持优先，助手整合入口，原有模型配置保留。
 - `Tests/AssistantIntentTests.swift` 与 `Tests/PersonalUnderstandingTests.swift`：任务规划、严格结果解析、资料有效期与持久化边界测试；本轮尚未在macOS执行。
