@@ -106,22 +106,44 @@ public struct PersonalFillCard: Identifiable, Codable, Equatable, Sendable {
 public enum PersonalFillCardStore {
     private static let fileName = "personal_fill_cards.json"
     private static let lock = NSLock()
+    private static var cachedPath: String?
+    private static var cachedStamp: String?
+    private static var cachedCards: [PersonalFillCard]?
     public static let vModeTriggers: Set<String> = [
         "dz", "dizhi", "kp", "kaipiao", "mp", "mingpian", "cp", "chepai", "shuihao",
         "yx", "youxiang", "dh", "dianhua", "shouji",
     ]
 
     public static func load() -> [PersonalFillCard] {
+        let path = AppGroup.fileURL(fileName).path
+        let stamp = AppGroup.fileStamp(of: fileName)
         lock.lock()
-        defer { lock.unlock() }
-        return AppGroup.readJSON([PersonalFillCard].self, from: fileName) ?? []
+        if let cards = cachedCards, cachedPath == path, cachedStamp == stamp {
+            lock.unlock()
+            return cards
+        }
+        let loaded = AppGroup.readJSON([PersonalFillCard].self, from: fileName) ?? []
+        cachedPath = path
+        cachedStamp = AppGroup.fileStamp(of: fileName)
+        cachedCards = loaded
+        lock.unlock()
+        return loaded
     }
 
     @discardableResult
     public static func save(_ cards: [PersonalFillCard]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return AppGroup.writeJSON(cards, to: fileName, protected: true)
+        let ok = AppGroup.writeJSON(cards, to: fileName, protected: true)
+        if ok {
+            cachedPath = AppGroup.fileURL(fileName).path
+            cachedStamp = AppGroup.fileStamp(of: fileName)
+            cachedCards = cards
+        } else {
+            cachedCards = nil
+            cachedStamp = nil
+        }
+        return ok
     }
 
     public static func upsert(_ card: PersonalFillCard) {

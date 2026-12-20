@@ -480,13 +480,25 @@ final class EmojiSymbolPanelView: UIView {
             repeatCount = 0
             onBackspace?()
             let timer = Timer(timeInterval: 0.085, repeats: true) { [weak self] t in
-                guard let self else { return }
+                guard let self else {
+                    t.invalidate()
+                    return
+                }
+                guard self.repeatTimer === t else {
+                    t.invalidate()
+                    return
+                }
                 self.repeatCount += 1
                 self.onBackspace?()
+                guard self.repeatTimer === t else { return }
                 if self.repeatCount == 12 {
                     t.invalidate()
-                    let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-                        self?.onBackspace?()
+                    let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] fastTimer in
+                        guard let self, self.repeatTimer === fastTimer else {
+                            fastTimer.invalidate()
+                            return
+                        }
+                        self.onBackspace?()
                     }
                     RunLoop.main.add(fast, forMode: .common)
                     self.repeatTimer = fast

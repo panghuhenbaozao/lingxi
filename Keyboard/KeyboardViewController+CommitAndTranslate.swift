@@ -250,12 +250,18 @@ extension KeyboardViewController {
                     }
                     if activeDraftSessionBuffer.count >= DraftRecoveryStore.minCaptureLength,
                        let lastCh = inserted.last, "。！？!?；;\n".contains(lastCh) {
-                        DraftRecoveryStore.record(
-                            activeDraftSessionBuffer,
-                            isSecureField: isSecureField,
-                            isIncognito: settings.incognitoModeEnabled,
-                            enabled: settings.draftRecoveryEnabled
-                        )
+                        let draftSnapshot = activeDraftSessionBuffer
+                        let secureSnapshot = isSecureField
+                        let incognitoSnapshot = settings.incognitoModeEnabled
+                        let enabledSnapshot = settings.draftRecoveryEnabled
+                        learningQueue.async {
+                            DraftRecoveryStore.record(
+                                draftSnapshot,
+                                isSecureField: secureSnapshot,
+                                isIncognito: incognitoSnapshot,
+                                enabled: enabledSnapshot
+                            )
+                        }
                     }
                 }
             }
@@ -993,7 +999,8 @@ extension KeyboardViewController {
 
     func restoreUndoBuffer() {
         syncInputPrivacyStateIfNeeded()
-        guard activePanel != .ai, aiPromptDraft == nil, !isTranslateMode else {
+        let isComposingRestore = undoHistory.current?.operation == .restoreComposing
+        guard activePanel != .ai, isComposingRestore || (aiPromptDraft == nil && !isTranslateMode) else {
             clearUndoBuffer()
             return
         }

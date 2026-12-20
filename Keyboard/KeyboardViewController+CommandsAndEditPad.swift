@@ -201,7 +201,8 @@ extension KeyboardViewController {
                     },
                     deleteSelection: {
                         self.lastSelectionUndo = nil
-                        self.setUndoBuffer(text: sel, title: "恢复剪切内容", deletedCount: sel.count)
+                        // 删除选区不会从 documentContextBeforeInput 末尾移除字符，deletedCount 必须为 0
+                        self.setUndoBuffer(text: sel, title: "恢复剪切内容", deletedCount: 0)
                         self.performEdit { self.textDocumentProxy.deleteBackward() }
                     }
                 )

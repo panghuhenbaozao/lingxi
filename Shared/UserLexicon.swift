@@ -766,6 +766,19 @@ final class UserLexicon {
         }
     }
 
+    func isPinned(word: String, py: String) -> Bool {
+        queue.sync {
+            guard let db else { return false }
+            let sql = "SELECT pinned FROM user_words WHERE word = ? AND py = ? LIMIT 1"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, word, -1, Self.sqliteTransient)
+            sqlite3_bind_text(stmt, 2, py, -1, Self.sqliteTransient)
+            return sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) != 0
+        }
+    }
+
     func togglePin(word: String, py: String? = nil) {
         queue.sync {
             guard let db else { return }

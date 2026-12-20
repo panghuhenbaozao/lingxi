@@ -301,7 +301,9 @@ extension KeyboardViewController {
             activeSyllableIndex: editingSyllableIndex,
             candidates: effectiveCandidates,
             expanded: isCandidatesExpanded,
-            showUndo: undoHistory.current != nil && activePanel != .ai && aiPromptDraft == nil && !isTranslateMode,
+            showUndo: undoHistory.current != nil && activePanel != .ai && (
+                (aiPromptDraft == nil && !isTranslateMode) || undoHistory.current?.operation == .restoreComposing
+            ),
             undoTitle: undoHistory.current?.title,
             bannerState: pasteMonitor.bannerState,
             aiPanelActive: activePanel == .ai,

@@ -50,7 +50,18 @@ enum ImageDownsampler {
         useCache: Bool = true
     ) -> UIImage? {
         guard maxPixelSize >= 1 else { return nil }
-        let key = useCache ? url.path : nil
+        let key: String?
+        if useCache {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                key = "\(url.path)|\(size)|\(mtime)"
+            } else {
+                key = url.path
+            }
+        } else {
+            key = nil
+        }
         let normalizedKey = normalizedCacheKey(key, maxPixelSize: maxPixelSize)
         if let normalizedKey, let cached = cache.object(forKey: normalizedKey as NSString) {
             return cached

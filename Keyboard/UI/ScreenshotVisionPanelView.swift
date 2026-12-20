@@ -244,6 +244,12 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         let img = UIImage(systemName: iconName, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
         heightToggleButton.setImage(img, for: .normal)
         heightToggleButton.accessibilityLabel = expanded ? "还原阅读高度" : "拉高阅读高度"
+        if let theme {
+            heightToggleButton.backgroundColor = isExpandedReadingHeight
+                ? theme.accentFill.withAlphaComponent(0.20)
+                : theme.specialKeyFill
+            heightToggleButton.tintColor = isExpandedReadingHeight ? theme.candidateHighlight : theme.keyText
+        }
         onReadingHeightChanged?(expanded)
     }
 
@@ -366,8 +372,10 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         closeButton.backgroundColor = theme.specialKeyFill
         closeButton.setTitleColor(theme.keyText, for: .normal)
 
-        heightToggleButton.backgroundColor = theme.specialKeyFill
-        heightToggleButton.tintColor = theme.keyText
+        heightToggleButton.backgroundColor = isExpandedReadingHeight
+            ? theme.accentFill.withAlphaComponent(0.20)
+            : theme.specialKeyFill
+        heightToggleButton.tintColor = isExpandedReadingHeight ? theme.candidateHighlight : theme.keyText
 
         outputTextView.backgroundColor = theme.keyFill.withAlphaComponent(0.96)
         outputTextView.textColor = theme.keyText
@@ -463,15 +471,15 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         needsAIConfigNotice = false
         pendingVisionConfirmation = nil
 
-        // 1. 优先读取剪贴板中的截屏（后台线程 768px 缩放并仅保留低内存缩略图，避免 14MB RGBA 原图常驻内存）
+        // 1. 优先读取剪贴板中的截屏（不在主线程解码全分辨率 UIImage，全部放后台 768px 缩放并仅保留低内存缩略图）
         if hasFullAccess,
-           UIPasteboard.general.hasImages,
-           let rawImg = UIPasteboard.general.image {
+           UIPasteboard.general.hasImages {
             let scanGen = generationGate.begin()
             outputTextView.text = "📷 正在压缩并读取剪贴板截屏…"
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let processed: (UIImage, Data)? = autoreleasepool {
-                    guard let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
+                    guard let rawImg = UIPasteboard.general.image,
+                          let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
                           let lowMemImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
                         return nil
                     }
@@ -505,97 +513,113 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
             return
         }
 
-        // 2. 读取相册最近 24 小时内最新一张系统截屏（若无系统截屏标签，自动兜底读取最新一张照片，绝不因 30 分钟过期读不到！）
+        // 2. 读取相册最近 24 小时内最新一张系统截屏（PHAsset.fetchAssets 移出主线程，避免键盘主线程卡顿）
         let photoAuth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if photoAuth == .authorized || photoAuth == .limited {
-            let shotOpts = PHFetchOptions()
-            shotOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-            shotOpts.fetchLimit = 3
-            shotOpts.predicate = NSPredicate(format: "(mediaSubtype & %d) != 0", PHAssetMediaSubtype.photoScreenshot.rawValue)
-            var candidateAsset = PHAsset.fetchAssets(with: .image, options: shotOpts).firstObject
-            var isScreenshotSubtype = (candidateAsset != nil)
+            let scanGen = generationGate.begin()
+            outputTextView.text = "📷 正在查找最近截屏…"
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let shotOpts = PHFetchOptions()
+                shotOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                shotOpts.fetchLimit = 3
+                shotOpts.predicate = NSPredicate(format: "(mediaSubtype & %d) != 0", PHAssetMediaSubtype.photoScreenshot.rawValue)
+                var candidateAsset = PHAsset.fetchAssets(with: .image, options: shotOpts).firstObject
+                var isScreenshotSubtype = (candidateAsset != nil)
 
-            if let created = candidateAsset?.creationDate, Date().timeIntervalSince(created) > 86_400 {
-                candidateAsset = nil
-            }
-            if candidateAsset == nil {
-                let anyOpts = PHFetchOptions()
-                anyOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-                anyOpts.fetchLimit = 1
-                candidateAsset = PHAsset.fetchAssets(with: .image, options: anyOpts).firstObject
-                isScreenshotSubtype = false
-            }
-
-            if let latest = candidateAsset {
-                let created = latest.creationDate ?? Date()
-                let assetID = latest.localIdentifier
-                let ageSec = Int(max(0, Date().timeIntervalSince(created)))
-                let ageText: String
-                if ageSec < 60 {
-                    ageText = "\(ageSec)秒前"
-                } else if ageSec < 3600 {
-                    ageText = "\(ageSec / 60)分钟前"
-                } else if ageSec < 86_400 {
-                    ageText = "\(ageSec / 3600)小时前"
-                } else {
-                    ageText = "最近照片"
+                if let created = candidateAsset?.creationDate, Date().timeIntervalSince(created) > 86_400 {
+                    candidateAsset = nil
                 }
-                let kindLabel = isScreenshotSubtype ? "最新截屏" : "最新相册图"
-                let req = PHImageRequestOptions()
-                req.deliveryMode = .highQualityFormat
-                req.isSynchronous = false
-                req.isNetworkAccessAllowed = true
-                req.resizeMode = .exact
-                let scanGen = generationGate.begin()
-                outputTextView.text = "📷 正在读取\(kindLabel)（\(ageText)）…"
-                PHImageManager.default().requestImage(
-                    for: latest,
-                    targetSize: CGSize(width: 768, height: 768),
-                    contentMode: .aspectFit,
-                    options: req
-                ) { [weak self] img, info in
-                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                    guard !degraded else { return }
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        let processed: (UIImage, Data)? = autoreleasepool {
-                            guard let img,
-                                  let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68),
-                                  let lowMemImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
-                                return nil
+                if candidateAsset == nil {
+                    let anyOpts = PHFetchOptions()
+                    anyOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+                    anyOpts.fetchLimit = 1
+                    candidateAsset = PHAsset.fetchAssets(with: .image, options: anyOpts).firstObject
+                    isScreenshotSubtype = false
+                }
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generationGate.accepts(scanGen) else { return }
+                    guard let latest = candidateAsset else {
+                        self.capturedImage = nil
+                        self.capturedJPEGData = nil
+                        self.capturedAssetID = nil
+                        self.capturedFromPasteboard = false
+                        self.sourceDescription = "等待新截屏"
+                        self.outputTextView.text = "暂未找到 24 小时内的截屏或照片。\n截一张屏后点右上「📷 读图」，或在截屏预览左下选「完成 → 拷贝并删除」后点「📷 读图」。"
+                        self.updateThumbnailUI()
+                        self.refreshNoticeBar()
+                        self.updateButtonsEnabled()
+                        return
+                    }
+                    let created = latest.creationDate ?? Date()
+                    let assetID = latest.localIdentifier
+                    let ageSec = Int(max(0, Date().timeIntervalSince(created)))
+                    let ageText: String
+                    if ageSec < 60 {
+                        ageText = "\(ageSec)秒前"
+                    } else if ageSec < 3600 {
+                        ageText = "\(ageSec / 60)分钟前"
+                    } else if ageSec < 86_400 {
+                        ageText = "\(ageSec / 3600)小时前"
+                    } else {
+                        ageText = "最近照片"
+                    }
+                    let kindLabel = isScreenshotSubtype ? "最新截屏" : "最新相册图"
+                    let req = PHImageRequestOptions()
+                    req.deliveryMode = .highQualityFormat
+                    req.isSynchronous = false
+                    req.isNetworkAccessAllowed = true
+                    req.resizeMode = .exact
+                    self.outputTextView.text = "📷 正在读取\(kindLabel)（\(ageText)）…"
+                    PHImageManager.default().requestImage(
+                        for: latest,
+                        targetSize: CGSize(width: 768, height: 768),
+                        contentMode: .aspectFit,
+                        options: req
+                    ) { [weak self] img, info in
+                        let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                        guard !degraded else { return }
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            let processed: (UIImage, Data)? = autoreleasepool {
+                                guard let img,
+                                      let jpeg = ScreenshotImageHelper.prepareJPEGData(from: img, maxDimension: 768, quality: 0.68),
+                                      let lowMemImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
+                                    return nil
+                                }
+                                return (lowMemImg, jpeg)
                             }
-                            return (lowMemImg, jpeg)
-                        }
-                        DispatchQueue.main.async {
-                            guard let self, self.generationGate.accepts(scanGen) else { return }
-                            guard let (lowMemImg, jpeg) = processed else {
-                                self.capturedImage = nil
-                                self.capturedJPEGData = nil
-                                self.capturedAssetID = nil
-                                self.sourceDescription = "图片读取失败"
-                                self.outputTextView.text = "⚠️ 该图片位于 iCloud 或暂不可读，请点右上「📷 读图」重试，或截图后点左下「拷贝并删除」直接免相册识图。"
+                            DispatchQueue.main.async {
+                                guard let self, self.generationGate.accepts(scanGen) else { return }
+                                guard let (lowMemImg, jpeg) = processed else {
+                                    self.capturedImage = nil
+                                    self.capturedJPEGData = nil
+                                    self.capturedAssetID = nil
+                                    self.sourceDescription = "图片读取失败"
+                                    self.outputTextView.text = "⚠️ 该图片位于 iCloud 或暂不可读，请点右上「📷 读图」重试，或截图后点左下「拷贝并删除」直接免相册识图。"
+                                    self.updateThumbnailUI()
+                                    self.refreshNoticeBar()
+                                    self.updateButtonsEnabled()
+                                    return
+                                }
+                                self.capturedImage = lowMemImg
+                                self.capturedJPEGData = jpeg
+                                self.capturedAssetID = assetID
+                                self.capturedFromPasteboard = false
+                                self.sourceDescription = "\(kindLabel) · \(ageText)"
                                 self.updateThumbnailUI()
                                 self.refreshNoticeBar()
-                                self.updateButtonsEnabled()
-                                return
-                            }
-                            self.capturedImage = lowMemImg
-                            self.capturedJPEGData = jpeg
-                            self.capturedAssetID = assetID
-                            self.capturedFromPasteboard = false
-                            self.sourceDescription = "\(kindLabel) · \(ageText)"
-                            self.updateThumbnailUI()
-                            self.refreshNoticeBar()
-                            if autoAnalyze {
-                                self.startVisionRecognition()
-                            } else {
-                                self.outputTextView.text = "✓ 已读取\(kindLabel)（\(ageText)）。点上方功能即可在键盘内识图回复。"
-                                self.updateButtonsEnabled()
+                                if autoAnalyze {
+                                    self.startVisionRecognition()
+                                } else {
+                                    self.outputTextView.text = "✓ 已读取\(kindLabel)（\(ageText)）。点上方功能即可在键盘内识图回复。"
+                                    self.updateButtonsEnabled()
+                                }
                             }
                         }
                     }
                 }
-                return
             }
+            return
         }
 
         // 3. 尚未截取新图或未授权相册

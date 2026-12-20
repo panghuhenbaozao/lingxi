@@ -31,7 +31,8 @@ enum SmartCandidateHelper {
         settings: LingxiSettings,
         consumedLength: Int,
         englishWords: [String] = [],
-        topChineseWord: String? = nil
+        topChineseWord: String? = nil,
+        isSecureField: Bool = false
     ) -> [PinyinCandidate] {
         var result: [PinyinCandidate] = []
         var seenWords = Set<String>()
@@ -85,23 +86,25 @@ enum SmartCandidateHelper {
                 appendCandidate(calcOrNum, lp: 14.0 - Double(idx) * 0.15, isExact: idx == 0, source: .smartHelper)
             }
 
-            // 支持 vdz / vkp / vmp / vcp / vshuihao 秒调个人常用速填名片夹（地址/开票/车牌单字段与整卡）
-            for (idx, cardVal) in PersonalFillCardStore.vModeCandidates(forBody: lowerBody).enumerated() {
-                appendCandidate(cardVal, lp: 14.9 - Double(idx) * 0.08, isExact: idx == 0, source: .smartHelper)
-            }
+            // 支持 vdz / vkp / vmp / vcp / vshuihao 秒调个人常用速填名片夹（密码框严禁暴露个人资料）
+            if !isSecureField {
+                for (idx, cardVal) in PersonalFillCardStore.vModeCandidates(forBody: lowerBody).enumerated() {
+                    appendCandidate(cardVal, lp: 14.9 - Double(idx) * 0.08, isExact: idx == 0, source: .smartHelper)
+                }
 
-            // 支持 vwz / vdz / vweizhi / vdizhi 快速插入当前实时定位地址
-            if settings.geoLocationBoostEnabled && ["wz", "dz", "weizhi", "dizhi", "cs", "chengshi"].contains(lowerBody) {
-                let geo = GeoLocationContext.load()
-                if geo.isPopulated {
-                    if !geo.fullDisplayAddress.isEmpty {
-                        appendCandidate(geo.fullDisplayAddress, lp: 14.8, isExact: true, source: .smartHelper)
-                    }
-                    if !geo.compactLocationLabel.isEmpty && geo.compactLocationLabel != geo.fullDisplayAddress {
-                        appendCandidate(geo.compactLocationLabel, lp: 14.4, isExact: true, source: .smartHelper)
-                    }
-                    if !geo.shortCityName.isEmpty {
-                        appendCandidate(geo.shortCityName, lp: 14.0, isExact: false, source: .smartHelper)
+                // 支持 vwz / vdz / vweizhi / vdizhi 快速插入当前实时定位地址
+                if settings.geoLocationBoostEnabled && ["wz", "dz", "weizhi", "dizhi", "cs", "chengshi"].contains(lowerBody) {
+                    let geo = GeoLocationContext.load()
+                    if geo.isPopulated {
+                        if !geo.fullDisplayAddress.isEmpty {
+                            appendCandidate(geo.fullDisplayAddress, lp: 14.8, isExact: true, source: .smartHelper)
+                        }
+                        if !geo.compactLocationLabel.isEmpty && geo.compactLocationLabel != geo.fullDisplayAddress {
+                            appendCandidate(geo.compactLocationLabel, lp: 14.4, isExact: true, source: .smartHelper)
+                        }
+                        if !geo.shortCityName.isEmpty {
+                            appendCandidate(geo.shortCityName, lp: 14.0, isExact: false, source: .smartHelper)
+                        }
                     }
                 }
             }
@@ -121,32 +124,34 @@ enum SmartCandidateHelper {
             appendCandidate(dateStr, lp: -2.0 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
         }
 
-        // 1.2 常规全拼直出已存速填名片（打 dizhi/youxiang/shouji/kaipiao/shuihao/chepai 时自动浮现于中文词之后，无需死记 vdz/vkp）
-        for (idx, cardVal) in PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: lower).enumerated() {
-            appendCandidate(cardVal, lp: -1.6 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
-        }
-
-        // 1.3 0ms 离线 Obsidian 双链记忆幽灵召回（命中笔记标题/标签时，于主中文词之后温和提供摘要一键上屏）
-        if !settings.incognitoModeEnabled {
-            for (idx, mem) in AmbientContextRecallEngine.recallForTopCandidate(
-                topChineseWord,
-                isIncognito: settings.incognitoModeEnabled,
-                isSecureField: false,
-                limit: 1
-            ).enumerated() {
-                appendCandidate(mem.text, lp: -2.2 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
+        // 1.2 常规全拼直出已存速填名片（密码框严禁暴露个人名片/双链记忆/位置）
+        if !isSecureField {
+            for (idx, cardVal) in PersonalFillCardStore.naturalPinyinCandidates(forNormalizedPinyin: lower).enumerated() {
+                appendCandidate(cardVal, lp: -1.6 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
             }
-        }
 
-        // 1.5 输入 weizhi / dizhi / dangqianweizhi 时补充当前实时定位地址
-        if settings.geoLocationBoostEnabled && ["weizhi", "dizhi", "dangqianweizhi", "wodeweizhi"].contains(lower) {
-            let geo = GeoLocationContext.load()
-            if geo.isPopulated {
-                if !geo.fullDisplayAddress.isEmpty {
-                    appendCandidate(geo.fullDisplayAddress, lp: -1.5, isExact: false, source: .smartHelper)
+            // 1.3 0ms 离线 Obsidian 双链记忆幽灵召回（命中笔记标题/标签时，于主中文词之后温和提供摘要一键上屏）
+            if !settings.incognitoModeEnabled {
+                for (idx, mem) in AmbientContextRecallEngine.recallForTopCandidate(
+                    topChineseWord,
+                    isIncognito: settings.incognitoModeEnabled,
+                    isSecureField: isSecureField,
+                    limit: 1
+                ).enumerated() {
+                    appendCandidate(mem.text, lp: -2.2 - Double(idx) * 0.05, isExact: false, source: .smartHelper)
                 }
-                if !geo.compactLocationLabel.isEmpty {
-                    appendCandidate(geo.compactLocationLabel, lp: -1.8, isExact: false, source: .smartHelper)
+            }
+
+            // 1.5 输入 weizhi / dizhi / dangqianweizhi 时补充当前实时定位地址
+            if settings.geoLocationBoostEnabled && ["weizhi", "dizhi", "dangqianweizhi", "wodeweizhi"].contains(lower) {
+                let geo = GeoLocationContext.load()
+                if geo.isPopulated {
+                    if !geo.fullDisplayAddress.isEmpty {
+                        appendCandidate(geo.fullDisplayAddress, lp: -1.5, isExact: false, source: .smartHelper)
+                    }
+                    if !geo.compactLocationLabel.isEmpty {
+                        appendCandidate(geo.compactLocationLabel, lp: -1.8, isExact: false, source: .smartHelper)
+                    }
                 }
             }
         }

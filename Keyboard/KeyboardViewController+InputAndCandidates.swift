@@ -839,7 +839,8 @@ extension KeyboardViewController {
             settings: settings,
             consumedLength: raw.count,
             englishWords: enWords,
-            topChineseWord: merged.first?.word
+            topChineseWord: merged.first?.word,
+            isSecureField: isSecureField
         )
         var existingWords = Set(merged.map(\.word))
         var frontInsertIndex = 0
@@ -1351,8 +1352,7 @@ extension KeyboardViewController {
         guard cand.source == .dictionary || cand.source == .userLearned else { return }
         feedback.triggerCursorTick(settings: settings)
         feedback.triggerCursorSound(settings: settings)
-        let isPinned = engine?.userLexicon.allEntries(limit: 100)
-            .first(where: { $0.word == cand.word && $0.py == cand.py })?.isPinned ?? false
+        let isPinned = engine?.userLexicon.isPinned(word: cand.word, py: cand.py) ?? false
         toolbarView.showWordActionBar(word: cand.word, py: cand.py, isPinned: isPinned)
     }
 }

@@ -100,9 +100,24 @@ extension AIAssistantPanelView {
             copyCardBtn.setTitleColor(theme.keyText, for: .normal)
             copyCardBtn.layer.cornerRadius = 7
             copyCardBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
-            copyCardBtn.actionHandler = { [weak copyCardBtn] in
+            copyCardBtn.actionHandler = { [weak self, weak copyCardBtn] in
+                guard let self else { return }
+                let context = self.clipboardPrivacyContextProvider?() ?? PrivacyContext(
+                    isFullAccess: self.hasFullAccess,
+                    isIncognito: LingxiSettings.load().incognitoModeEnabled,
+                    isSecureField: true
+                )
+                guard PrivacyGate.enforce(.writeClipboard, in: context) else {
+                    copyCardBtn?.setTitle("已拦截", for: .normal)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        copyCardBtn?.setTitle("复制", for: .normal)
+                    }
+                    return
+                }
                 UIPasteboard.general.string = item.output
-                _ = ClipboardStore.record(item.output)
+                if PrivacyGate.enforce(.recordClipboardHistory, in: context) {
+                    _ = ClipboardStore.record(item.output)
+                }
                 copyCardBtn?.setTitle("✓已复制", for: .normal)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                     copyCardBtn?.setTitle("复制", for: .normal)

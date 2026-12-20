@@ -6,9 +6,29 @@ import Foundation
 enum RecentEmojiStore {
     private static let fileName = "lingxi_recent_emojis.json"
     private static let maxCount = 24
+    private static let cacheLock = NSLock()
+    private static var cachedPath: String?
+    private static var cachedStamp: String?
+    private static var cachedItems: [String]?
 
     static func load() -> [String] {
-        AppGroup.readJSON([String].self, from: fileName) ?? []
+        let path = AppGroup.fileURL(fileName).path
+        let stamp = AppGroup.fileStamp(of: fileName)
+        cacheLock.lock()
+        if let items = cachedItems, cachedPath == path, cachedStamp == stamp {
+            cacheLock.unlock()
+            return items
+        }
+        cacheLock.unlock()
+
+        let loaded = AppGroup.readJSON([String].self, from: fileName) ?? []
+        let afterStamp = AppGroup.fileStamp(of: fileName)
+        cacheLock.lock()
+        cachedPath = path
+        cachedStamp = afterStamp
+        cachedItems = loaded
+        cacheLock.unlock()
+        return loaded
     }
 
     static func record(_ emoji: String, isSecureField: Bool = false) {
@@ -24,7 +44,15 @@ enum RecentEmojiStore {
         if list.count > maxCount {
             list = Array(list.prefix(maxCount))
         }
-        _ = AppGroup.writeJSON(list, to: fileName)
+        if AppGroup.writeJSON(list, to: fileName) {
+            let path = AppGroup.fileURL(fileName).path
+            let stamp = AppGroup.fileStamp(of: fileName)
+            cacheLock.lock()
+            cachedPath = path
+            cachedStamp = stamp
+            cachedItems = list
+            cacheLock.unlock()
+        }
     }
 
     /// 按用户最近使用顺序对候选 Emoji 列表重排（最近用过的排最前，未用过的保持原序）。

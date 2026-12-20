@@ -843,7 +843,7 @@ final class ClipboardPanelView: UIView {
 
         let geo = GeoLocationContext.load()
         let locTitle = geo.isPopulated ? "📍 \(geo.shortCityName)" : "📍 未定位"
-        var locBtnRef: ActionClosureButton?
+        weak var locBtnRef: ActionClosureButton?
         let locBtn = makeMiniPill(
             locTitle,
             bg: geo.isPopulated ? theme.accentFill.withAlphaComponent(0.14) : theme.specialKeyFill,

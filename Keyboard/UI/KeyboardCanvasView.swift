@@ -201,13 +201,15 @@ final class KeyboardCanvasView: UIView {
         returnHighlighted: Bool,
         validNextLetters: Set<Character> = []
     ) {
-        let fullVisualChanged =
+        let layoutOrCalibrationChanged =
             self.theme?.preset.id != theme.preset.id ||
             self.theme?.customization != theme.customization ||
             self.settings != settings ||
-            self.isEnglishMode != isEnglishMode ||
-            self.shiftState != shiftState ||
             self.needsGlobeKey != needsGlobeKey
+        let fullVisualChanged =
+            layoutOrCalibrationChanged ||
+            self.isEnglishMode != isEnglishMode ||
+            self.shiftState != shiftState
         let lightStateChanged =
             self.isComposing != isComposing ||
             self.returnTitle != returnTitle ||
@@ -226,7 +228,7 @@ final class KeyboardCanvasView: UIView {
         self.returnTitle = returnTitle
         self.returnHighlighted = returnHighlighted
         self.validNextLetters = validNextLetters
-        if fullVisualChanged && allowsTouchLearning {
+        if (layoutOrCalibrationChanged || lastLayoutSignature == nil) && allowsTouchLearning {
             self.calibratedOffsets = TouchOffsetCalibrator.shared.offsetSnapshot()
         }
 
@@ -908,7 +910,10 @@ final class KeyboardCanvasView: UIView {
 
     private func finishTouch(_ touch: UITouch, commit: Bool) {
         cancelLongPress(for: touch)
-        guard var track = activeTouches.removeValue(forKey: touch) else { return }
+        guard var track = activeTouches.removeValue(forKey: touch) else {
+            if activeTouches.isEmpty { stopRepeatDelete() }
+            return
+        }
         setKeyPressed(track.keyID, pressed: false)
         if track.trackpadActive {
             keyViews[track.keyID]?.setTrackpadVisualActive(false)
@@ -1125,14 +1130,27 @@ final class KeyboardCanvasView: UIView {
         // 必须注册到 .common mode：手指按住期间 runloop 处于 tracking mode，
         // scheduledTimer 默认只在 default mode 触发，会导致长按只能删一下
         let timer = Timer(timeInterval: 0.085, repeats: true) { [weak self] timer in
-            guard let self else { return }
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            guard self.repeatDeleteTimer === timer else {
+                timer.invalidate()
+                return
+            }
             self.repeatDeleteCount += 1
             self.onEvent?(.backspaceRepeat)
+            // 回调期间若触控被重置（如自动大写重建键帽），严禁继续派生加速定时器导致失控连删
+            guard self.repeatDeleteTimer === timer else { return }
             // 连删 12 次后提速到 0.05s/次，对齐 iOS 系统键盘连删加速手感
             if self.repeatDeleteCount == 12 {
                 timer.invalidate()
-                let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-                    self?.onEvent?(.backspaceRepeat)
+                let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] fastTimer in
+                    guard let self, self.repeatDeleteTimer === fastTimer else {
+                        fastTimer.invalidate()
+                        return
+                    }
+                    self.onEvent?(.backspaceRepeat)
                 }
                 RunLoop.main.add(fast, forMode: .common)
                 self.repeatDeleteTimer = fast

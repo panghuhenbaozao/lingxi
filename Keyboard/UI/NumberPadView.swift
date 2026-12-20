@@ -170,13 +170,25 @@ final class NumberPadView: UIView {
             repeatDeleteCount = 0
             onEvent?(.backspace)
             let timer = Timer(timeInterval: 0.085, repeats: true) { [weak self] t in
-                guard let self else { return }
+                guard let self else {
+                    t.invalidate()
+                    return
+                }
+                guard self.repeatTimer === t else {
+                    t.invalidate()
+                    return
+                }
                 self.repeatDeleteCount += 1
                 self.onEvent?(.backspace)
+                guard self.repeatTimer === t else { return }
                 if self.repeatDeleteCount == 12 {
                     t.invalidate()
-                    let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-                        self?.onEvent?(.backspace)
+                    let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] fastTimer in
+                        guard let self, self.repeatTimer === fastTimer else {
+                            fastTimer.invalidate()
+                            return
+                        }
+                        self.onEvent?(.backspace)
                     }
                     RunLoop.main.add(fast, forMode: .common)
                     self.repeatTimer = fast

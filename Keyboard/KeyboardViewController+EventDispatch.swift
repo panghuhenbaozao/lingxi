@@ -757,10 +757,15 @@ extension KeyboardViewController {
             } else {
                 let report = CommunicationGuardEngine.analyzeEmotion(draft)
                 if let calm = report.quickCalmSuggestions.first {
+                    lastSelectionUndo = nil
+                    clearUndoBuffer()
                     setUndoBuffer(text: draft, currentText: calm, title: "撤销降火")
-                    for _ in 0..<draft.count {
-                        textDocumentProxy.deleteBackward()
+                    performEdit {
+                        for _ in 0..<draft.count {
+                            self.textDocumentProxy.deleteBackward()
+                        }
                     }
+                    invalidateHostContextSnapshot()
                     insertFinalText(calm, checkPairing: false)
                     KeyboardVibrator.shared.mediumTap()
                     refreshUI()

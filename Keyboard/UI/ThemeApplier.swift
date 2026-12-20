@@ -84,7 +84,7 @@ struct ResolvedTheme {
     /// 委托共享 `ImageDownsampler` 进行 ImageIO 降采样，将内存控制在安全水位以内，防止 Jetsam 杀掉键盘扩展。
     private static func loadDownsampledImage(at url: URL, targetPointSize: CGSize) -> UIImage? {
         let maxDim = min(ImageDownsampler.defaultMaxPixelSize, max(max(targetPointSize.width, targetPointSize.height) * 1.5, 640.0))
-        return ImageDownsampler.downsample(url: url, maxPixelSize: maxDim, useCache: false)
+        return ImageDownsampler.downsample(url: url, maxPixelSize: maxDim, useCache: true)
     }
 }
 

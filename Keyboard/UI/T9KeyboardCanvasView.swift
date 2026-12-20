@@ -718,14 +718,26 @@ final class T9KeyboardCanvasView: UIView {
         onEvent?(.backspaceRepeat)
         // 与 26 键一致：Timer 注册到 .common mode，避免按住期间 tracking mode 下连删失效
         let timer = Timer(timeInterval: 0.085, repeats: true) { [weak self] timer in
-            guard let self else { return }
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            guard self.repeatDeleteTimer === timer else {
+                timer.invalidate()
+                return
+            }
             self.repeatDeleteCount += 1
             self.onEvent?(.backspaceRepeat)
+            guard self.repeatDeleteTimer === timer else { return }
             // 连删 12 次后提速到 0.05s/次
             if self.repeatDeleteCount == 12 {
                 timer.invalidate()
-                let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-                    self?.onEvent?(.backspaceRepeat)
+                let fast = Timer(timeInterval: 0.05, repeats: true) { [weak self] fastTimer in
+                    guard let self, self.repeatDeleteTimer === fastTimer else {
+                        fastTimer.invalidate()
+                        return
+                    }
+                    self.onEvent?(.backspaceRepeat)
                 }
                 RunLoop.main.add(fast, forMode: .common)
                 self.repeatDeleteTimer = fast

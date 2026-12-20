@@ -66,7 +66,6 @@ extension KeyboardViewController {
 
     func photoLibraryDidChange(_ changeInstance: PHChange) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
             let opts = PHFetchOptions()
             opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             opts.fetchLimit = 1
