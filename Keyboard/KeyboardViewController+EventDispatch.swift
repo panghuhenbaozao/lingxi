@@ -78,6 +78,9 @@ extension KeyboardViewController {
         case .switchToNumberPad:
             feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
             commitRawIfNeeded()
+            // 数字面板的回退直接走共用删除路径，不能让刚上屏的滑行撤销状态跨面板继续生效。
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             switchToPanel(.numbers)
 
         case .nextKeyboard:
@@ -295,6 +298,9 @@ extension KeyboardViewController {
         case .switchToNumberPad:
             feedback.triggerKeyFeedback(tone: .modifier, settings: settings, hasFullAccess: hasFullAccess)
             commitRawIfNeeded()
+            // 数字面板的回退直接走共用删除路径，不能让刚上屏的滑行撤销状态跨面板继续生效。
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             switchToPanel(.numbers)
 
         case .nextKeyboard:

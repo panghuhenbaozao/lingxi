@@ -135,6 +135,8 @@ extension KeyboardViewController {
             settings.save()
             if settings.incognitoModeEnabled {
                 pasteMonitor.dismissCurrent()
+                // 立即执行统一隐私清理，避免旧撤销和会话缓冲在无痕 UI 刷新后短暂可见。
+                syncInputPrivacyStateIfNeeded()
             }
             KeyboardVibrator.shared.mediumTap()
             refreshUI()
