@@ -302,6 +302,22 @@ public enum CloudCredentialStore {
         clearSessionArtifacts(keepSyncMasterSecret: false)
     }
 
+    /// P1-9：本机离线账号库（LocalAccountVault）整块 JSON 的钥匙串存取。
+    /// 写入失败返回 false，由调用方回退 App Group 受保护文件；传 nil 删除钥匙串记录。
+    @discardableResult
+    public static func saveLocalAccountVaultBlob(_ data: Data?) -> Bool {
+        guard let data, !data.isEmpty else {
+            deleteKeychain(account: "local_account_vault")
+            return true
+        }
+        return writeKeychain(account: "local_account_vault", data: data)
+    }
+
+    public static func loadLocalAccountVaultBlob() -> Data? {
+        guard let data = readKeychain(account: "local_account_vault"), !data.isEmpty else { return nil }
+        return data
+    }
+
     /// 登出时清理会话与 API Key 等凭证；`keepSyncMasterSecret: true` 用于保留用户本机随机/导入的独立同步主密钥，
     /// 避免重新登录同一账号后丢失唯一副本（密码派生密钥可重新派生，仍按 `false` 清理）。
     public static func clearSessionArtifacts(keepSyncMasterSecret: Bool) {

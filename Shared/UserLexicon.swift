@@ -73,6 +73,21 @@ final class UserLexicon {
     private let penaltyLock = NSLock()
     private var negativePenalties: [PendingWordKey: (count: Int, lastRejected: TimeInterval)] = [:]
     private let queue = DispatchQueue(label: "com.lingxi.userlexicon", qos: .userInitiated)
+    private let revisionLock = NSLock()
+    private var revisionValue: UInt64 = 0
+
+    /// 单调递增的词库修订号：每次学习/删除/置顶/导入/清空/恢复后递增，供候选缓存键做竞态无关的失效判断。
+    var cacheRevision: UInt64 {
+        revisionLock.lock()
+        defer { revisionLock.unlock() }
+        return revisionValue
+    }
+
+    private func bumpCacheRevision() {
+        revisionLock.lock()
+        revisionValue &+= 1
+        revisionLock.unlock()
+    }
 
     init(databaseURL: URL = AppGroup.fileURL(UserLexicon.dbFileName)) {
         self.databaseURL = databaseURL
@@ -496,7 +511,9 @@ final class UserLexicon {
             sqlite3_bind_text(stmt, 4, Self.toT9Digits(abbr), -1, Self.sqliteTransient)
             sqlite3_bind_int(stmt, 5, Int32(syllables.count))
             sqlite3_bind_double(stmt, 6, Date().timeIntervalSince1970)
-            return sqlite3_step(stmt) == SQLITE_DONE
+            let ok = sqlite3_step(stmt) == SQLITE_DONE
+            if ok { bumpCacheRevision() }
+            return ok
         }
     }
 
@@ -531,6 +548,7 @@ final class UserLexicon {
                     lastUsed: now
                 )
             }
+            self.bumpCacheRevision()
             if (self.pendingWords.count + self.pendingBigrams.count) >= Self.maxPendingBatchSize {
                 self.scheduleImmediateAsyncFlushLocked()
             } else {
@@ -621,6 +639,7 @@ final class UserLexicon {
                     sqlite3_finalize(bgDel)
                 }
             }
+            self.bumpCacheRevision()
         }
     }
 
@@ -647,6 +666,7 @@ final class UserLexicon {
                     lastUsed: now
                 )
             }
+            self.bumpCacheRevision()
             if (self.pendingWords.count + self.pendingBigrams.count) >= Self.maxPendingBatchSize {
                 self.scheduleImmediateAsyncFlushLocked()
             } else {
@@ -760,7 +780,9 @@ final class UserLexicon {
             if let py {
                 sqlite3_bind_text(stmt, 2, py, -1, Self.sqliteTransient)
             }
-            sqlite3_step(stmt)
+            if sqlite3_step(stmt) == SQLITE_DONE {
+                self.bumpCacheRevision()
+            }
         }
     }
 
@@ -787,6 +809,7 @@ final class UserLexicon {
                 sqlite3_step(bgStmt)
                 sqlite3_finalize(bgStmt)
             }
+            self.bumpCacheRevision()
         }
     }
 
@@ -889,6 +912,9 @@ final class UserLexicon {
                     count += 1
                 }
             }
+            if count > 0 {
+                self.bumpCacheRevision()
+            }
         }
         return count
     }
@@ -899,6 +925,7 @@ final class UserLexicon {
             penaltyLock.lock()
             negativePenalties.removeAll(keepingCapacity: false)
             penaltyLock.unlock()
+            self.bumpCacheRevision()
             guard let db else { return }
             sqlite3_exec(db, "DELETE FROM user_words; DELETE FROM bigrams; DELETE FROM negative_corrections;", nil, nil, nil)
         }
@@ -935,6 +962,7 @@ final class UserLexicon {
                 """,
                 nil, nil, nil
             )
+            self.bumpCacheRevision()
         }
     }
 
@@ -981,6 +1009,7 @@ final class UserLexicon {
                 nil, nil, nil
             )
             loadNegativePenaltiesLocked(db: db)
+            bumpCacheRevision()
         }
     }
 }

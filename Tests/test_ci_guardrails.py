@@ -206,5 +206,195 @@ class WorkflowGuardrailTests(unittest.TestCase):
         self.assertEqual(800, allowlist["default_max_test_swift_lines"])
 
 
+def _yaml_workflow(name):
+    try:
+        import yaml  # type: ignore
+    except ImportError:
+        raise unittest.SkipTest("PyYAML not installed")
+    return yaml.safe_load(_workflow_text(name))
+
+
+def _job_step_runs(job, name_fragment):
+    return [
+        step.get("run", "")
+        for step in job.get("steps", [])
+        if step.get("run") and name_fragment in str(step.get("name", ""))
+    ]
+
+
+class ReleaseOpsHardeningTests(unittest.TestCase):
+    """P1-11: D1 bookmark evidence, pre-deploy migration guard, rollback guidance."""
+
+    def test_deploy_worker_captures_d1_bookmark_into_evidence_dirs(self):
+        text = _workflow_text("deploy-worker.yml")
+        staging = _job_block(text, "deploy-staging")
+        production = _job_block(text, "deploy-production")
+        self.assertIn("release-evidence-staging/d1-time-travel-bookmark.json", staging)
+        self.assertIn("release-evidence-production/d1-time-travel-bookmark.json", production)
+        self.assertIn("wrangler d1 time-travel info", staging)
+        self.assertIn("wrangler d1 time-travel info", production)
+        # Both artifact uploads include the evidence directories that hold the bookmark metadata.
+        self.assertIn("path: release-evidence-staging/", staging)
+        self.assertIn("path: release-evidence-production/", production)
+        # No raw D1 export/backup command is run or uploaded from the deploy workflow.
+        self.assertNotIn("wrangler d1 export", text)
+        self.assertNotIn("d1-backup-", text)
+        # The evidence checker is invoked with the bookmark requirement in production.
+        check_steps = [block for block in production.split("- name:") if "check_release_evidence.py" in block]
+        self.assertTrue(check_steps)
+        self.assertIn("--require-d1-bookmark", check_steps[0])
+
+    def test_deploy_worker_guards_pre_deploy_migrations_before_apply(self):
+        data = _yaml_workflow("deploy-worker.yml")
+        for job_name in ("deploy-staging", "deploy-production"):
+            job = data["jobs"][job_name]
+            runs = [step.get("run", "") for step in job["steps"]]
+            guard_idx = next(
+                (i for i, run in enumerate(runs) if "PY_GUARD" in run),
+                None,
+            )
+            self.assertIsNotNone(guard_idx, f"{job_name}: migration guard step missing")
+            apply_idx = next(
+                (i for i, run in enumerate(runs) if "d1 migrations apply" in run),
+                None,
+            )
+            self.assertIsNotNone(apply_idx, f"{job_name}: migrations apply step missing")
+            self.assertLess(guard_idx, apply_idx, f"{job_name}: guard must run before migrations apply")
+            guard_run = runs[guard_idx]
+            for needle in ("DROP TABLE", "DROP COLUMN", "RENAME TO", "DELETE FROM", "ALTER TABLE"):
+                self.assertIn(needle, guard_run)
+            self.assertIn("migrations_post_deploy", guard_run)
+        # Production bookmark is captured before the guard and before migrations apply.
+        production = _job_block(_workflow_text("deploy-worker.yml"), "deploy-production")
+        bookmark_idx = production.index("d1-time-travel-bookmark.json")
+        guard_idx = production.index("PY_GUARD")
+        apply_idx = production.index("npx wrangler d1 migrations apply")
+        self.assertLess(bookmark_idx, guard_idx)
+        self.assertLess(guard_idx, apply_idx)
+
+    def test_migration_guard_script_allows_safe_and_blocks_destructive_sql(self):
+        import subprocess
+        import tempfile
+
+        data = _yaml_workflow("deploy-worker.yml")
+        guard_runs = _job_step_runs(data["jobs"]["deploy-production"], "预部署迁移破坏性语句守卫")
+        self.assertEqual(1, len(guard_runs))
+        run = guard_runs[0]
+        snippet = run.split("<<'PY_GUARD'\n", 1)[1].split("\nPY_GUARD", 1)[0]
+        safe_sql = (
+            "-- comment mentioning DROP TABLE and DELETE FROM is fine\n"
+            "ALTER TABLE passkey_challenges ADD COLUMN mode TEXT NOT NULL DEFAULT 'login';\n"
+            "CREATE TABLE t (id TEXT, user_id TEXT REFERENCES users(id) ON DELETE CASCADE);\n"
+            "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (5, 'x');\n"
+            "CREATE TABLE note (text TEXT DEFAULT 'DROP TABLE literal');\n"
+        )
+        cases = {
+            "DROP TABLE IF EXISTS clipboard_relays;": 1,
+            "ALTER TABLE users DROP COLUMN old;": 1,
+            "ALTER TABLE users RENAME TO users_old;": 1,
+            "DELETE FROM users WHERE id = 'x';": 1,
+            "/* DROP TABLE hidden in block comment */ SELECT 1;": 0,
+        }
+        with tempfile.TemporaryDirectory(prefix="lingxi-migrations-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "0001_safe.sql").write_text(safe_sql, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-X", "utf8", "-", str(root)], input=snippet, text=True, encoding="utf-8", capture_output=True
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            for index, (sql, expected) in enumerate(cases.items()):
+                case_dir = root / f"case{index}"
+                case_dir.mkdir()
+                (case_dir / "0002_case.sql").write_text(sql + "\n", encoding="utf-8")
+                case_result = subprocess.run(
+                    [sys.executable, "-X", "utf8", "-", str(case_dir)], input=snippet, text=True, encoding="utf-8", capture_output=True
+                )
+                self.assertEqual(expected == 0, case_result.returncode == 0, sql + case_result.stdout)
+
+    def test_rollback_step_references_time_travel_restore_and_bookmark(self):
+        text = _workflow_text("deploy-worker.yml")
+        production = _job_block(text, "deploy-production")
+        rollback = production.split("- name: 失败自动回滚", 1)
+        self.assertEqual(2, len(rollback), "rollback step missing")
+        rollback_block = rollback[1]
+        self.assertIn("rollback.log", rollback_block)
+        self.assertIn("d1-time-travel-bookmark.json", rollback_block)
+        self.assertIn("--bookmark", rollback_block)
+        self.assertIn("time-travel restore", rollback_block)
+        self.assertIn("steps.apply_migrations.outcome", rollback_block)
+        self.assertIn("steps.post_deploy_migration.outcome", rollback_block)
+        # CI must not auto-run the destructive restore: it is only logged/echoed for a human operator.
+        restore_lines = [line for line in rollback_block.splitlines() if "time-travel restore" in line]
+        self.assertTrue(restore_lines)
+        for line in restore_lines:
+            self.assertIn("echo", line, f"rollback must not execute time-travel restore: {line}")
+
+    def test_post_deploy_0005_runs_only_after_deploy_and_probe(self):
+        data = _yaml_workflow("deploy-worker.yml")
+        production = data["jobs"]["deploy-production"]["steps"]
+        names = [step.get("name", "") for step in production]
+        deploy_idx = next(i for i, n in enumerate(names) if "发布到 100%" in n)
+        probe_idx = next(i for i, n in enumerate(names) if "生产验收探测" in n)
+        evidence_idx = next(i for i, n in enumerate(names) if "校验生产探测报告证据" in n)
+        post_idx = next(i for i, n in enumerate(names) if "部署后迁移" in n)
+        self.assertGreater(post_idx, deploy_idx)
+        self.assertGreater(post_idx, probe_idx)
+        self.assertGreater(post_idx, evidence_idx)
+        post_run = production[post_idx].get("run", "")
+        self.assertIn("migrations_post_deploy/0005_drop_legacy_relay.sql", post_run)
+        # Pre-deploy migrations apply must not include the post-deploy 0005 file.
+        apply_run = next(step.get("run", "") for step in production if "d1 migrations apply" in step.get("run", ""))
+        self.assertNotIn("0005_drop_legacy_relay", apply_run)
+        # Staging 0005 step still present, guarded by success() after smoke/evidence.
+        staging = data["jobs"]["deploy-staging"]["steps"]
+        staging_names = [step.get("name", "") for step in staging]
+        staging_post_idx = next(i for i, n in enumerate(staging_names) if "部署后迁移" in n)
+        staging_smoke_idx = next(i for i, n in enumerate(staging_names) if "staging 冒烟" in n)
+        self.assertGreater(staging_post_idx, staging_smoke_idx)
+        self.assertEqual("success()", staging[staging_post_idx].get("if"))
+        self.assertIn("migrations_post_deploy/0005_drop_legacy_relay.sql", staging[staging_post_idx].get("run", ""))
+
+    def test_deploy_artifacts_upload_only_bookmark_metadata_not_d1_exports(self):
+        for name in ("deploy-worker.yml", "build-ipa.yml"):
+            text = _workflow_text(name)
+            for block in re.split(r"(?m)^\s*- name:", text)[1:]:
+                if "upload-artifact" not in block:
+                    continue
+                with self.subTest(workflow=name):
+                    lower = block.lower()
+                    self.assertNotIn("secret", lower)
+                    self.assertNotIn(".env", lower)
+                    self.assertNotIn("admin-token", lower)
+                    self.assertNotIn("lingxi-secrets", lower)
+                    self.assertNotIn("d1 export", lower)
+                    self.assertNotIn("predeploy.sql", lower)
+                    self.assertNotIn("backup.sql", lower)
+
+    def test_build_ipa_compatibility_with_evidence_checker(self):
+        data = _yaml_workflow("build-ipa.yml")
+        steps = data["jobs"]["build-and-test"]["steps"]
+        joined = "\n".join(step.get("run", "") for step in steps)
+        self.assertIn("verify_ipa.json", joined)
+        self.assertIn("Lingxi-unsigned.ipa.sha256", joined)
+        self.assertIn("release-evidence.json", joined)
+        self.assertIn("--backup-drill", joined)
+        self.assertIn("backup-drill.json", joined)
+        self.assertIn("Tools/check_release_evidence.py", joined)
+        self.assertNotIn("--require-d1-bookmark", joined)
+        upload = next(
+            step for step in steps if step.get("uses") == "actions/upload-artifact@v4"
+            and step.get("with", {}).get("name") == "Lingxi-build-diagnostics"
+        )
+        paths = str(upload["with"]["path"])
+        for expected in (
+            "release-evidence/verify_ipa.json",
+            "release-evidence/release-evidence.json",
+            "release-evidence/backup-drill.json",
+            "release-evidence/Lingxi-unsigned.ipa.sha256",
+            "LingxiTests.xcresult",
+        ):
+            self.assertIn(expected, paths)
+
+
 if __name__ == "__main__":
     unittest.main()

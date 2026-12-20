@@ -124,11 +124,15 @@ CREATE TABLE IF NOT EXISTS typing_habit_events (
     layout_id               TEXT NOT NULL DEFAULT 'qwerty26',
     active_hour             INTEGER NOT NULL DEFAULT 12,
     confusion_json          TEXT NOT NULL DEFAULT '{}',
-    created_at              INTEGER NOT NULL
+    created_at              INTEGER NOT NULL,
+    event_id                TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_habit_events_user_time
     ON typing_habit_events(user_id, started_at DESC);
+-- P1-5: per-user client event dedupe (partial unique indexes ignore NULL event_id rows).
+CREATE UNIQUE INDEX IF NOT EXISTS idx_typing_events_user_event
+    ON typing_habit_events(user_id, event_id) WHERE event_id IS NOT NULL;
 
 -- 8. AI 与实时翻译 API 调用习惯分析表
 CREATE TABLE IF NOT EXISTS ai_api_usage_logs (
@@ -141,11 +145,14 @@ CREATE TABLE IF NOT EXISTS ai_api_usage_logs (
     input_chars     INTEGER NOT NULL DEFAULT 0,
     output_chars    INTEGER NOT NULL DEFAULT 0,
     latency_ms      INTEGER NOT NULL DEFAULT 0,
-    created_at      INTEGER NOT NULL
+    created_at      INTEGER NOT NULL,
+    event_id        TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_ai_usage_user_time
     ON ai_api_usage_logs(user_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_usage_user_event
+    ON ai_api_usage_logs(user_id, event_id) WHERE event_id IS NOT NULL;
 
 -- 9. 用户打字习惯实时画像表 (user_typing_profiles / typing_profiles)
 CREATE TABLE IF NOT EXISTS user_typing_profiles (
@@ -299,6 +306,21 @@ CREATE TABLE IF NOT EXISTS rate_limit_windows (
 CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_start
     ON rate_limit_windows(window_start);
 
+-- 15.5 P1-5: 幂等键表（同一 (user_id, Idempotency-Key) 重放返回原响应，不重复执行副作用）
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    user_id      TEXT NOT NULL,
+    idem_key     TEXT NOT NULL,
+    endpoint     TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status       INTEGER NOT NULL,
+    body         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, idem_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created
+    ON idempotency_keys(created_at);
+
 -- 16. 迁移版本追踪（与 CloudflareWorker/migrations 对齐）
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version     INTEGER PRIMARY KEY,
@@ -310,3 +332,4 @@ INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (1, '0001_initial
 INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (2, '0002_relay_e2ee');
 INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (3, '0003_auth_hardening');
 INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (4, '0004_sync_and_rate_limits');
+INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (6, '0006_idempotency_and_event_ids');

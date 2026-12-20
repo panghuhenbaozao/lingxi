@@ -45,13 +45,14 @@ enum ChinaDirectIPv4Transport {
         return list
     }
 
-    private static func recordFastIPv4(_ ip: String) {
+    static func recordFastIPv4(_ ip: String) {
         lock.lock()
         cachedFastIPv4 = ip
         lock.unlock()
     }
 
     /// 并行竞速（Happy Eyeballs）直连多条国内实测可用的 Cloudflare Anycast IPv4 边缘，最快响应者胜出。
+    /// P1-5：仅用于 GET/HEAD/OPTIONS 等只读幂等方法；非幂等方法必须走 `sendSequentialNonIdempotent`。
     static func send(
         host: String,
         method: String,
@@ -60,6 +61,16 @@ enum ChinaDirectIPv4Transport {
         body: Data?,
         timeoutSeconds: TimeInterval = 8
     ) async throws -> (statusCode: Int, data: Data, matchedIP: String) {
+        guard CloudIdempotency.isIdempotentMethod(method) else {
+            return try await sendSequentialNonIdempotent(
+                host: host,
+                method: method,
+                path: path,
+                headers: headers,
+                body: body,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
         let candidates = orderedCandidateIPs()
         let firstWave = Array(candidates.prefix(3))
         let secondWave = Array(candidates.dropFirst(3))
@@ -120,14 +131,20 @@ enum ChinaDirectIPv4Transport {
                     group.cancelAll()
                     return winner
                 case .failure(let err):
-                    lastErr = err
+                    if let transportError = err as? CloudBackendError {
+                        lastErr = transportError
+                    } else if let transportError = err as? LocalizedError, let message = transportError.errorDescription {
+                        lastErr = CloudBackendError.networkFailure(message)
+                    } else {
+                        lastErr = err
+                    }
                 }
             }
             throw lastErr
         }
     }
 
-    private static let maxResponseBytes = 8 * 1024 * 1024
+    static let maxResponseBytes = 8 * 1024 * 1024
 
     private final class CancelBridge {
         private let lock = NSLock()
@@ -155,11 +172,7 @@ enum ChinaDirectIPv4Transport {
         }
     }
 
-    private static func sanitizeHTTPToken(_ raw: String) -> String {
-        String(raw.unicodeScalars.prefix(while: { $0.value != 0x0D && $0.value != 0x0A && $0.value != 0x00 }))
-    }
-
-    private static func sendSingleIPv4(
+    static func sendSingleIPv4(
         ip: String,
         host: String,
         method: String,
@@ -207,16 +220,24 @@ enum ChinaDirectIPv4Transport {
             try await withCheckedThrowingContinuation { continuation in
                 let finishLock = NSLock()
                 var finished = false
+                var requestMayHaveBeenSent = false
                 var received = Data()
                 let timer = DispatchSource.makeTimerSource(queue: queue)
 
-                func finish(_ result: Result<(Int, Data), Error>) {
+                func markRequestDispatchStarted() {
+                    finishLock.lock()
+                    requestMayHaveBeenSent = true
+                    finishLock.unlock()
+                }
+
+                func finish(_ result: Result<(Int, Data), Error>, failedBeforeSend: Bool = false) {
                     finishLock.lock()
                     if finished {
                         finishLock.unlock()
                         return
                     }
                     finished = true
+                    let mayHaveSent = requestMayHaveBeenSent
                     finishLock.unlock()
                     timer.cancel()
                     connection.stateUpdateHandler = nil
@@ -225,7 +246,15 @@ enum ChinaDirectIPv4Transport {
                     case .success(let pair):
                         continuation.resume(returning: pair)
                     case .failure(let err):
-                        continuation.resume(throwing: err)
+                        if err is CancellationError || err is ChinaDirectTransportError {
+                            continuation.resume(throwing: err)
+                        } else {
+                            let message = (err as? LocalizedError)?.errorDescription ?? err.localizedDescription
+                            continuation.resume(throwing: ChinaDirectTransportError(
+                                message: message,
+                                failedBeforeSendingRequest: failedBeforeSend && !mayHaveSent
+                            ))
+                        }
                     }
                 }
 
@@ -235,7 +264,7 @@ enum ChinaDirectIPv4Transport {
 
                 timer.schedule(deadline: .now() + timeoutSeconds)
                 timer.setEventHandler {
-                    finish(.failure(CloudBackendError.networkFailure("国内 IPv4 节点(\(ip))连接超时")))
+                    finish(.failure(CloudBackendError.networkFailure("国内 IPv4 节点(\(ip))连接超时")), failedBeforeSend: true)
                 }
                 timer.resume()
 
@@ -271,6 +300,7 @@ enum ChinaDirectIPv4Transport {
                 connection.stateUpdateHandler = { state in
                     switch state {
                     case .ready:
+                        markRequestDispatchStarted()
                         connection.send(content: payloadData, completion: .contentProcessed { sendErr in
                             if let sendErr {
                                 finish(.failure(CloudBackendError.networkFailure("国内 IPv4 发送失败(\(ip))：\(sendErr.localizedDescription)")))
@@ -279,11 +309,11 @@ enum ChinaDirectIPv4Transport {
                             readLoop()
                         })
                     case .failed(let err):
-                        finish(.failure(CloudBackendError.networkFailure("国内 IPv4 连接失败(\(ip))：\(err.localizedDescription)")))
+                        finish(.failure(CloudBackendError.networkFailure("国内 IPv4 连接失败(\(ip))：\(err.localizedDescription)")), failedBeforeSend: true)
                     case .waiting(let err):
                         // 若无网络或路由明确不可达则尽快结束，避免干等超时
                         if case .posix(let code) = err, code == .ENETUNREACH || code == .EHOSTUNREACH || code == .ECONNREFUSED {
-                            finish(.failure(CloudBackendError.networkFailure("国内 IPv4 节点不可达(\(ip))")))
+                            finish(.failure(CloudBackendError.networkFailure("国内 IPv4 节点不可达(\(ip))")), failedBeforeSend: true)
                         }
                     case .cancelled:
                         finish(.failure(CloudBackendError.networkFailure("连接已取消")))
@@ -296,117 +326,6 @@ enum ChinaDirectIPv4Transport {
         } onCancel: {
             cancelBridge.trigger()
         }
-    }
-
-    static func buildHTTP11Request(
-        host: String,
-        method: String,
-        path: String,
-        headers: [String: String],
-        body: Data?
-    ) -> Data {
-        let safeMethod = sanitizeHTTPToken(method).trimmingCharacters(in: .whitespaces)
-        let safePath = sanitizeHTTPToken(path)
-        let safeHost = sanitizeHTTPToken(host)
-        var lines: [String] = [
-            "\(safeMethod) \(safePath) HTTP/1.1",
-            "Host: \(safeHost)",
-            "User-Agent: LingxiIME-iOS/5.1.4",
-            "Accept: application/json",
-            "Accept-Encoding: identity",
-            "Connection: close"
-        ]
-        for (k, v) in headers {
-            let safeKey = sanitizeHTTPToken(k).trimmingCharacters(in: .whitespaces)
-            let safeVal = sanitizeHTTPToken(v)
-            guard !safeKey.isEmpty else { continue }
-            let lower = safeKey.lowercased()
-            if lower == "host" || lower == "connection" || lower == "accept-encoding" || lower == "content-length" {
-                continue
-            }
-            lines.append("\(safeKey): \(safeVal)")
-        }
-        if let body, !body.isEmpty {
-            lines.append("Content-Length: \(body.count)")
-        } else if safeMethod == "POST" || safeMethod == "PUT" || safeMethod == "PATCH" {
-            lines.append("Content-Length: 0")
-        }
-        var data = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        if let body, !body.isEmpty {
-            data.append(body)
-        }
-        return data
-    }
-
-    /// 解析 HTTP/1.1 响应（兼容标准 Content-Length 完整性校验与严格 Transfer-Encoding: chunked）。
-    static func parseHTTPResponse(_ raw: Data) -> (statusCode: Int, data: Data)? {
-        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
-        guard let sepRange = raw.range(of: separator) else { return nil }
-        let headerData = raw[raw.startIndex..<sepRange.lowerBound]
-        guard let headerText = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
-            return nil
-        }
-        let headerLines = headerText.components(separatedBy: "\r\n")
-        guard let statusLine = headerLines.first else { return nil }
-        let statusParts = statusLine.split(separator: " ")
-        guard statusParts.count >= 2, let code = Int(statusParts[1]) else { return nil }
-
-        var isChunked = false
-        var expectedContentLength: Int?
-        for line in headerLines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
-                if name == "transfer-encoding" && value.contains("chunked") {
-                    isChunked = true
-                } else if name == "content-length", let len = Int(value), len >= 0 {
-                    expectedContentLength = len
-                }
-            }
-        }
-        let bodySlice = Data(raw[sepRange.upperBound...])
-        if isChunked {
-            guard let decoded = decodeChunkedBody(bodySlice) else { return nil }
-            return (code, decoded)
-        }
-        if let expectedLen = expectedContentLength {
-            guard bodySlice.count >= expectedLen else { return nil }
-            return (code, Data(bodySlice.prefix(expectedLen)))
-        }
-        return (code, bodySlice)
-    }
-
-    private static func decodeChunkedBody(_ data: Data) -> Data? {
-        var result = Data()
-        var cursor = data.startIndex
-        let crlf = Data([0x0D, 0x0A])
-        while cursor < data.endIndex {
-            guard let lineEnd = data.range(of: crlf, in: cursor..<data.endIndex) else {
-                return nil
-            }
-            let sizeText = String(data: data[cursor..<lineEnd.lowerBound], encoding: .ascii)?
-                .split(separator: ";").first?
-                .trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkSize = Int(sizeText, radix: 16), chunkSize >= 0 else {
-                return nil
-            }
-            cursor = lineEnd.upperBound
-            if chunkSize == 0 {
-                return result
-            }
-            guard cursor + chunkSize + 2 <= data.endIndex else {
-                return nil
-            }
-            guard data[(cursor + chunkSize)..<(cursor + chunkSize + 2)] == crlf else {
-                return nil
-            }
-            if result.count + chunkSize > maxResponseBytes {
-                return nil
-            }
-            result.append(data[cursor..<(cursor + chunkSize)])
-            cursor += chunkSize + 2
-        }
-        return nil
     }
 }
 
@@ -534,13 +453,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             let session = try persistAuthResponse(dict, isLocalOnly: false)
             let cfg = CloudBackendConfig.load()
             installPasswordDerivedMasterSecretIfPersisted(password: password, cfg: cfg)
-            LocalAccountVault.mirrorServerAccount(
-                userID: session.userID,
-                email: cfg.email,
-                username: cfg.username,
-                password: password,
-                e2eeSalt: cfg.e2eeSalt
-            )
+            // P1-9：云端账号绝不在本机哈希/保存密码；同时清除旧版本遗留的镜像记录。
+            LocalAccountVault.remove(email: cfg.email.isEmpty ? cleanEmail : cfg.email)
             return session
         } catch let err as CloudBackendError {
             if case .networkFailure = err, allowOfflineFallback {
@@ -579,13 +493,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             if !hasIndependentKey {
                 installPasswordDerivedMasterSecretIfPersisted(password: password, cfg: cfg)
             }
-            LocalAccountVault.mirrorServerAccount(
-                userID: session.userID,
-                email: cfg.email,
-                username: cfg.username,
-                password: password,
-                e2eeSalt: cfg.e2eeSalt
-            )
+            // P1-9：云端账号绝不在本机哈希/保存密码；同时清除旧版本遗留的镜像记录。
+            LocalAccountVault.remove(email: cfg.email.isEmpty ? cleanAccount : cfg.email)
             return session
         } catch let err as CloudBackendError {
             if case .networkFailure = err, allowOfflineFallback {
@@ -1576,7 +1485,9 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             return TypingHabitTracker.shared.currentProfile()
         }
 
-        let pendingEvents = TypingHabitTracker.shared.pendingEvents()
+        // P1-5：待上传事件先补齐并持久化稳定 eventID（兼容旧版无 ID 的 pending 文件），
+        // 上传失败重试时复用同一 ID；成功批次仅移除本次已上传的 ID，保留上传期间新产生的事件。
+        let pendingEvents = TypingHabitTracker.shared.pendingEventsWithStableEventIDs()
         if !pendingEvents.isEmpty {
             let encoded = try JSONEncoder().encode(pendingEvents)
             let rawList = (try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]) ?? []
@@ -1596,14 +1507,15 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 }
                 evOffset = evEnd
             }
-            TypingHabitTracker.shared.clearPendingEvents()
+            let uploadedEventIDs = Set(pendingEvents.compactMap { $0.eventID }.filter { !$0.isEmpty })
+            TypingHabitTracker.shared.removePendingEvents(withIDs: uploadedEventIDs)
             if let profDict = lastProfDict,
                let prof = decodeProfile(from: profDict) {
                 TypingHabitTracker.shared.saveServerProfile(prof)
             }
         }
 
-        let pendingAI = TypingHabitTracker.shared.pendingAILogs()
+        let pendingAI = TypingHabitTracker.shared.pendingAILogsWithStableEventIDs()
         if !pendingAI.isEmpty {
             let encodedAI = try JSONEncoder().encode(pendingAI)
             let rawLogs = (try JSONSerialization.jsonObject(with: encodedAI) as? [[String: Any]]) ?? []
@@ -1626,7 +1538,8 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 logOffset = logEnd
             }
             if allLogsSucceeded {
-                TypingHabitTracker.shared.clearPendingAILogs()
+                let uploadedLogIDs = Set(pendingAI.compactMap { $0.eventID }.filter { !$0.isEmpty })
+                TypingHabitTracker.shared.removePendingAILogs(withIDs: uploadedLogIDs)
             }
         }
 
@@ -1776,10 +1689,40 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
 
     /// 第六部分 PIPL/GDPR：一键注销云端账号并级联物理删除所有同步密文、会话与画像数据
     public func deleteCloudAccountCascade() async throws {
+        let targetEmail = (testingConfiguration ?? CloudBackendConfig.load()).email
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         if isRealCloudAuthenticated {
             _ = try await requestJSON(method: "DELETE", path: "/api/v1/compliance/account", body: nil, requireAuth: true)
         }
         TypingHabitTracker.shared.clearAllLocalHabits()
+        // P1-9：同时清理本机加密账号库中可能遗留的同邮箱镜像记录。
+        if !targetEmail.isEmpty {
+            LocalAccountVault.remove(email: targetEmail)
+        }
+        clearLocalSignOutState(preserveIndependentSyncKey: false)
+    }
+
+    /// P1-9：导出云端账号数据（GDPR/PIPL）。未真实登录云端（含纯本机离线档案）时返回空字典且不发任何网络请求。
+    public func exportCloudAccountData() async throws -> [String: Any] {
+        guard isRealCloudAuthenticated else { return [:] }
+        return try await requestJSON(method: "GET", path: "/api/v1/compliance/export", body: nil, requireAuth: true)
+    }
+
+    /// P1-9：删除纯本机离线档案：清理本机会话/云配置并移除本机加密账号库中的对应记录（绝不发起网络请求）。
+    public func deleteLocalAccountProfile(email: String? = nil) async {
+        let cleanEmail = (email ?? (testingConfiguration ?? CloudBackendConfig.load()).email)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !cleanEmail.isEmpty {
+            LocalAccountVault.remove(email: cleanEmail)
+        }
+        if testingConfiguration != nil {
+            testingAuthSession = nil
+            testingAPIKey = nil
+            testingConfiguration?.isLocalOnlyAccount = false
+            return
+        }
         clearLocalSignOutState(preserveIndependentSyncKey: false)
     }
 
@@ -1816,13 +1759,25 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         requireAuth: Bool,
         allowRetryOn401: Bool = true,
         originatedFromSync: Bool = false,
-        skipRefresh: Bool = false
+        skipRefresh: Bool = false,
+        idempotencyKey: String? = nil
     ) async throws -> [String: Any] {
         // 同步派生的刷新请求与同步本身共享门禁；显式账号操作保持原行为。
         var requiresSyncPrivacy: Bool {
             originatedFromSync || path.hasPrefix("/api/v1/sync/") || (path == "/api/v1/auth/refresh" && refreshRequiresSyncPrivacy)
         }
         if requiresSyncPrivacy { try enforceSyncPrivacy() }
+
+        // P1-5：为列出的已鉴权变更 POST 生成一次逻辑调用的幂等键；跨通道尝试与 401 刷新重放复用同一键。
+        // 纯本机离线档案（lx_local_ / isLocalOnlyAccount）不携带任何云端幂等键。
+        let isIdempotentMethod = CloudIdempotency.isIdempotentMethod(method)
+        let effectiveIdempotencyKey = CloudIdempotency.idempotencyKey(
+            method: method,
+            path: path,
+            requireAuth: requireAuth && isRealCloudAuthenticated,
+            proposed: idempotencyKey
+        )
+
         if requireAuth, !skipRefresh, path != "/api/v1/auth/refresh", let session = currentSession, session.needsRefresh, !session.accessToken.hasPrefix("lx_local_") {
             _ = try? await refreshSessionIfNeeded(originatedFromSync: requiresSyncPrivacy)
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
@@ -1833,13 +1788,19 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
 
         var rawBodyData = Data()
         if let body {
-            rawBodyData = try JSONSerialization.data(withJSONObject: body)
+            // 排序键保证同一逻辑请求（含 401 刷新重放）序列化出的字节稳定，
+            // 服务端按请求体哈希识别 Idempotency-Key 重放时不会误报冲突。
+            rawBodyData = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         }
-        let headers = buildAuthHeaders(rawBodyData: rawBodyData, requireAuth: requireAuth)
+        var headers = buildAuthHeaders(rawBodyData: rawBodyData, requireAuth: requireAuth)
+        if let effectiveIdempotencyKey {
+            headers["Idempotency-Key"] = effectiveIdempotencyKey
+        }
 
         var statusCode: Int?
         var responseData: Data?
         var lastNetError: Error?
+        var mayTryAlternateChannel = true
         NetworkAuditTracker.record(.cloudSync)
 
         // 通道 1：标准 URLSession（关闭易被国内运营商限速的 HTTP/3 QUIC，纯 TCP TLS 1.3 直连）
@@ -1871,10 +1832,15 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             lastActiveRouteDescription = isDefaultCloud ? "国内直连 HTTPS (lingxi-ime.pages.dev)" : baseURL
         } catch {
             lastNetError = error
+            // P1-5：非幂等请求只有在可证明请求体尚未发出时才允许换通道重试，避免重复副作用。
+            if !isIdempotentMethod && !CloudIdempotency.isGuaranteedPreSendFailure(error) {
+                mayTryAlternateChannel = false
+            }
         }
 
-        // 通道 2（国内 4G/5G 核心兜底）：若标准请求因 IPv6 黑洞/运营商 DNS/坏节点超时，自动强制 IPv4 竞速直连 5 组国内实测可用边缘节点
-        if statusCode == nil && isDefaultCloud,
+        // 通道 2（国内 4G/5G 核心兜底）：若标准请求因 IPv6 黑洞/运营商 DNS/坏节点超时，自动强制 IPv4 直连 5 组国内实测可用边缘节点。
+        // GET 保持多节点并发竞速；非幂等请求由传输层按单节点顺序回退且仅在发送前失败时换 IP。
+        if statusCode == nil && isDefaultCloud && mayTryAlternateChannel,
            let host = URL(string: CloudBackendConfig.defaultCloudServerURL)?.host {
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
             do {
@@ -1891,11 +1857,14 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 lastActiveRouteDescription = "国内 IPv4 优选直连 (\(res.matchedIP))"
             } catch {
                 lastNetError = error
+                if !isIdempotentMethod && !CloudIdempotency.isGuaranteedPreSendFailure(error) {
+                    mayTryAlternateChannel = false
+                }
             }
         }
 
         // 通道 3（海外/代理容灾）：备用 Cloudflare Workers 节点
-        if statusCode == nil && isDefaultCloud {
+        if statusCode == nil && isDefaultCloud && mayTryAlternateChannel {
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
             do {
                 let (code, data) = try await tryURLSession(base: CloudBackendConfig.fallbackCloudServerURL)
@@ -1917,14 +1886,32 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             return jsonObj
         }
 
-        if httpCode == 401, requireAuth, allowRetryOn401, !skipRefresh, let session = currentSession, !session.refreshToken.isEmpty, !session.refreshToken.hasPrefix("lx_local_") {
+        // P1-5：非幂等请求只有在可证明请求体尚未发出时才允许换通道重试，避免重复副作用。
+        // - 列出路由携带 Idempotency-Key（服务端可安全去重），允许在任意 401 刷新后重放同一键的请求；
+        // - 未携带幂等键的非幂等请求（logout / sync push / DELETE 等）绝不自动刷新重放，但若会话已过期，
+        //   仍可在发送前刷新 token 后仅发送一次。
+        // GET/HEAD/OPTIONS 保持原有 401 刷新并重放行为。
+        let mayAutoReplayOn401 = isIdempotentMethod || effectiveIdempotencyKey != nil
+        let canAttemptRefreshOn401 = mayAutoReplayOn401 || (currentSession?.needsRefresh ?? false)
+        if httpCode == 401, requireAuth, allowRetryOn401, !skipRefresh, canAttemptRefreshOn401,
+           let session = currentSession, !session.refreshToken.isEmpty, !session.refreshToken.hasPrefix("lx_local_") {
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
             let payload: [String: Any] = ["refreshToken": session.refreshToken]
             if let refreshedDict = try? await requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, allowRetryOn401: false, originatedFromSync: requiresSyncPrivacy),
                !refreshedDict.isEmpty {
                 if requiresSyncPrivacy { try enforceSyncPrivacy() }
                 _ = try persistAuthResponse(refreshedDict)
-                return try await requestJSON(method: method, path: path, body: body, requireAuth: requireAuth, allowRetryOn401: false, originatedFromSync: requiresSyncPrivacy)
+                if mayAutoReplayOn401 {
+                    return try await requestJSON(
+                        method: method,
+                        path: path,
+                        body: body,
+                        requireAuth: requireAuth,
+                        allowRetryOn401: false,
+                        originatedFromSync: requiresSyncPrivacy,
+                        idempotencyKey: effectiveIdempotencyKey
+                    )
+                }
             }
         }
 

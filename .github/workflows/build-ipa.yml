@@ -129,6 +129,29 @@ jobs:
           cat ../release-evidence/verify_ipa.json
           cp Lingxi-unsigned.ipa.sha256 ../release-evidence/Lingxi-unsigned.ipa.sha256
           cp Lingxi-unsigned.ipa ../release-evidence/Lingxi-unsigned.ipa
+          # L5 backup drill evidence (metadata only: integrity check + table counts, no user rows/plaintext).
+          # The precheck step above already ran --backup-drill; record a machine-readable result artifact.
+          mkdir -p ../release-evidence
+          python3 ../Server/lingxi_server.py --backup-drill > ../release-evidence/backup-drill.json
+          python3 - <<'PY_DRILL'
+          import json, pathlib, sys
+          path = pathlib.Path("../release-evidence/backup-drill.json")
+          text = path.read_text(encoding="utf-8").strip()
+          marker = "L5 Backup & Restore Drill Verified:"
+          if marker not in text:
+              sys.exit(f"backup drill output missing verification marker: {text[:200]}")
+          payload = json.loads(text.split(marker, 1)[1].strip())
+          # Never keep a snapshot path or any row content in the uploaded evidence; metadata only.
+          clean = {
+              "status": payload.get("status"),
+              "integrityCheck": payload.get("integrityCheck"),
+              "restoredTables": payload.get("restoredTables"),
+          }
+          if clean["status"] != "verified" or clean["integrityCheck"] != "ok":
+              sys.exit(f"backup drill did not verify: {clean}")
+          path.write_text(json.dumps(clean, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+          print("wrote release-evidence/backup-drill.json", clean)
+          PY_DRILL
           ls -lh Lingxi-unsigned.ipa Lingxi-unsigned.ipa.sha256
 
       - name: Record and Verify Release Evidence (commit-bound)
@@ -180,6 +203,7 @@ jobs:
             release.log
             precheck.log
             release-evidence/verify_ipa.json
+            release-evidence/backup-drill.json
             release-evidence/release-evidence.json
             release-evidence/release-evidence-check.json
             release-evidence/Lingxi-unsigned.ipa.sha256

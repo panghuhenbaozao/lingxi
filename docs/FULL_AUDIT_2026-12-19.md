@@ -196,13 +196,13 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 | P1-2 | 结构损坏/非 LXE 同步记录被静默跳过或当明文应用 | defect | `CloudBackendClient.swift:1045-1114,1028-1031,1066`、`SyncEngine.swift:106-126,397-412`、`worker.js:1224-1233` |
 | P1-3 | Lamport 恢复与 App Group 整对象写入存在编辑丢失竞态 | defect | `SyncInfra.swift:34-41`、`SyncEngine.swift:376-421`、`LingxiSettings.swift:543-545,611-639`、`AppGroup.swift:129-147` |
 | P1-4（已修复） | 语音 capture/IPC/翻译流没有统一 session generation：WebKit epoch、SFSpeech token、VoiceIPC sessionID、后台引擎 captureGeneration 与轮询全部绑定；新增 `VoiceSessionGenerationP0Tests`；内联 JS 语法检查通过 | defect | `App/Services/BackgroundVoiceEngine.swift:315-341,381-417`、`Keyboard/UI/VoiceInputPanelView.swift:377-549,586-614,661-683,825-829`、`Shared/VoiceIPCBridge.swift:7-41,192-231`、`Keyboard/Engine/WebKitAudioCaptureEngine.swift:73-90,273-329` |
-| P1-5 | 传输 fallback 与部分成功 batch 会重复非幂等副作用 | defect | `CloudBackendClient.swift:165-232,1243-1299,1462-1525`、`worker.js:1249-1254`、`lingxi_server.py:1724-1783` |
-| P1-6（部分修复） | `.recordTypingHabit` 现在遵守打字统计开关；habitBuffer/翻译历史/草稿/撤销缓冲在密码框与无痕模式禁用；云分析撤回与删除残留仍待处理 | defect | `Shared/PrivacyGate.swift:122-131`、`Shared/Services/TypingHabitTracker.swift:231-255,541-563,615-634`、`Keyboard/KeyboardViewController+CommitAndTranslate.swift:157-171`、`Shared/AI/AIClient+ParsersAndPayloads.swift:344-360`、`Shared/Services/CloudBackendClient.swift:1243-1271,1331-1341,1384-1393` |
+| P1-5（已修复，2026-12-20） | 6 个已鉴权变更 POST 路由支持 `Idempotency-Key`（`idempotency_keys` 表，24h TTL，同 key 同体回放、异体/异路由 409 `IDEMPOTENCY_CONFLICT`，仅持久化 2xx）；`typing-events`/`api-usage` 增加 `eventID` 部分唯一索引去重；客户端为每个逻辑请求生成一次 key 并在 401 刷新重放复用，非幂等请求仅在可证明未发送前失败时才切换通道/IP，未带 key 的非幂等请求不自动 401 重放；待上传事件补齐并持久化稳定 `eventID`，成功后仅移除已上传 ID；时间戳钳制到 `[now-7d, now]`。新增 `Tests/CloudClientHardeningP1Tests.swift`、`Tests/test_worker_idempotency_parity.mjs` 与 Python 契约测试。 | defect | `Shared/Services/CloudIdempotency.swift`、`Shared/Services/CloudBackendClient.swift`、`Shared/Services/TypingHabitTracker.swift`、`CloudflareWorker/src/worker.js`、`CloudflareWorker/migrations/0006_idempotency_and_event_ids.sql`、`Server/lingxi_server.py`、`docs/api/contract.json` |
+| P1-6（已修复，2026-12-20） | `.recordTypingHabit` 遵守打字统计开关；habitBuffer/翻译历史/草稿/撤销缓冲在密码框与无痕模式禁用；关闭「打字习惯分析」时先清空本地待传事件/AI 用量队列再向服务端撤回 `typing_analytics` 授权，避免日后重新开启时补传旧队列。 | defect | `Shared/PrivacyGate.swift:122-131`、`Shared/Services/TypingHabitTracker.swift`、`App/Views/CloudAccountView.swift` |
 | P1-7 | 输入法翻译/组字路径绕过隐私门控（敏感文本写入历史/撤销缓冲） | defect | `Keyboard/KeyboardViewController+CommitAndTranslate.swift:9-19,512-522`、`Keyboard/KeyboardViewController+InputAndCandidates.swift:304-319,388-432,1069-1079`、`Shared/AIConfig.swift`（AIRecentHistoryStore.record） |
 | P1-8 | analytics/B2B 业务限流未真正执行，限流仅内存 per-isolate | defect | `worker.js:368-399,917-930,1238-1271,1473-1494`、`migrations:159-169`、`lingxi_server.py:528-560,2293-2385,3231-3265` |
-| P1-9 | 账户删除、数据导出与 LocalAccountVault 密码保管承诺超出实现 | defect | `CloudAccountView.swift`、`CrossDeviceSyncAndRelay.swift`、`worker.js:1432-1450`、`migrations:31-49,185-197`、`CloudBackendClient.swift` |
-| P1-10 | Worker/Python 安全契约不一致，WebAuthn 与 Apple 校验强度未统一 | risk | `worker.js`、`dashboard.js:574-609`、`CloudBackendClient.swift`、`lingxi_server.py` |
-| P1-11 | 备份演练与 D1 回滚证据不足（migration 先于 Worker 部署，回滚只回退代码） | evidence-gap | `lingxi_server.py:3672-3735`、`deploy-worker.yml:204-221,302-313`、`build-ipa.yml:31-41`、`.gitignore:23-24` |
+| P1-9（已修复，2026-12-20） | 云端账号不再在本机镜像/哈希保存密码（登录时清除旧镜像）；本机离线档案升级 PBKDF2-HMAC-SHA256(100k)+独立盐、优先 Keychain、旧 SHA-256 记录登录时迁移；「导出我的全部数据」在真实云端登录时合并云端导出（失败明确提示并写入 `cloudError`，不谎称成功）；新增「删除本机档案」仅清本机凭据不发网络请求；云端注销级联删除扩至 `idempotency_keys` 并以事务/batch 原子执行；Worker/Python 导出字段对齐（devices/aiUsageLogs/sync records）。 | defect | `Shared/Services/LocalAccountVault.swift`、`Shared/Services/CloudBackendClient.swift`、`Shared/Services/CloudBackendConfig.swift`、`App/Views/CloudAccountView.swift`、`App/ViewModels/AppState.swift`、`worker.js`、`lingxi_server.py` |
+| P1-10（已修复，2026-12-20） | Worker/Python 安全契约对齐：`ctEqualSecret` 统一常量时间比较；L3 HMAC 不再回退 `JWT_SECRET`，密钥取 `X-API-Key`/`Bearer lx_live_` 或 `LINGXI_L3_SIGNING_SECRET`；CORS 支持 `CORS_ORIGIN` 白名单并反射允许来源；`seed-demo` 改用每次随机密码并仅在响应返回；B2B 审计 180 天清理移出读路径到 `scheduled()`/启动清理；WebAuthn rpIdHash 等使用常量时间比较。 | risk | `CloudflareWorker/src/worker.js`、`Server/lingxi_server.py`、`docs/api/contract.json` |
+| P1-11（已修复，2026-12-20） | 备份演练增加快照 SHA-256、`integrity_check`、`foreign_key_check`、schema 与行数一致性校验并写入构建证据 `release-evidence/backup-drill.json`；`deploy-worker.yml` 在迁移前扫描 `migrations/*.sql` 拒绝破坏性语句（破坏性变更只能放 `migrations_post_deploy/`），迁移前采集 D1 Time Travel 书签 artifact（生产严格、staging best-effort），失败回滚日志/summary 输出书签与人工 restore 指引；`check_release_evidence.py` 支持 `--require-d1-bookmark`。 | evidence-gap | `Server/lingxi_server.py`、`Tools/check_release_evidence.py`、`.github/workflows/deploy-worker.yml`、`.github/workflows/build-ipa.yml`、`Tests/test_check_release_evidence.py`、`Tests/test_ci_guardrails.py` |
 | P1-12 | 远端 smoke 与当前提交 iOS/签名/设备证据未建立 | evidence-gap | `probe_backend.py:70-131`、`deploy-worker.yml:155-183,294-300`、`build-ipa.yml:62-128`、`project.yml:144-177`、`verify_ipa.py`、验收矩阵 |
 
 补充细节（微观发现）：
@@ -216,12 +216,15 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 
 ## 6. P2 / P3
 
-### P2-1 键盘热路径与流式 UI 缺乏设备预算
+### P2-1 键盘热路径与流式 UI 缺乏设备预算（源码层部分修复，2026-12-20）
+
+> **处理状态（2026-12-20）**：PinyinEngine 的 `CacheKey` 加入 `UserLexicon.cacheRevision`（学习/删除/置顶/导入/清空/恢复后递增，含后台落盘/恢复），学习后不再命中旧 boost/penalty；`CandidateService` 缓存键同时拼入 revision；`fetchRows` 接入 row 级取消检查（每 128 行检查一次，取消时 `sqlite3_reset` 并返回空，不把半截结果写入缓存）；`storeInCache` 放宽为 `rows.count <= maxTotalCachedRows`，使 `99` 等 ≤12,000 行的九宫格热桶可整体缓存；未降低原 `abbr LIMIT 3000`/`t9_abbr LIMIT 8000` 覆盖范围。
+> **仍未完成**：T9 短输入（`< 8` 键）主线程同步查询、`ensureCandidatesFreshBeforeCommit` 同步重算、语音桥主线程 I/O、AI 流式重排等未做结构性改造；固定最低支持设备 Release 性能基线（首候选 p95、帧时、内存、电量、长流）仍只能在 macOS/真机执行，未获得设备证据。**结论**：P2-1 不能标记为已验收，仅消除了缓存失效与取消/大桶缓存的源码缺陷。
 
 - T9 短输入在主线程同步扫描完整 `t9_abbr` 桶（`99` 达 7,689 行，`LIMIT 8000`），每行 Swift 字符串解析；只有 `rawComposing.count >= 8` 才走异步 `CandidateService`；超大桶因 `rows.count > maxTotalCachedRows/2`（6,000）永不入缓存；`fetchRows` 无 row 级取消检查；异步提交前 `ensureCandidatesFreshBeforeCommit` 可能强制同步重算；缓存 key 不含 learner revision，学习更新后可能读到旧 boost/penalty。
 - 语音桥主线程 JSON 编解码/整文件原子写；200ms 轮询；AI 流反复重排全部累计文本。
 - 现有质量报告与延迟数据来自 Python 原型（329 条合成语料，100% top1），不是 iOS/Swift/真机证据；`PerfTests` 仅测环形缓冲。
-- 证据：`Keyboard/Engine/PinyinEngine.swift:18-19,119-122,1651-1653,1670-1772`、`Keyboard/KeyboardViewController+InputAndCandidates.swift:490-500,587-641`、`Keyboard/Engine/CandidateService.swift:82-196`、`App/Services/BackgroundVoiceEngine.swift:15,202-209,381-390,491-499`、`Shared/AppGroup.swift:123-148`、`Keyboard/UI/AIAssistantPanelView.swift:1697-1769`、`Shared/AITextSanitizer.swift:32-167`、`Tools/evaluate_input_quality.py:4-6,37,65-87`。
+- 证据：`Keyboard/Engine/PinyinEngine.swift`、`Keyboard/Engine/CandidateService.swift`、`Shared/UserLexicon.swift`、`Keyboard/KeyboardViewController+InputAndCandidates.swift:490-500,587-641`、`App/Services/BackgroundVoiceEngine.swift:15,202-209,381-390,491-499`、`Shared/AppGroup.swift:123-148`、`Keyboard/UI/AIAssistantPanelView.swift:1697-1769`、`Shared/AITextSanitizer.swift:32-167`、`Tools/evaluate_input_quality.py:4-6,37,65-87`。
 - 门槛：固定最低支持设备 Release 构建；首候选 p95 ≤100ms；长流无持续 >16.7ms 主线程卡顿；内存水位、5–10 分钟电量/文件 I/O 有阈值并阻断回归；缓存命中、桶扫描上限与性能基准测试进入 CI。
 
 ### P2-2 PR 合并前 CI 触发与工具链可复现性
@@ -230,7 +233,10 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 - 证据：`build-ipa.yml:3-7,13,47-51`、`deploy-worker.yml:24-34,60-62,151-153,200-222,272-313`、`CloudflareWorker/src/package.json:1-4`。
 - 门槛：required PR checks、固定 XcodeGen/Wrangler 版本 + lockfile/npm ci、d1 export artifact + bookmark 留存、staging 真实合约与双入口 probe。
 
-### P2-3 权限中心与无障碍状态
+### P2-3 权限中心与无障碍状态（源码层修复，待真机验收，2026-12-20）
+
+> **处理状态（2026-12-20）**：新增 `Shared/PermissionsCenterStatus.swift` 纯状态映射（尚未询问/已允许/部分照片/已拒绝/受系统限制，分别给出状态文案、按钮标题、是否可在 App 内请求与 VoiceOver 状态）；`PermissionsCenterSheet` 照片/麦克风/语音识别/位置均改走该映射并补齐按钮 `accessibilityLabel/Hint/Value`，仅“尚未询问”走系统授权弹窗，其余引导至设置；新增 `Tests/PermissionsCenterStatusTests.swift`。`VoiceInputPanelView` 所有标签/按钮改用 `UIFontMetrics` 动态字体（上限 1.45x）并开启 `adjustsFontForContentSizeCategory`，补齐按钮无障碍标签/提示与状态值，状态变化时 VoiceOver 播报，`hitTest` 将视觉高度 <44pt 的按钮热区扩展到 44×44pt。
+> **未完成**：仍未在真机/模拟器完成 VoiceOver、动态字体超大字号、对比度、横竖屏验收；`Keyboard/KeyboardViewController+ChromeAndEditing.swift` 与 App 其它页面仅做静态检查。
 
 - 见 P1 补充；已确认 `PermissionsCenterSheet` 状态合并、`VoiceInputPanelView` 固定字体与触控区不足。
 - 门槛：区分“尚未询问/已允许/已拒绝/受限”，按钮与 VoiceOver 标签一致；目标设备完成 VoiceOver、动态字体、44pt 热区、对比度、横竖屏验收。
@@ -266,7 +272,7 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 
 ### 阶段 0：立即遏制与生产事实核验
 
-- 进度：P0-1 的生产暴露已处理并复测通过；P0-2 同步主密钥 fail-closed、P0-3 relay E2EE、P0-4 AI 隐私出口、P0-5 语音/深链/位置、P0-6 回调一次性授权码与 Apple nonce/aud、P0-7 会话吊销/硬件挑战/WebAuthn UV 均已在源码层修复；但 P0-2/P0-3/P0-6/P0-7 尚未应用到生产 D1/Worker（需先应用 `0002`/`0003` 迁移并发布 5.3.0），P0-5/P0-6/P0-7 尚待真机/Xcode 验证。
+- 进度：P0-1 的生产暴露已处理并复测通过；P0-2 同步主密钥 fail-closed、P0-3 relay E2EE、P0-4 AI 隐私出口、P0-5 语音/深链/位置、P0-6 回调一次性授权码与 Apple nonce/aud、P0-7 会话吊销/硬件挑战/WebAuthn UV 均已在源码层修复；P1-5/P1-6/P1-9/P1-10/P1-11/P2-2/P2-3(源码) 已在源码层完成；但 P0-2/P0-3/P0-6/P0-7 与迁移 `0002`–`0004`/`0006`、Worker 5.3.0 尚未应用到生产 D1/Worker（2026-12-20 本地验证：Swift 静态完整性 291 文件/3 target、guardrails 0 warning、Python 260 项通过 3 跳过、Node 72/72 通过；未运行 Xcode/XCTest/真机/wrangler 远端），P0-5/P0-6/P0-7/P2-1/P2-3 尚待真机/Xcode 验证；P1-7/P1-8 与 P2-1 设备性能基线仍开放。
 - 目标：把未知生产状态与最危险的明文/未授权外发路径降到可控范围。
 - 交付：生产双入口 deployment/version/commit/route/Access/secret 清单；只读探测证据；临时禁用 relay 明文、云端语音 fallback、自动录音/视觉深链与同步回退；发布批准记录记录当前 HEAD/未提交改动/回滚方案。
 - 退出条件：双入口满足 P0 探测门槛；匿名管理/relay 被拒；无法证明的旧部分被禁用；无未审计签名发布。

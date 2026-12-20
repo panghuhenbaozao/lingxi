@@ -131,6 +131,17 @@ final class VoiceInputPanelView: UIView {
         webCaptureEngine?.teardown()
     }
 
+    private func scaledFont(_ size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        // P2-3：支持动态字体（放大上限 1.45x），避免固定字号在辅助字号下不可读。
+        let base = UIFont.systemFont(ofSize: size, weight: weight)
+        return UIFontMetrics.default.scaledFont(for: base, maximumPointSize: size * 1.45)
+    }
+
+    private func configureTitleFont(_ button: UIButton, size: CGFloat, weight: UIFont.Weight) {
+        button.titleLabel?.font = scaledFont(size, weight: weight)
+        button.titleLabel?.adjustsFontForContentSizeCategory = true
+    }
+
     private func setupViews() {
         modeScroll.showsHorizontalScrollIndicator = false
         addSubview(modeScroll)
@@ -140,10 +151,11 @@ final class VoiceInputPanelView: UIView {
         modeScroll.addSubview(modeStack)
 
         flipButton.setTitle("⇄", for: .normal)
-        flipButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        configureTitleFont(flipButton, size: 14, weight: .bold)
         flipButton.layer.cornerRadius = 10
         flipButton.layer.cornerCurve = .continuous
         flipButton.accessibilityLabel = "一键互换语种方向"
+        flipButton.accessibilityHint = "交换原文与译文的语言方向"
         flipButton.actionHandler = { [weak self] in
             guard let self else { return }
             self.selectMode(self.mode.flipped)
@@ -151,9 +163,11 @@ final class VoiceInputPanelView: UIView {
         addSubview(flipButton)
 
         closeButton.setTitle("返回", for: .normal)
-        closeButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        configureTitleFont(closeButton, size: 12, weight: .semibold)
         closeButton.layer.cornerRadius = 10
         closeButton.layer.cornerCurve = .continuous
+        closeButton.accessibilityLabel = "返回"
+        closeButton.accessibilityHint = "停止录音并关闭语音面板"
         closeButton.actionHandler = { [weak self] in
             self?.stopAllRecording(runFinalTranslate: false)
             self?.teardownWebAudio()
@@ -161,13 +175,20 @@ final class VoiceInputPanelView: UIView {
         }
         addSubview(closeButton)
 
-        statusPillLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        statusPillLabel.font = scaledFont(11.5, weight: .semibold)
+        statusPillLabel.adjustsFontForContentSizeCategory = true
         statusPillLabel.numberOfLines = 1
         statusPillLabel.lineBreakMode = .byTruncatingTail
+        statusPillLabel.isAccessibilityElement = true
+        statusPillLabel.accessibilityLabel = "语音状态"
+        statusPillLabel.accessibilityTraits = .staticText
         addSubview(statusPillLabel)
 
         levelBarTrack.layer.cornerRadius = 2.5
         levelBarTrack.clipsToBounds = true
+        levelBarTrack.isAccessibilityElement = true
+        levelBarTrack.accessibilityLabel = "麦克风音量"
+        levelBarTrack.accessibilityTraits = .updatesFrequently
         addSubview(levelBarTrack)
         levelBarFill.layer.cornerRadius = 2.5
         levelBarTrack.addSubview(levelBarFill)
@@ -176,14 +197,18 @@ final class VoiceInputPanelView: UIView {
         sourceCard.layer.cornerCurve = .continuous
         addSubview(sourceCard)
 
-        sourceLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        sourceLabel.font = scaledFont(12.5, weight: .medium)
+        sourceLabel.adjustsFontForContentSizeCategory = true
         sourceLabel.numberOfLines = 2
         sourceLabel.lineBreakMode = .byTruncatingHead
+        sourceLabel.accessibilityLabel = "识别原文"
         sourceCard.addSubview(sourceLabel)
 
         resultTextView.isEditable = false
         resultTextView.isSelectable = true
-        resultTextView.font = .systemFont(ofSize: 14, weight: .medium)
+        resultTextView.font = scaledFont(14, weight: .medium)
+        resultTextView.adjustsFontForContentSizeCategory = true
+        resultTextView.accessibilityLabel = "识别与翻译结果"
         resultTextView.layer.cornerRadius = 11
         resultTextView.layer.cornerCurve = .continuous
         resultTextView.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
@@ -195,7 +220,8 @@ final class VoiceInputPanelView: UIView {
         addSubview(utilityBar)
 
         dictationConvertBtn.setTitle("✨ 译框内听写", for: .normal)
-        dictationConvertBtn.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
+        configureTitleFont(dictationConvertBtn, size: 12, weight: .bold)
+        dictationConvertBtn.accessibilityHint = "对结果框内已有文本重新听写并翻译"
         dictationConvertBtn.layer.cornerRadius = 9
         dictationConvertBtn.layer.cornerCurve = .continuous
         dictationConvertBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -205,7 +231,8 @@ final class VoiceInputPanelView: UIView {
         utilityBar.addArrangedSubview(dictationConvertBtn)
 
         offlineCleanBtn.setTitle("⚡ 离线去口水", for: .normal)
-        offlineCleanBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        configureTitleFont(offlineCleanBtn, size: 11.5, weight: .semibold)
+        offlineCleanBtn.accessibilityHint = "离线清理口语冗余词，不发送网络请求"
         offlineCleanBtn.layer.cornerRadius = 9
         offlineCleanBtn.layer.cornerCurve = .continuous
         offlineCleanBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 9, bottom: 6, right: 9)
@@ -217,7 +244,8 @@ final class VoiceInputPanelView: UIView {
         utilityBar.addArrangedSubview(offlineCleanBtn)
 
         fullWorkbenchBtn.setTitle("全屏同传", for: .normal)
-        fullWorkbenchBtn.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        configureTitleFont(fullWorkbenchBtn, size: 11.5, weight: .semibold)
+        fullWorkbenchBtn.accessibilityHint = "打开全屏实时同传工作台"
         fullWorkbenchBtn.layer.cornerRadius = 9
         fullWorkbenchBtn.layer.cornerCurve = .continuous
         fullWorkbenchBtn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
@@ -234,27 +262,34 @@ final class VoiceInputPanelView: UIView {
         addSubview(bottomBar)
 
         recordButton.setTitle("🎙️ 开始说话", for: .normal)
-        recordButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .bold)
+        configureTitleFont(recordButton, size: 13.5, weight: .bold)
         recordButton.layer.cornerRadius = 10
         recordButton.layer.cornerCurve = .continuous
+        recordButton.accessibilityHint = "开始或停止键盘内语音识别与翻译"
         recordButton.actionHandler = { [weak self] in self?.handlePrimaryRecordTap() }
 
         clearButton.setTitle("清空", for: .normal)
-        clearButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        configureTitleFont(clearButton, size: 12.5, weight: .semibold)
+        clearButton.accessibilityLabel = "清空识别内容"
+        clearButton.accessibilityHint = "清空原文和译文"
         clearButton.layer.cornerRadius = 10
         clearButton.layer.cornerCurve = .continuous
         clearButton.widthAnchor.constraint(equalToConstant: 46).isActive = true
         clearButton.actionHandler = { [weak self] in self?.handleClear() }
 
         copyButton.setTitle("复制", for: .normal)
-        copyButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        configureTitleFont(copyButton, size: 12.5, weight: .semibold)
+        copyButton.accessibilityLabel = "复制结果"
+        copyButton.accessibilityHint = "复制完整结果到剪贴板"
         copyButton.layer.cornerRadius = 10
         copyButton.layer.cornerCurve = .continuous
         copyButton.widthAnchor.constraint(equalToConstant: 50).isActive = true
         copyButton.actionHandler = { [weak self] in self?.handleCopy() }
 
         insertButton.setTitle("插入上屏", for: .normal)
-        insertButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        configureTitleFont(insertButton, size: 13, weight: .bold)
+        insertButton.accessibilityLabel = "插入上屏"
+        insertButton.accessibilityHint = "把译文插入到当前输入框"
         insertButton.layer.cornerRadius = 10
         insertButton.layer.cornerCurve = .continuous
         insertButton.widthAnchor.constraint(equalToConstant: 76).isActive = true
@@ -309,6 +344,28 @@ final class VoiceInputPanelView: UIView {
         let resY = sourceCard.frame.maxY + vGap
         let availH = max(20, utilityBar.frame.minY - resY - vGap)
         resultTextView.frame = CGRect(x: pad, y: resY, width: bounds.width - pad * 2, height: availH)
+    }
+
+    /// P2-3：把视觉高度 < 44pt 的按钮触控热区扩展到至少 44×44pt（不改动视觉布局与面板高度）。
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if let hit, hit !== self { return hit }
+        let interactiveButtons: [UIButton] = [flipButton, closeButton, dictationConvertBtn, offlineCleanBtn, fullWorkbenchBtn, recordButton, clearButton, copyButton, insertButton]
+        var best: (UIButton, CGFloat)?
+        for button in interactiveButtons where !button.isHidden && button.isEnabled && button.alpha > 0.05 {
+            let frameInSelf = button.convert(button.bounds, to: self)
+            let targetW = max(frameInSelf.width, 44)
+            let targetH = max(frameInSelf.height, 44)
+            let expanded = frameInSelf.insetBy(dx: (frameInSelf.width - targetW) / 2, dy: (frameInSelf.height - targetH) / 2)
+            guard expanded.contains(point) else { continue }
+            // 热区重叠时选最近的中心点，避免误触。
+            let dx = point.x - frameInSelf.midX
+            let dy = point.y - frameInSelf.midY
+            let dist = dx * dx + dy * dy
+            if best == nil || dist < best!.1 { best = (button, dist) }
+        }
+        if let best { return best.0 }
+        return hit
     }
 
     // MARK: - 生命周期与配置
@@ -1218,6 +1275,19 @@ final class VoiceInputPanelView: UIView {
         return AITextSanitizer.clean(transcriptText, streaming: false)
     }
 
+    private var lastAnnouncedStatus = ""
+
+    private func updateAccessibilityValues() {
+        let recTitle = recordButton.title(for: .normal) ?? "开始说话"
+        recordButton.accessibilityLabel = recTitle
+        recordButton.accessibilityValue = isRecording ? "正在录音" : (pendingAudioFallback != nil ? "等待确认发送原声" : "未在录音")
+        clearButton.accessibilityValue = transcriptText.isEmpty ? "无内容" : "\(transcriptText.count) 字"
+        copyButton.accessibilityValue = copyButton.isEnabled ? "可复制" : "暂无可复制结果"
+        insertButton.accessibilityValue = insertButton.isEnabled ? "可插入" : "暂无可插入结果"
+        resultTextView.accessibilityValue = preferredOutputText.isEmpty ? "空" : "已有结果"
+        statusPillLabel.accessibilityValue = isRecording ? "正在录音" : "空闲"
+    }
+
     private func updateRecordButtonStyle() {
         guard let theme else { return }
         if isRecording {
@@ -1246,10 +1316,19 @@ final class VoiceInputPanelView: UIView {
             recordButton.setTitleColor(theme.accentText, for: .normal)
         }
         levelBarFill.backgroundColor = isRecording ? .systemRed : theme.accentFill
+        updateAccessibilityValues()
     }
 
     private func refreshDisplays() {
         statusPillLabel.text = statusMessage
+        let statusChanged = statusMessage != lastAnnouncedStatus
+        if statusChanged {
+            lastAnnouncedStatus = statusMessage
+            if UIAccessibility.isVoiceOverRunning {
+                UIAccessibility.post(notification: .announcement, argument: statusMessage)
+            }
+        }
+        updateAccessibilityValues()
         if transcriptText.isEmpty {
             sourceLabel.text = "🎙️ \(mode.sourceLanguageLabel)原文：点左下「🎙️ 开始说话」直接开口…"
             sourceLabel.textColor = theme?.keyHintText ?? .secondaryLabel

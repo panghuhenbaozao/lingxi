@@ -334,6 +334,92 @@ class CheckReleaseEvidenceTests(unittest.TestCase):
         issues, _summary = check_release_evidence.evaluate(self.root / "does-not-exist", COMMIT)
         self.assertTrue(any("evidence directory not found" in issue for issue in issues), issues)
 
+    def test_d1_bookmark_is_optional_by_default(self):
+        issues, summary = self.evaluate()
+        self.assertEqual([], issues)
+        self.assertEqual([], summary["d1_recovery"])
+        self.assertFalse(summary["d1_bookmark"])
+
+    def test_valid_d1_bookmark_json_is_accepted_and_listed(self):
+        self.fixture.write(
+            "d1-time-travel-bookmark.json",
+            {"database_id": "db-1", "bookmark": "00000000-0000-0000-0000-000000000000",
+             "current_timestamp": "2026-12-20T00:00:00Z"},
+        )
+        issues, summary = self.evaluate(require_d1_bookmark=True)
+        self.assertEqual([], issues)
+        self.assertIn("d1-time-travel-bookmark.json", summary["d1_recovery"])
+        self.assertTrue(summary["d1_bookmark"])
+
+    def test_valid_d1_bookmark_plain_text_and_recovery_alias_accepted(self):
+        self.fixture.write(
+            "d1-recovery.json",
+            "Time Travel is enabled for lingxi-cloud-db\nBookmark: 00000000-0000-0000-0000-000000000000\n",
+        )
+        issues, summary = self.evaluate(require_d1_bookmark=True)
+        self.assertEqual([], issues)
+        self.assertIn("d1-recovery.json", summary["d1_recovery"])
+        self.assertTrue(summary["d1_bookmark"])
+
+    def test_nested_d1_bookmark_json_accepted(self):
+        self.fixture.write("d1-time-travel-bookmark.json", {"data": {"bookmark": "abc-123"}})
+        issues, _summary = self.evaluate(require_d1_bookmark=True)
+        self.assertEqual([], issues)
+
+    def test_empty_d1_bookmark_fails(self):
+        self.fixture.write("d1-time-travel-bookmark.json", "   \n")
+        issues, summary = self.evaluate()
+        self.assertTrue(any("D1 bookmark evidence is empty" in issue for issue in issues), issues)
+        self.assertFalse(summary["d1_bookmark"])
+
+    def test_d1_bookmark_with_raw_sql_export_fails(self):
+        self.fixture.write(
+            "d1-time-travel-bookmark.json",
+            "INSERT INTO users (id, email) VALUES ('u1', 'a@example.com');\n",
+        )
+        issues, summary = self.evaluate()
+        joined = " ".join(issues)
+        self.assertIn("SQL INSERT statement", joined)
+        self.assertFalse(summary["d1_bookmark"])
+
+    def test_d1_bookmark_with_raw_user_json_keys_fails(self):
+        self.fixture.write(
+            "d1-time-travel-bookmark.json",
+            {"bookmark": "abc", "rows": [{"user_id": "u1", "email": "a@example.com"}]},
+        )
+        issues, summary = self.evaluate()
+        joined = " ".join(issues)
+        self.assertIn("raw user-data/export key", joined)
+        self.assertFalse(summary["d1_bookmark"])
+
+    def test_d1_bookmark_unavailable_status_fails(self):
+        self.fixture.write("d1-time-travel-bookmark.json", {"status": "unavailable"})
+        issues, summary = self.evaluate()
+        self.assertTrue(any("status='unavailable'" in issue for issue in issues), issues)
+        self.assertFalse(summary["d1_bookmark"])
+
+    def test_require_d1_bookmark_flag_requires_presence(self):
+        issues, _summary = self.evaluate(require_d1_bookmark=True)
+        self.assertTrue(any("missing D1 Time Travel bookmark evidence" in issue for issue in issues), issues)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = check_release_evidence.main([
+                "--dir", str(self.root), "--commit", COMMIT, "--require-d1-bookmark",
+            ])
+        self.assertEqual(1, code)
+        self.assertIn("missing D1 Time Travel bookmark evidence", output.getvalue())
+
+        self.fixture.write("d1-time-travel-bookmark.json", {"bookmark": "00000000-0000-0000-0000-000000000000"})
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = check_release_evidence.main([
+                "--dir", str(self.root), "--commit", COMMIT, "--require-d1-bookmark",
+                "--no-ipa", "--no-xcresult",
+            ])
+        self.assertEqual(0, code, output.getvalue())
+        self.assertIn("PASS: release evidence complete", output.getvalue())
+
     def test_helpers(self):
         self.assertTrue(check_release_evidence.commit_matches(COMMIT[:12], COMMIT))
         self.assertTrue(check_release_evidence.commit_matches(COMMIT.upper(), COMMIT[:12]))

@@ -1,3 +1,4 @@
+import Foundation
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -27,11 +28,14 @@ struct CloudAccountView: View {
     @State private var isRotatingPassword: Bool = false
     @State private var rotationError: String?
     @State private var showDeleteAccountConfirm: Bool = false
+    @State private var showDeleteLocalProfileConfirm: Bool = false
     @State private var showClearHabitConfirm: Bool = false
     @State private var showRotateKeyConfirm: Bool = false
     @State private var showSignOutConfirm: Bool = false
     @State private var exportDocument: PortableDataFile?
     @State private var isExportingData: Bool = false
+    @State private var isPreparingExport: Bool = false
+    @State private var exportCloudFailed: Bool = false
 
     /// 同步看板汇总：需要打开词库并读取约 10 个文件，只在进入页面与同步完成后计算
     @State private var namespaceSummaries: [CloudBackendClient.NamespaceSyncSummary] = []
@@ -148,6 +152,17 @@ struct CloudAccountView: View {
         } message: {
             Text("退出后停止云同步，本机的词库、短语和设置都会保留，之后可以随时重新登录。")
         }
+        .confirmationDialog(
+            "删除本机档案？",
+            isPresented: $showDeleteLocalProfileConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("删除本机档案", role: .destructive) {
+                Task { await deleteLocalProfile() }
+            }
+        } message: {
+            Text("将删除这台设备上保存的本机档案登录凭据并退出本机账号；本机词库、短语和设置不受影响，云端账号也不受影响。")
+        }
         .confirmationDialog("重新签发 API Key？", isPresented: $showRotateKeyConfirm, titleVisibility: .visible) {
             Button("重新签发", role: .destructive) {
                 Task { await rotateAPIKey() }
@@ -164,7 +179,11 @@ struct CloudAccountView: View {
             exportDocument = nil
             switch result {
             case .success:
-                statusBanner = "数据已导出为文件"
+                if exportCloudFailed {
+                    errorBanner = "云端导出失败，仅导出本机数据（已保存到文件）"
+                } else {
+                    statusBanner = "数据已导出为文件"
+                }
             case .failure(let error):
                 let ns = error as NSError
                 if !(ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) {
@@ -280,6 +299,10 @@ struct CloudAccountView: View {
                 .font(.title3.bold())
                 .foregroundStyle(Color(Design.Palette.ink))
             LXTag(text: "只在本机使用，未连接云端", icon: "iphone", tint: Color(Design.Palette.warning), filled: true)
+            Text("本机加密档案：Keychain 可用时存入钥匙串，否则保存为受 iOS 数据保护的文件")
+                .font(.caption2)
+                .foregroundStyle(Color(Design.Palette.stone))
+                .multilineTextAlignment(.center)
             Button {
                 showSignInSheet = true
             } label: {
@@ -683,7 +706,14 @@ struct CloudAccountView: View {
             )
             .onChange(of: appState.cloudConfig.habitAnalysisEnabled) { granted in
                 Task {
-                    await CloudBackendClient.shared.syncConsentToServer(scope: "typing_analytics", granted: granted)
+                    if granted {
+                        await CloudBackendClient.shared.syncConsentToServer(scope: "typing_analytics", granted: true)
+                    } else {
+                        // P1-6：撤回授权时丢弃尚未上传的本地待传队列，避免日后重新开启时补传旧的待传事件。
+                        TypingHabitTracker.shared.clearPendingEvents()
+                        TypingHabitTracker.shared.clearPendingAILogs()
+                        await CloudBackendClient.shared.syncConsentToServer(scope: "typing_analytics", granted: false)
+                    }
                 }
             }
 
@@ -799,13 +829,17 @@ struct CloudAccountView: View {
 
             Button {
                 // 导出包含词库与设置等个人数据：保存为文件，而不是放进会跨设备同步、会被键盘记录的系统剪贴板
-                let json = ComplianceService.shared.exportAllPortableDataJSON()
-                exportDocument = PortableDataFile(text: json)
-                isExportingData = true
+                guard !isPreparingExport else { return }
+                Task { await exportAllData() }
             } label: {
-                LXNavRow(icon: "square.and.arrow.up", title: "导出我的全部数据", subtitle: "保存为 JSON 文件，可查看或迁移")
+                LXNavRow(
+                    icon: "square.and.arrow.up",
+                    title: isPreparingExport ? "正在导出…" : "导出我的全部数据",
+                    subtitle: "保存为 JSON 文件，可查看或迁移（已登录云端时同时包含云端数据）"
+                )
             }
             .buttonStyle(.plain)
+            .disabled(isPreparingExport)
         } header: {
             Text("安全与数据")
         }
@@ -868,6 +902,14 @@ struct CloudAccountView: View {
                 Text(appState.isLocalOfflineAccount ? "退出本机档案" : "退出登录")
                     .frame(maxWidth: .infinity, minHeight: 36)
             }
+            if appState.isLocalOfflineAccount && !isSignedIn {
+                Button(role: .destructive) {
+                    showDeleteLocalProfileConfirm = true
+                } label: {
+                    Text("删除本机档案")
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+            }
             if isSignedIn {
                 Button(role: .destructive) {
                     showDeleteAccountConfirm = true
@@ -879,6 +921,8 @@ struct CloudAccountView: View {
         } footer: {
             if isSignedIn {
                 Text("注销会删除服务器上的账号和全部同步数据；这台设备上的词库和设置会保留。")
+            } else if appState.isLocalOfflineAccount {
+                Text("本机档案登录凭据保存在本机加密档案中（Keychain 可用时存入钥匙串，否则为受 iOS 数据保护的文件）；删除后需重新创建或登录，词库和设置不受影响。")
             }
         }
     }
@@ -1051,6 +1095,53 @@ struct CloudAccountView: View {
         } catch {
             errorBanner = "注销失败：\(error.localizedDescription)"
         }
+    }
+
+    /// P1-9：删除本机离线档案（清理本机会话与加密档案记录，不发任何网络请求）。
+    private func deleteLocalProfile() async {
+        await appState.deleteLocalAccountProfile()
+        namespaceSummaries = CloudBackendClient.shared.syncNamespaceDashboardSummary()
+        statusBanner = "已删除本机档案，本机词库与设置保持不变"
+    }
+
+    /// P1-9：组装导出 JSON。未真实登录云端时仅含本机数据；已登录时合并云端导出，
+    /// 云端导出失败时仍导出本机数据但写入 cloudError 字段并通过 errorBanner 明确提示，不谎称完整导出成功。
+    private func exportAllData() async {
+        isPreparingExport = true
+        defer { isPreparingExport = false }
+        let localJSON = ComplianceService.shared.exportAllPortableDataJSON()
+        let localObject: [String: Any] = {
+            guard let data = localJSON.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  let dict = obj as? [String: Any] else { return [:] }
+            return dict
+        }()
+
+        var merged: [String: Any] = [
+            "format": "LINGXI-PORTABLE-EXPORT-v2",
+            "exportedAt": ISO8601DateFormatter().string(from: Date()),
+            "local": localObject
+        ]
+        var cloudFailed = false
+        if CloudBackendClient.shared.isRealCloudAuthenticated {
+            do {
+                merged["cloud"] = try await CloudBackendClient.shared.exportCloudAccountData()
+            } catch {
+                cloudFailed = true
+                merged["cloudError"] = error.localizedDescription
+            }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            errorBanner = "导出失败：无法生成导出文件"
+            return
+        }
+        exportCloudFailed = cloudFailed
+        if cloudFailed {
+            errorBanner = "云端导出失败，仅导出本机数据"
+        }
+        exportDocument = PortableDataFile(text: text)
+        isExportingData = true
     }
 }
 

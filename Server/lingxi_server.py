@@ -152,6 +152,22 @@ MAX_LEXICON_HABITS_DOMAIN_KEYS = 50
 ANALYTICS_RATE_WINDOW_SECONDS = 3600
 B2B_RATE_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_WINDOW_SECONDS = 3600
+# P1-5: idempotency keys for authenticated mutating POST routes.
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+IDEMPOTENCY_TTL_SECONDS = 24 * 3600
+IDEMPOTENT_POST_PATHS = frozenset(
+    {
+        "/api/v1/analytics/typing-events",
+        "/api/v1/analytics/api-usage",
+        "/api/v1/analytics/lexicon-habits",
+        "/api/v1/compliance/consent",
+        "/api/v1/auth/api-key/rotate",
+        "/api/v1/auth/password/change",
+    }
+)
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+ANALYTICS_CLIENT_TS_WINDOW_SECONDS = 7 * 86400
+B2B_AUDIT_RETENTION_SECONDS = 180 * 86400
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _RSA_SHA256_DIGESTINFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 _APPLE_JWKS_LOCK = threading.Lock()
@@ -402,6 +418,36 @@ def validate_lexicon_habits_payload(payload: Any) -> None:
                 raise BadRequestError("words 词条必须为字符串")
             if len(w.strip()) > MAX_LEXICON_HABITS_WORD_CHARS:
                 raise BadRequestError(f"单个词条长度不能超过 {MAX_LEXICON_HABITS_WORD_CHARS} 个字符")
+
+
+def clamp_analytics_timestamp(raw: Any, now: int) -> int:
+    """Clamp client-provided analytics timestamps to [now - 7d, now]."""
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return now
+    try:
+        if isinstance(raw, (int, float)):
+            val = int(raw)
+        elif isinstance(raw, str):
+            val = int(float(raw.strip()))
+        else:
+            return now
+    except (TypeError, ValueError, OverflowError):
+        return now
+    lower = now - ANALYTICS_CLIENT_TS_WINDOW_SECONDS
+    if val < lower:
+        return lower
+    if val > now:
+        return now
+    return val
+
+
+def normalize_event_id(raw: Any) -> Optional[str]:
+    """Validate optional client eventID (1..64 chars of [A-Za-z0-9._:-])."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not EVENT_ID_RE.fullmatch(raw):
+        raise BadRequestError("eventID 必须为 1-64 位字母/数字/._:- 字符串")
+    return raw
 
 
 def _normalize_jwt_token(raw_token: str) -> Optional[str]:
@@ -1034,6 +1080,8 @@ class LingxiDatabase:
         self._init_schema()
         self.purge_expired_clipboard_relays()
         self.purge_expired_rate_limit_windows()
+        self.purge_expired_idempotency_keys()
+        self.purge_expired_b2b_audit_logs()
         secret = self._resolve_or_init_jwt_secret(jwt_secret)
         self.jwt_secret = secret
         self.jwt = JWTCodec(secret)
@@ -1143,11 +1191,89 @@ class LingxiDatabase:
         finally:
             conn.close()
 
+    # -------------------------------------------------------------------------
+    # P1-5: idempotency keys (24h retention, purged on startup + opportunistically)
+    # -------------------------------------------------------------------------
+
+    def purge_expired_idempotency_keys(self, now: Optional[int] = None) -> int:
+        now_ts = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM idempotency_keys WHERE created_at < ?",
+                (now_ts - IDEMPOTENCY_TTL_SECONDS,),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
+
+    def purge_expired_b2b_audit_logs(self, now: Optional[int] = None) -> int:
+        """Retention cleanup for b2b_audit_logs (180 days); never called from the aggregate read path."""
+        now_ts = int(time.time()) if now is None else int(now)
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM b2b_audit_logs WHERE created_at < ?",
+                (now_ts - B2B_AUDIT_RETENTION_SECONDS,),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
+
+    def get_idempotency_key(self, user_id: str, idem_key: str) -> Optional[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT endpoint, request_hash, status, body FROM idempotency_keys WHERE user_id = ? AND idem_key = ?",
+                (user_id, idem_key),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def store_idempotency_key(
+        self,
+        user_id: str,
+        idem_key: str,
+        endpoint: str,
+        request_hash: str,
+        status: int,
+        body: str,
+    ) -> None:
+        now_ts = int(time.time())
+        with self._lock:
+            conn = self._connect()
+            try:
+                # Atomic check-and-insert: keep the first stored response for a key (no overwrite).
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO idempotency_keys
+                        (user_id, idem_key, endpoint, request_hash, status, body, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, idem_key, endpoint, request_hash, int(status), body, now_ts),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
     def _init_schema(self) -> None:
         ddl = SCHEMA_PATH.read_text(encoding="utf-8")
         with self._lock:
             conn = self._connect()
             try:
+                # Add migration-0006 columns before schema.sql creates the partial unique indexes
+                # that reference them (fresh DBs create the tables with the columns below).
+                for pre_sql in (
+                    "ALTER TABLE typing_habit_events ADD COLUMN event_id TEXT",
+                    "ALTER TABLE ai_api_usage_logs ADD COLUMN event_id TEXT",
+                ):
+                    try:
+                        conn.execute(pre_sql)
+                    except sqlite3.OperationalError:
+                        pass
                 conn.executescript(ddl)
                 for alter_sql in [
                     "ALTER TABLE users ADD COLUMN kdf_params TEXT NOT NULL DEFAULT '{}'",
@@ -1175,6 +1301,14 @@ class LingxiDatabase:
                     "CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_start ON rate_limit_windows(window_start)",
                     "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')))",
                     "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (4, '0004_sync_and_rate_limits')",
+                    # P1-5 (migration 0006): idempotency keys + per-user event dedupe ids.
+                    "ALTER TABLE typing_habit_events ADD COLUMN event_id TEXT",
+                    "ALTER TABLE ai_api_usage_logs ADD COLUMN event_id TEXT",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_typing_events_user_event ON typing_habit_events(user_id, event_id) WHERE event_id IS NOT NULL",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_usage_user_event ON ai_api_usage_logs(user_id, event_id) WHERE event_id IS NOT NULL",
+                    "CREATE TABLE IF NOT EXISTS idempotency_keys (user_id TEXT NOT NULL, idem_key TEXT NOT NULL, endpoint TEXT NOT NULL, request_hash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, idem_key))",
+                    "CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created ON idempotency_keys(created_at)",
+                    "INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (6, '0006_idempotency_and_event_ids')",
                 ]:
                     try:
                         conn.execute(alter_sql)
@@ -2413,9 +2547,16 @@ class LingxiDatabase:
             conn = self._connect()
             try:
                 self._require_analytics_consent(conn, user_id)
+                event_ids: List[Optional[str]] = []
                 for d in digests:
-                    started_raw = d.get("startedAt", now)
-                    started_at = int(started_raw) if isinstance(started_raw, (int, float)) else now
+                    if not isinstance(d, dict):
+                        event_ids.append(None)
+                        continue
+                    event_ids.append(normalize_event_id(d.get("eventID")))
+                for d, event_id in zip(digests, event_ids):
+                    if not isinstance(d, dict):
+                        continue
+                    started_at = clamp_analytics_timestamp(d.get("startedAt", now), now)
                     duration = max(1, int(d.get("durationSeconds", 1)))
                     chars = max(0, int(d.get("committedChars", 0)))
                     words = max(0, int(d.get("committedWords", max(1, chars // 2))))
@@ -2445,13 +2586,16 @@ class LingxiDatabase:
                         if int(v) > 0
                     }
 
+                    # INSERT OR IGNORE + partial unique index (user_id, event_id) dedupes client retries;
+                    # NULL event_id rows are unaffected by the partial index.
                     conn.execute(
                         """
-                        INSERT INTO typing_habit_events
+                        INSERT OR IGNORE INTO typing_habit_events
                             (user_id, device_id, started_at, duration_seconds, committed_chars, committed_words,
                              delete_count, undo_learn_count, glide_words, typo_corrected_count,
-                             ai_invocations, translate_chars, scheme_id, layout_id, active_hour, confusion_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             ai_invocations, translate_chars, scheme_id, layout_id, active_hour, confusion_json,
+                             created_at, event_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             user_id,
@@ -2471,6 +2615,7 @@ class LingxiDatabase:
                             active_hour,
                             json.dumps(confusion_dict, ensure_ascii=False),
                             now,
+                            event_id,
                         ),
                     )
 
@@ -2482,6 +2627,8 @@ class LingxiDatabase:
 
     def ingest_api_usage(self, user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         now = int(time.time())
+        event_id = normalize_event_id(payload.get("eventID"))
+        created_at = clamp_analytics_timestamp(payload.get("createdAt"), now)
         feature = str(payload.get("feature", "ai_polish")).strip() or "ai_polish"
         provider = str(payload.get("provider", "gemini")).strip() or "gemini"
         target_lang = str(payload.get("targetLang", "英文")).strip() or "英文"
@@ -2496,11 +2643,12 @@ class LingxiDatabase:
                 self._require_analytics_consent(conn, user_id)
                 conn.execute(
                     """
-                    INSERT INTO ai_api_usage_logs
-                        (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars, latency_ms, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO ai_api_usage_logs
+                        (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars,
+                         latency_ms, created_at, event_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars, latency_ms, now),
+                    (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars, latency_ms, created_at, event_id),
                 )
                 profile = self._recompute_user_profile(conn, user_id, now)
                 conn.commit()
@@ -2972,7 +3120,7 @@ class LingxiDatabase:
                 conn.close()
 
     def export_portable_user_data(self, user_id: str) -> Dict[str, Any]:
-        """GDPR / 个保法『导出我的全部数据』：账号元数据 + E2EE 同步密文包 + 授权审计流水 + 打字习惯聚合 JSON。"""
+        """GDPR / 个保法『导出我的全部数据』：账号元数据 + E2EE 同步密文包 + 授权审计流水 + 打字习惯聚合 JSON + 设备/AI 用量日志。"""
         info = self.get_user_info(user_id)
         profile = self.get_typing_habit_profile(user_id)
         conn = self._connect()
@@ -2989,25 +3137,115 @@ class LingxiDatabase:
                 "SELECT id, scope, granted, at, ip, policy_version FROM consent_records WHERE user_id = ? ORDER BY at DESC",
                 (user_id,),
             ).fetchall()
+            usage_rows = conn.execute(
+                """
+                SELECT id, feature, provider, target_lang, formal_tone, input_chars, output_chars, latency_ms, created_at
+                FROM ai_api_usage_logs WHERE user_id = ?
+                ORDER BY created_at DESC LIMIT 1000
+                """,
+                (user_id,),
+            ).fetchall()
+            device_rows = conn.execute(
+                "SELECT id, name, platform, app_ver, last_seen FROM devices WHERE user_id = ? ORDER BY last_seen DESC",
+                (user_id,),
+            ).fetchall()
+            sync_records = []
+            for r in sync_rows:
+                sync_records.append(
+                    {
+                        "namespace": r["namespace"],
+                        "key": r["record_key"],
+                        "record_key": r["record_key"],
+                        "ciphertext": r["ciphertext_b64"] or "",
+                        "ciphertextB64": r["ciphertext_b64"] or "",
+                        "lamportTS": int(r["lamport_ts"]),
+                        "deviceID": r["device_id"],
+                        "tombstone": bool(r["tombstone"]),
+                        "schemaVersion": int(r["schema_version"] or 1),
+                        "updatedAt": int(r["updated_at"]),
+                    }
+                )
+            consent_trail = [
+                {
+                    "id": c["id"],
+                    "scope": c["scope"],
+                    "granted": int(c["granted"]),
+                    "at": int(c["at"]),
+                    "ip": c["ip"],
+                    "policyVersion": c["policy_version"],
+                }
+                for c in consents
+            ]
+            device_list = [
+                {
+                    "id": d["id"],
+                    "name": d["name"],
+                    "platform": d["platform"],
+                    "appVer": d["app_ver"],
+                    "lastSeen": int(d["last_seen"]),
+                }
+                for d in device_rows
+            ]
+            usage_logs = [
+                {
+                    "id": int(r["id"]),
+                    "feature": r["feature"],
+                    "provider": r["provider"],
+                    "targetLang": r["target_lang"],
+                    "formalTone": int(r["formal_tone"]),
+                    "inputChars": int(r["input_chars"]),
+                    "outputChars": int(r["output_chars"]),
+                    "latencyMs": int(r["latency_ms"]),
+                    "createdAt": int(r["created_at"]),
+                }
+                for r in usage_rows
+            ]
+            user_public = {"userID": info["userID"], "email": info["email"], "username": info["username"]}
             return {
                 "format": "LINGXI-GDPR-PORTABLE-EXPORT",
                 "exportedAt": int(time.time()),
                 "account": info,
-                "syncVaultCiphertext": [dict(r) for r in sync_rows],
-                "consentAuditTrail": [dict(c) for c in consents],
+                "user": user_public,
+                "devices": device_list,
+                "syncVaultCiphertext": sync_records,
+                "syncRecordMetadata": sync_records,
+                "consentAuditTrail": consent_trail,
+                "aiUsageLogs": usage_logs,
                 "typingHabitAggregate": profile,
+                "typingProfile": profile,
+                "habitProfile": profile,
             }
         finally:
             conn.close()
 
     def delete_account_cascade(self, user_id: str) -> Dict[str, Any]:
-        """账号注销 = 全表级联硬删除 (ON DELETE CASCADE)。"""
+        """账号注销 = 单事务显式级联硬删除（含无外键的 auth_codes / idempotency_keys 与限流桶）。"""
         with self._lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
+                for table in (
+                    "auth_sessions",
+                    "auth_codes",
+                    "passkey_credentials",
+                    "sync_records",
+                    "sync_state",
+                    "typing_habit_events",
+                    "ai_api_usage_logs",
+                    "user_typing_profiles",
+                    "consent_records",
+                    "devices",
+                    "idempotency_keys",
+                ):
+                    conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+                for bucket in ("analytics:typing-events", "analytics:api-usage", "analytics:lexicon-habits"):
+                    conn.execute("DELETE FROM rate_limit_windows WHERE bucket = ?", (f"{bucket}:{user_id}",))
                 conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
                 conn.commit()
                 return {"deleted": True, "userID": user_id, "deletedAt": int(time.time())}
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
 
@@ -3092,8 +3330,8 @@ class LingxiDatabase:
                     conn.commit()
                     raise RateLimitedError("B 端接口调用过于频繁，请稍后再试", retry_after)
 
-                # 清理超过 180 天的旧审计日志，写入本次审计与计费
-                conn.execute("DELETE FROM b2b_audit_logs WHERE created_at < ?", (now - 180 * 86400,))
+                # P1-10: retention pruning moved to startup/cleanup (purge_expired_b2b_audit_logs); the
+                # aggregate read path no longer deletes historical audit rows.
                 conn.execute(
                     "UPDATE api_clients SET call_count = call_count + 1, billable_units = billable_units + 1 WHERE id = ?",
                     (row["id"],),
@@ -3273,13 +3511,29 @@ class LingxiDatabase:
             conn.close()
 
     def seed_demo_data(self) -> Dict[str, Any]:
-        """一键生成演示用户、打字习惯、易混音热力图、领域词库与 B 端企业客户审计数据。"""
+        """一键生成演示用户、打字习惯、易混音热力图、领域词库与 B 端企业客户审计数据。
+
+        P1-10: uses a random per-call password returned once in the response (never a fixed literal).
+        """
+        demo_password = f"lx-demo-{secrets.token_urlsafe(18)}"
         try:
-            reg = self.register_user("architect@lingxi.im", "灵犀首席架构师", "lingxi-demo-2026", "iphone-16-pro")
+            reg = self.register_user("architect@lingxi.im", "灵犀首席架构师", demo_password, "iphone-16-pro")
             uid = reg["userID"]
         except ValueError:
-            login = self.login_user("architect@lingxi.im", "lingxi-demo-2026", "iphone-16-pro")
-            uid = login["userID"]
+            # Existing demo account: rotate to the new random one-time password.
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT id FROM users WHERE email = ?", ("architect@lingxi.im",)).fetchone()
+                if not row:
+                    raise
+                uid = str(row["id"])
+                conn.execute(
+                    "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                    (hash_password(demo_password), int(time.time()), uid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
         self.record_consent(uid, "typing_analytics", True)
         self.sync_push(
@@ -3363,7 +3617,7 @@ class LingxiDatabase:
         )
         b2b = self.create_b2b_client("灵犀企业级输入效能 SaaS", "profile:read,aggregate:read")
         self.execute_b2b_aggregate_query(service_key=b2b["serviceKey"])
-        return {"seeded": True, "userID": uid}
+        return {"seeded": True, "ok": True, "userID": uid, "demoPassword": demo_password}
 
     def server_stats(self) -> Dict[str, Any]:
         ov = self.dashboard_overview()
@@ -3412,13 +3666,34 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, data: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send_json_bytes(status, body, extra_headers)
+        capture = getattr(self, "_idem_capture", None)
+        # Only successful (2xx) responses are persisted: failed/transient responses (4xx/429)
+        # must not poison the key for 24h and should be retryable without side effects.
+        if capture is not None and 200 <= int(status) < 300 and not capture.get("stored"):
+            capture["stored"] = True
+            self._idem_capture = None
+            try:
+                self.db.store_idempotency_key(
+                    capture["user_id"],
+                    capture["idem_key"],
+                    capture["endpoint"],
+                    capture["request_hash"],
+                    int(status),
+                    body.decode("utf-8"),
+                )
+            except Exception:
+                # Best-effort persistence: never fail the already-sent response.
+                pass
+
+    def _send_json_bytes(self, status: int, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret",
+            "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret, Idempotency-Key",
         )
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
         if extra_headers:
@@ -3427,6 +3702,10 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_raw_json(self, status: int, body_text: str) -> None:
+        """Send a previously stored JSON body byte-for-byte (idempotent replay)."""
+        self._send_json_bytes(status, body_text.encode("utf-8"))
 
     def _send_html(self, html_text: str, script_nonce: Optional[str] = None) -> None:
         body = html_text.encode("utf-8")
@@ -3529,7 +3808,11 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             raise InvalidJSONBodyError("请求体不是有效的 JSON") from exc
 
     def _verify_l3_request_signature_if_present(self, raw_body: bytes) -> bool:
-        """L3 传输防重放签名校验：HMAC-SHA256(body || ts || nonce)，5 分钟窗防重放。"""
+        """L3 传输防重放签名校验：HMAC-SHA256(rawBody || "|" || ts || "|" || nonce)，5 分钟窗防重放。
+
+        P1-10: never falls back to db.jwt_secret. The HMAC key must come from X-API-Key (or a
+        Bearer lx_live_ token) or env LINGXI_L3_SIGNING_SECRET; partial/missing-key L3 headers are rejected.
+        """
         ts_hdr = self.headers.get("X-Lingxi-Timestamp")
         nonce_hdr = self.headers.get("X-Lingxi-Nonce")
         sig_hdr = self.headers.get("X-Lingxi-Signature")
@@ -3538,14 +3821,27 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         if not (ts_hdr and nonce_hdr and sig_hdr):
             return False
         try:
-            ts_val = int(ts_hdr)
+            ts_val = int(ts_hdr.strip())
         except ValueError:
+            return False
+        signing_secret = (self.headers.get("X-API-Key") or "").strip()
+        if not signing_secret:
+            auth_hdr = self.headers.get("Authorization") or ""
+            if auth_hdr.startswith("Bearer "):
+                bearer = auth_hdr[7:].strip()
+                if bearer.startswith("lx_live_"):
+                    signing_secret = bearer
+        if not signing_secret:
+            signing_secret = (
+                os.environ.get("LINGXI_L3_SIGNING_SECRET", "").strip()
+                or os.environ.get("L3_SIGNING_SECRET", "").strip()
+            )
+        if not signing_secret:
             return False
         if not self.db.limiter.check_and_record_nonce(nonce_hdr, ts_val):
             return False
-        signing_secret = (self.headers.get("X-API-Key") or self.db.jwt_secret).encode("utf-8")
         msg = raw_body + f"|{ts_val}|{nonce_hdr}".encode("utf-8")
-        expected = hmac.new(signing_secret, msg, hashlib.sha256).hexdigest()
+        expected = hmac.new(signing_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, sig_hdr.strip())
 
     def _is_admin_authorized(self) -> Tuple[bool, bool]:
@@ -3622,6 +3918,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._cached_request_id = None
+        self._idem_capture = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -3841,6 +4138,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._cached_request_id = None
+        self._idem_capture = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -3851,6 +4149,41 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             if not self._verify_l3_request_signature_if_present(raw_body):
                 self._send_error_json(HTTPStatus.UNAUTHORIZED, "INVALID_SIGNATURE_OR_REPLAY", "L3 签名校验失败或命中 5 分钟防重放拦截")
                 return
+
+            # P1-5: optional Idempotency-Key on authenticated mutating POST routes.
+            idem_header = self.headers.get("Idempotency-Key")
+            if path in IDEMPOTENT_POST_PATHS and idem_header is not None:
+                idem_key = idem_header.strip()
+                if not IDEMPOTENCY_KEY_RE.fullmatch(idem_key):
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST,
+                        "BAD_REQUEST",
+                        "Idempotency-Key 必须为 16-64 位字母/数字/下划线/连字符",
+                    )
+                    return
+                user_id = self._require_auth()
+                if not user_id:
+                    return
+                request_hash = hashlib.sha256(raw_body).hexdigest()
+                self.db.purge_expired_idempotency_keys()
+                existing = self.db.get_idempotency_key(user_id, idem_key)
+                if existing is not None:
+                    if existing["endpoint"] != path or existing["request_hash"] != request_hash:
+                        self._send_error_json(
+                            HTTPStatus.CONFLICT,
+                            "IDEMPOTENCY_CONFLICT",
+                            "Idempotency-Key 已用于不同的请求内容或接口",
+                        )
+                    else:
+                        self._send_raw_json(int(existing["status"]), str(existing["body"]))
+                    return
+                self._idem_capture = {
+                    "user_id": user_id,
+                    "idem_key": idem_key,
+                    "endpoint": path,
+                    "request_hash": request_hash,
+                    "stored": False,
+                }
 
             if path in (
                 "/api/v1/auth/passkey/challenge",
@@ -4183,6 +4516,10 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                         raise ValueError("logs 必须为数组")
                     if len(raw_logs) > MAX_API_USAGE_BATCH:
                         raise BatchTooLargeError(f"单次 API 用量上报不能超过 {MAX_API_USAGE_BATCH} 条")
+                    # Validate all eventIDs before writing anything so invalid entries never partially apply.
+                    for log_item in raw_logs:
+                        if isinstance(log_item, dict):
+                            normalize_event_id(log_item.get("eventID"))
                     profile: Dict[str, Any] = {}
                     for log_item in raw_logs:
                         if isinstance(log_item, dict):
@@ -4263,6 +4600,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         self._cached_request_id = None
+        self._idem_capture = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -4299,6 +4637,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:
         self._cached_request_id = None
+        self._idem_capture = None
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -4656,10 +4995,50 @@ def run_self_test() -> None:
             server.server_close()
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _normalize_sqlite_schema(conn: sqlite3.Connection) -> List[Tuple[str, str, str]]:
+    rows = conn.execute(
+        "SELECT type, name, COALESCE(sql, '') FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+    ).fetchall()
+    return [(str(r[0]), str(r[1]), " ".join(str(r[2]).split())) for r in rows]
+
+
+def _table_row_counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    tables = [
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+    ]
+    return {tbl: int(conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]) for tbl in tables}
+
+
+def _fk_violations(conn: sqlite3.Connection) -> List[Any]:
+    rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+    return [tuple(r) for r in rows]
+
+
 def run_backup_and_restore_drill(db_path: Path, snapshot_out: Optional[Path] = None) -> Dict[str, Any]:
-    """L5 安全体系：执行 SQLite 在线热快照 + 独立沙盒恢复演练 + PRAGMA integrity_check + 全表行数一致性核验。"""
+    """L5 安全体系：SQLite 在线热快照 + 独立沙盒恢复演练。
+
+    校验项：
+      - 快照文件与恢复副本的 SHA-256 完全一致；
+      - PRAGMA integrity_check 与 PRAGMA foreign_key_check 在快照和恢复副本上均通过；
+      - sqlite_master 归一化 schema（表/索引/触发器 DDL）在快照与恢复副本间一致；
+      - 每张表行数在快照与恢复副本间一致（与实时源库解耦，避免演练期间写入造成误报）。
+    """
     with tempfile.TemporaryDirectory() as drill_dir:
         snap_file = snapshot_out or (Path(drill_dir) / f"lingxi_snapshot_{int(time.time())}.sqlite3")
+        snap_file = Path(snap_file)
+        snap_file.parent.mkdir(parents=True, exist_ok=True)
         restored_file = Path(drill_dir) / "lingxi_restored_verify.sqlite3"
 
         src_conn = sqlite3.connect(str(db_path))
@@ -4668,33 +5047,64 @@ def run_backup_and_restore_drill(db_path: Path, snapshot_out: Optional[Path] = N
             src_conn.backup(snap_conn)
         finally:
             snap_conn.close()
+            src_conn.close()
 
-        # 从快照恢复到演练库并校验完整性
+        # Snapshot file is now closed; hash it before restoring.
+        snapshot_sha256 = _file_sha256(snap_file)
+
         snap_read = sqlite3.connect(str(snap_file))
         restore_conn = sqlite3.connect(str(restored_file))
         try:
             snap_read.backup(restore_conn)
-            integrity = restore_conn.execute("PRAGMA integrity_check").fetchone()[0]
-            tables = [
-                r[0]
-                for r in restore_conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
-            for tbl in tables:
-                c1 = src_conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                c2 = restore_conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                assert c1 == c2, f"Table {tbl} count mismatch after restore drill: {c1} != {c2}"
+        finally:
+            snap_read.close()
+            restore_conn.close()
+
+        # Restored copy is closed/flushed; hash must equal the snapshot hash.
+        restored_sha256 = _file_sha256(restored_file)
+
+        snap_check = sqlite3.connect(str(snap_file))
+        rest_check = sqlite3.connect(str(restored_file))
+        try:
+            snap_integrity_rows = [r[0] for r in snap_check.execute("PRAGMA integrity_check").fetchall()]
+            rest_integrity_rows = [r[0] for r in rest_check.execute("PRAGMA integrity_check").fetchall()]
+            integrity = "ok" if (snap_integrity_rows == ["ok"] and rest_integrity_rows == ["ok"]) else "; ".join(
+                [str(x) for x in (snap_integrity_rows + rest_integrity_rows)]
+            )
+            snap_fk = _fk_violations(snap_check)
+            rest_fk = _fk_violations(rest_check)
+            foreign_key_check: Any = "ok" if (not snap_fk and not rest_fk) else [list(x) for x in (snap_fk + rest_fk)]
+
+            snap_schema = _normalize_sqlite_schema(snap_check)
+            rest_schema = _normalize_sqlite_schema(rest_check)
+            schema_match = snap_schema == rest_schema
+
+            snap_counts = _table_row_counts(snap_check)
+            rest_counts = _table_row_counts(rest_check)
+            tables = sorted(rest_counts.keys())
+            counts_match = snap_counts == rest_counts
+            assert counts_match, f"Table row counts differ after restore drill: snapshot={snap_counts} restored={rest_counts}"
+            assert schema_match, "Normalized sqlite_master schema differs between snapshot and restored copy"
+            assert integrity == "ok", f"integrity_check failed: {integrity}"
+            assert foreign_key_check == "ok", f"foreign_key_check failed: {foreign_key_check}"
+            assert restored_sha256 == snapshot_sha256, "Restored copy SHA-256 differs from snapshot"
+
             return {
                 "status": "verified",
                 "integrityCheck": integrity,
+                "foreignKeyCheck": foreign_key_check,
+                "schemaMatch": schema_match,
+                "countsMatch": counts_match,
+                "tables": tables,
+                "tableCounts": rest_counts,
+                "snapshotSha256": snapshot_sha256,
+                "restoredSha256": restored_sha256,
                 "restoredTables": len(tables),
                 "snapshotPath": str(snap_file),
             }
         finally:
-            snap_read.close()
-            restore_conn.close()
-            src_conn.close()
+            snap_check.close()
+            rest_check.close()
 
 
 def main() -> None:

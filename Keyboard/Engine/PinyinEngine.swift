@@ -48,6 +48,7 @@ final class PinyinEngine {
         let openEnd: Bool
         let fuzzyMask: Int
         let learnThreshold: Int
+        let revision: UInt64
     }
 
     private struct CachedRow {
@@ -1228,7 +1229,7 @@ final class PinyinEngine {
             if cancellationCheck() { break }
             let n = tokens.count
             var full = (n <= maxPhraseLen)
-                ? lookup(tokens: tokens, start: 0, end: n, openEnd: true, isT9: isT9, settings: settings)
+                ? lookup(tokens: tokens, start: 0, end: n, openEnd: true, isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
                 : []
             // 关键防淹没机制：当输入本身是一个合法单音节（如 T9 `94`=yi/xi、`944`=zhi、`9826`=xuan）时，
             // 纯单键简拼切分（如 `[9,4]`、`[9,4,4]`）仅保留前 20 个超高频常用短语（如「一个」「这个」「喜欢」），
@@ -1322,7 +1323,7 @@ final class PinyinEngine {
             //   2) 紧跟最核心的 2~4 个前段词组（如「这里的」「这里」），方便分步组词；
             //   3) 立刻在首屏第 4~6 位放上首音节最高频单字（如「这」「我」），无需向右狂翻几十个词就能一键选单字！
             //   4) 随后展开完整首音节单字池（保底最高 140 字）与其余中间词组、前缀补全词。
-            let singleChars = lookup(tokens: bestSeg, start: 0, end: 1, openEnd: false, isT9: isT9, settings: settings)
+            let singleChars = lookup(tokens: bestSeg, start: 0, end: 1, openEnd: false, isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
                 .filter { $0.word.count == 1 }
             let guaranteedSingleQuota = min(singleChars.count, max(36, min(160, (limit * 3) / 5)))
 
@@ -1330,7 +1331,7 @@ final class PinyinEngine {
             var secondaryPrefixes: [PinyinCandidate] = []
             if prefixUpper >= 2 {
                 for k in stride(from: prefixUpper, through: 2, by: -1) {
-                    let prefixCands = lookup(tokens: bestSeg, start: 0, end: k, openEnd: false, isT9: isT9, settings: settings)
+                    let prefixCands = lookup(tokens: bestSeg, start: 0, end: k, openEnd: false, isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
                     // 最长前段与双字前段各提取 1~2 个精品词放在首屏单字之前，其余后置避免淹没单字
                     let frontCap = (k == 2) ? 2 : (k == prefixUpper ? 1 : 0)
                     let tierCap = (k >= 4) ? 3 : (k == 3 ? 4 : 6)
@@ -1396,7 +1397,7 @@ final class PinyinEngine {
             for c in extendedFull { appendUnique(c) }
             if prefixUpper >= 1 {
                 for k in stride(from: prefixUpper, through: 1, by: -1) {
-                    let prefixCands = lookup(tokens: bestSeg, start: 0, end: k, openEnd: false, isT9: isT9, settings: settings)
+                    let prefixCands = lookup(tokens: bestSeg, start: 0, end: k, openEnd: false, isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
                     for c in prefixCands { appendUnique(c) }
                     if output.count >= limit { break }
                 }
@@ -1458,7 +1459,7 @@ final class PinyinEngine {
                     timedOut = true
                     break
                 }
-                let spanCands = lookup(tokens: tokens, start: i, end: j, openEnd: (j == n && allowTailExt), isT9: isT9, settings: settings)
+                let spanCands = lookup(tokens: tokens, start: i, end: j, openEnd: (j == n && allowTailExt), isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
                 let choices: [(word: String, py: String, baseScore: Double)]
                 if !spanCands.isEmpty {
                     choices = spanCands.prefix(spanTopK).map { ($0.word, $0.py, $0.lp - Self.wordBoundaryPenalty) }
@@ -1606,7 +1607,8 @@ final class PinyinEngine {
         end: Int,
         openEnd: Bool,
         isT9: Bool,
-        settings: LingxiSettings
+        settings: LingxiSettings,
+        cancellationCheck: (() -> Bool)? = nil
     ) -> [PinyinCandidate] {
         let span = Array(tokens[start..<end])
         if span.contains(where: { $0.kind == .invalid }) {
@@ -1622,7 +1624,8 @@ final class PinyinEngine {
             locked: span.map(\.lockedSyllable),
             openEnd: openEnd,
             fuzzyMask: fuzzyMask,
-            learnThreshold: learnThreshold
+            learnThreshold: learnThreshold,
+            revision: userLexicon.cacheRevision
         )
 
         let cachedRows: [CachedRow]
@@ -1631,7 +1634,9 @@ final class PinyinEngine {
             if cacheOrder.last != key { cacheOrder.removeAll { $0 == key }; cacheOrder.append(key) }
             cachedRows = hit
         } else {
-            cachedRows = fetchRows(span: span, openEnd: openEnd, isT9: isT9, settings: settings)
+            let shouldCancel = cancellationCheck ?? { Task.isCancelled }
+            cachedRows = fetchRows(span: span, openEnd: openEnd, isT9: isT9, settings: settings, cancellationCheck: shouldCancel)
+            if shouldCancel() { return [] }
             storeInCache(key: key, rows: cachedRows)
         }
 
@@ -1649,8 +1654,8 @@ final class PinyinEngine {
     }
 
     private func storeInCache(key: CacheKey, rows: [CachedRow]) {
-        // 单次极端超大桶直接跳过缓存，防止单个九宫格桶瞬间占满内存预算
-        guard rows.count <= Self.maxTotalCachedRows / 2 else { return }
+        // 单次极端超大桶跳过缓存，防止单个九宫格桶瞬间占满内存预算；上限内的大桶（如 99 桶 7,689 行）按 LRU 整体缓存
+        guard rows.count <= Self.maxTotalCachedRows else { return }
         if let existing = cache.removeValue(forKey: key) {
             totalCachedRows = max(0, totalCachedRows - existing.count)
             cacheOrder.removeAll { $0 == key }
@@ -1671,7 +1676,8 @@ final class PinyinEngine {
         span: [PinyinToken],
         openEnd: Bool,
         isT9: Bool,
-        settings: LingxiSettings
+        settings: LingxiSettings,
+        cancellationCheck: () -> Bool = { false }
     ) -> [CachedRow] {
         let abbrs: [String]
         if isT9 {
@@ -1756,10 +1762,14 @@ final class PinyinEngine {
         let stmt = isT9 ? t9Stmt : abbrStmt
         if let stmt {
             for abbr in abbrs {
+                if cancellationCheck() { return [] }
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
                 abbr.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
+                var scannedRows = 0
                 while sqlite3_step(stmt) == SQLITE_ROW {
+                    scannedRows += 1
+                    if scannedRows & 127 == 0 && cancellationCheck() { sqlite3_reset(stmt); return [] }
                     guard let wPtr = sqlite3_column_text(stmt, 0),
                           let pPtr = sqlite3_column_text(stmt, 1) else { continue }
                     let word = String(cString: wPtr)

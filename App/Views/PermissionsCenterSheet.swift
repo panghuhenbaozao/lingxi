@@ -21,6 +21,42 @@ struct PermissionsCenterSheet: View {
         locationService.authorizationStatus == .authorizedWhenInUse || locationService.authorizationStatus == .authorizedAlways
     }
 
+    private var photoAccessState: PermissionAccessState {
+        switch photoStatus {
+        case .authorized: return .authorized
+        case .limited: return .limited
+        case .denied: return .denied
+        case .restricted: return .restricted
+        default: return .notDetermined
+        }
+    }
+
+    private var microphoneAccessState: PermissionAccessState {
+        switch micPermission {
+        case .granted: return .authorized
+        case .denied: return .denied
+        default: return .notDetermined
+        }
+    }
+
+    private var speechAccessState: PermissionAccessState {
+        switch speechStatus {
+        case .authorized: return .authorized
+        case .denied: return .denied
+        case .restricted: return .restricted
+        default: return .notDetermined
+        }
+    }
+
+    private var locationAccessState: PermissionAccessState {
+        switch locationService.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways: return .authorized
+        case .denied: return .denied
+        case .restricted: return .restricted
+        default: return .notDetermined
+        }
+    }
+
     private var fullAccessDescription: String {
         if let heartbeat = appState.keyboardHeartbeat {
             return heartbeat.hasFullAccess ? "最近一次键盘报告：已允许。更改系统设置后，请再打开键盘刷新。" : "最近一次键盘报告：未允许。基础离线输入仍可使用。"
@@ -83,20 +119,20 @@ struct PermissionsCenterSheet: View {
                 Section {
                     permissionRow(icon: "photo.on.rectangle", title: "照片",
                                   detail: "选择键盘背景或提供截图识别；有限访问时只能读取获准的图片。",
-                                  status: photoStatus == .authorized ? "已允许" : (photoStatus == .limited ? "部分照片" : "未允许"),
-                                  actionTitle: "设置") { requestPhotos() }
+                                  presentation: PermissionsCenterStatus.presentation(for: photoAccessState, serviceName: "照片"),
+                                  action: handlePhotoAction)
                     permissionRow(icon: "mic", title: "麦克风",
                                   detail: "在你主动使用语音功能时录音。",
-                                  status: micPermission == .granted ? "已允许" : "未允许",
-                                  actionTitle: "设置") { requestMicrophone() }
+                                  presentation: PermissionsCenterStatus.presentation(for: microphoneAccessState, serviceName: "麦克风"),
+                                  action: handleMicrophoneAction)
                     permissionRow(icon: "waveform", title: "语音识别",
                                   detail: "将语音转为文字。键盘内录制还受 iOS、签名和后台状态限制。",
-                                  status: speechStatus == .authorized ? "已允许" : "未允许",
-                                  actionTitle: "设置") { requestSpeech() }
+                                  presentation: PermissionsCenterStatus.presentation(for: speechAccessState, serviceName: "语音识别"),
+                                  action: handleSpeechAction)
                     permissionRow(icon: "location", title: "位置",
                                   detail: "为本机词库补充附近地名。关闭后仍可使用内置地名。",
-                                  status: locationGranted ? "已允许" : "未允许",
-                                  actionTitle: "设置") { requestLocation() }
+                                  presentation: PermissionsCenterStatus.presentation(for: locationAccessState, serviceName: "位置"),
+                                  action: handleLocationAction)
                 } header: {
                     Text("按功能开启")
                 } footer: {
@@ -117,22 +153,64 @@ struct PermissionsCenterSheet: View {
 
     private func permissionRow(icon: String, title: String, detail: String, status: String,
                                actionTitle: String, action: @escaping () -> Void) -> some View {
+        permissionRow(
+            icon: icon,
+            title: title,
+            detail: detail,
+            presentation: PermissionStatusPresentation(
+                statusText: status,
+                actionTitle: actionTitle,
+                canRequestInApp: true,
+                accessibilityStatus: "\(title)\(status)"
+            ),
+            action: action
+        )
+    }
+
+    private func permissionRow(icon: String, title: String, detail: String,
+                               presentation: PermissionStatusPresentation,
+                               action: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 LXIconTile(icon: icon)
                 Text(title).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 4)
-                Text(status).font(.caption).foregroundStyle(Color(Design.Palette.stone))
+                Text(presentation.statusText).font(.caption).foregroundStyle(Color(Design.Palette.stone))
             }
             Text(detail)
                 .font(.footnote)
                 .foregroundStyle(Color(Design.Palette.stone))
                 .fixedSize(horizontal: false, vertical: true)
-            Button(actionTitle, action: action)
+            Button(presentation.actionTitle, action: action)
                 .buttonStyle(LXCapsuleButtonStyle(prominent: false))
                 .disabled(requestingPermission != nil)
+                .accessibilityLabel("\(title)：\(presentation.actionTitle)")
+                .accessibilityHint(presentation.accessibilityStatus)
+                .accessibilityValue(presentation.statusText)
         }
         .padding(.vertical, 8)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func handlePhotoAction() {
+        guard PermissionsCenterStatus.shouldRequestInApp(for: photoAccessState) else {
+            if photoAccessState == .limited { toast = "当前为部分照片访问，请在系统设置中调整" }
+            openSystemSettings()
+            return
+        }
+        requestPhotos()
+    }
+
+    private func handleMicrophoneAction() {
+        if PermissionsCenterStatus.shouldRequestInApp(for: microphoneAccessState) { requestMicrophone() } else { openSystemSettings() }
+    }
+
+    private func handleSpeechAction() {
+        if PermissionsCenterStatus.shouldRequestInApp(for: speechAccessState) { requestSpeech() } else { openSystemSettings() }
+    }
+
+    private func handleLocationAction() {
+        if PermissionsCenterStatus.shouldRequestInApp(for: locationAccessState) { requestLocation() } else { openSystemSettings() }
     }
 
     private func refresh() {

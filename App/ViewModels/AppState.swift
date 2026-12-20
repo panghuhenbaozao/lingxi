@@ -992,6 +992,13 @@ final class AppState: ObservableObject {
         refreshAll()
     }
 
+    /// P1-9：删除纯本机离线档案（清理本机会话凭据并移除本机加密账号库记录，不发起网络请求）。
+    func deleteLocalAccountProfile() async {
+        let email = CloudBackendConfig.load().email
+        await CloudBackendClient.shared.deleteLocalAccountProfile(email: email.isEmpty ? nil : email)
+        refreshAll()
+    }
+
     @discardableResult
     func syncCloudNow() async throws -> SyncRunReport {
         var relayCfg = ClipboardRelayConfig.load()

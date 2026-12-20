@@ -31,11 +31,19 @@ Checks performed:
 4. xcresult: an `*.xcresult` bundle (or `.xcresult.zip`) exists and is non-empty.
 5. Commit binding: a manifest (e.g. release-evidence.json) or verify_ipa.json
    carrying `commit` must match the requested SHA (first 12+ hex chars).
+6. D1 recovery metadata (optional): if `d1-time-travel-bookmark.json` or
+   `d1-recovery.json` is present in the evidence directory, it must be
+   non-empty JSON/text containing only bookmark metadata (never a raw D1
+   export / SQL dump / user rows). `--require-d1-bookmark` makes its presence
+   mandatory (used by deploy-worker.yml after recording the Time Travel
+   bookmark, before migrations are applied).
 
 Usage:
     python Tools/check_release_evidence.py --dir evidence --commit abcdef123456
     python Tools/check_release_evidence.py --dir evidence --commit "$GITHUB_SHA" \
         --expect-version 5.3.0 --report-json release-evidence-check.json
+    python Tools/check_release_evidence.py --dir evidence --commit "$GITHUB_SHA" \
+        --require-d1-bookmark --no-ipa --no-xcresult
 
 Exit code 0 = all required evidence present and consistent, 1 = issues found.
 """
@@ -73,6 +81,94 @@ SKIP_PARTS = {".git", "node_modules", "__pycache__", ".venv", "DerivedData"}
 
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+D1_RECOVERY_FILENAMES = (
+    "d1-time-travel-bookmark.json",
+    "d1-recovery.json",
+)
+D1_RECOVERY_MAX_BYTES = 512 * 1024
+RAW_D1_DATA_PATTERNS = (
+    ("SQL INSERT statement", re.compile(r"\bINSERT\s+INTO\b", re.IGNORECASE)),
+    ("SQL CREATE TABLE statement", re.compile(r"\bCREATE\s+TABLE\b", re.IGNORECASE)),
+    ("SQL dump pragma", re.compile(r"\bPRAGMA\s+\w+\s*=", re.IGNORECASE)),
+    ("COPY ... FROM stdin block", re.compile(r"(?m)^COPY\s+\S+.*FROM\s+stdin", re.IGNORECASE)),
+)
+RAW_D1_JSON_KEYS = {
+    "content_text",
+    "contenttext",
+    "password_hash",
+    "refresh_token_hash",
+    "email",
+    "user_id",
+    "sql",
+    "export",
+}
+
+
+def _find_d1_recovery_files(directory: pathlib.Path) -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if any(part in SKIP_PARTS for part in relative.parts) or _inside_bundle(relative.parts):
+            continue
+        if path.is_file() and path.name.lower() in D1_RECOVERY_FILENAMES:
+            found.append(path)
+    return found
+
+
+def _d1_recovery_json_keys(data: object) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(data, dict):
+        for key, value in data.items():
+            keys.add(str(key).lower())
+            keys.update(_d1_recovery_json_keys(value))
+    elif isinstance(data, list):
+        for item in data:
+            keys.update(_d1_recovery_json_keys(item))
+    return keys
+
+
+def verify_d1_recovery_file(path: pathlib.Path, relative: str) -> tuple[list[str], bool]:
+    """Validate a D1 bookmark/recovery metadata file; return (issues, ok)."""
+    issues: list[str] = []
+    try:
+        size = path.stat().st_size
+        raw = path.read_bytes()
+    except OSError as error:
+        return [f"{relative}: cannot read ({error})"], False
+    if size <= 0 or not raw.strip():
+        return [f"{relative}: D1 bookmark evidence is empty"], False
+    if size > D1_RECOVERY_MAX_BYTES:
+        return [
+            f"{relative}: D1 bookmark evidence is {size} bytes (> {D1_RECOVERY_MAX_BYTES}); "
+            "raw D1 exports/user rows must not be stored in release evidence"
+        ], False
+    text = raw.decode("utf-8-sig", errors="replace")
+    data: object = None
+    is_json = False
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            data = json.loads(stripped)
+            is_json = True
+        except json.JSONDecodeError as error:
+            issues.append(f"{relative}: invalid JSON ({error})")
+    if is_json:
+        if not data:
+            issues.append(f"{relative}: D1 bookmark JSON is empty")
+        elif isinstance(data, dict) and str(data.get("status") or "").lower() in {"unavailable", "error", "failed"}:
+            issues.append(
+                f"{relative}: D1 bookmark evidence reports status={data.get('status')!r} (bookmark was not recorded)"
+            )
+        bad_keys = sorted(_d1_recovery_json_keys(data) & RAW_D1_JSON_KEYS)
+        if bad_keys:
+            issues.append(
+                f"{relative}: D1 bookmark evidence contains raw user-data/export key(s): {', '.join(bad_keys)}"
+            )
+    for label, pattern in RAW_D1_DATA_PATTERNS:
+        if pattern.search(text):
+            issues.append(f"{relative}: D1 bookmark evidence contains {label} (raw D1 export not allowed)")
+    return issues, not issues
 
 
 def normalize_commit(value: object) -> str:
@@ -316,6 +412,7 @@ def evaluate(
     require_ipa: bool = True,
     require_xcresult: bool = True,
     required_urls: tuple[str, ...] = PRODUCTION_URLS,
+    require_d1_bookmark: bool = False,
 ) -> tuple[list[str], dict]:
     directory = pathlib.Path(directory)
     issues: list[str] = []
@@ -325,6 +422,8 @@ def evaluate(
         "manifests": [],
         "hash_files": [],
         "xcresults": [],
+        "d1_recovery": [],
+        "d1_bookmark": False,
     }
     if not directory.is_dir():
         return [f"evidence directory not found: {directory}"], summary
@@ -491,6 +590,25 @@ def evaluate(
             if require_xcresult and xcresult_ref is False:
                 issues.append(f"{path.relative_to(directory).as_posix()}: manifest records xcresult=false")
 
+    # 6. Optional D1 recovery/bookmark metadata (never required unless --require-d1-bookmark)
+    d1_files = _find_d1_recovery_files(directory)
+    d1_valid = 0
+    for d1_path in d1_files:
+        relative = d1_path.relative_to(directory).as_posix()
+        summary["d1_recovery"].append(relative)
+        file_issues, ok = verify_d1_recovery_file(d1_path, relative)
+        issues.extend(file_issues)
+        if ok:
+            d1_valid += 1
+    summary["d1_bookmark"] = d1_valid > 0
+    if require_d1_bookmark:
+        if not d1_files:
+            issues.append(
+                "missing D1 Time Travel bookmark evidence (d1-time-travel-bookmark.json / d1-recovery.json)"
+            )
+        elif d1_valid == 0:
+            issues.append("D1 Time Travel bookmark evidence invalid (see issues above)")
+
     return issues, summary
 
 
@@ -520,6 +638,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-probe", action="store_true", help="do not require probe report evidence")
     parser.add_argument("--no-ipa", action="store_true", help="do not require verify_ipa/hash evidence")
     parser.add_argument("--no-xcresult", action="store_true", help="do not require xcresult evidence")
+    parser.add_argument(
+        "--require-d1-bookmark",
+        action="store_true",
+        help="require a non-empty D1 Time Travel bookmark evidence file "
+        "(d1-time-travel-bookmark.json or d1-recovery.json) without raw user data",
+    )
     parser.add_argument("--report-json", default="", help="write structured check result JSON to this path")
     parser.add_argument("--json", action="store_true", help="print structured check result JSON to stdout")
     args = parser.parse_args(argv)
@@ -540,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
             require_ipa=not args.no_ipa,
             require_xcresult=not args.no_xcresult,
             required_urls=required_urls,
+            require_d1_bookmark=args.require_d1_bookmark,
         )
 
     result = build_result(pathlib.Path(args.dir), commit, issues, summary)

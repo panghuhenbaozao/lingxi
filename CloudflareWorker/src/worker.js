@@ -86,7 +86,169 @@ const ctEqualSecret = (a, b) => {
   return d === 0;
 };
 const sha256 = async (t) => toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(t))));
+const hmacSha256Hex = async (data, secret) => {
+  const k = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return toHex(new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(data))));
+};
 const nowSec = () => Math.floor(Date.now() / 1000);
+
+// P1-5: idempotency keys for authenticated mutating POST routes.
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const IDEMPOTENCY_TTL_SEC = 24 * 3600;
+const IDEMPOTENT_POST_ROUTES = new Set([
+  "/api/v1/analytics/typing-events",
+  "/api/v1/analytics/api-usage",
+  "/api/v1/analytics/lexicon-habits",
+  "/api/v1/compliance/consent",
+  "/api/v1/auth/api-key/rotate",
+  "/api/v1/auth/password/change"
+]);
+const EVENT_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const ANALYTICS_CLIENT_TS_WINDOW_SEC = 7 * 86400;
+const B2B_AUDIT_RETENTION_SEC = 180 * 86400;
+const L3_REPLAY_WINDOW_SEC = 300;
+const L3_SEEN_NONCES = new Map();
+
+const clampAnalyticsTimestamp = (raw, now) => {
+  if (raw === undefined || raw === null || raw === "") return now;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return now;
+  const v = Math.trunc(n);
+  const lo = now - ANALYTICS_CLIENT_TS_WINDOW_SEC;
+  if (v < lo) return lo;
+  if (v > now) return now;
+  return v;
+};
+
+const normalizeEventId = (raw) => {
+  if (raw === undefined || raw === null || raw === "") return { ok: true, value: null };
+  if (typeof raw !== "string" || !EVENT_ID_RE.test(raw)) return { ok: false, value: null };
+  return { ok: true, value: raw };
+};
+
+async function ensureIdempotencyTable(env) {
+  try {
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS idempotency_keys (user_id TEXT NOT NULL, idem_key TEXT NOT NULL, endpoint TEXT NOT NULL, request_hash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, idem_key))"
+    ).run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created ON idempotency_keys(created_at)").run();
+  } catch {
+    // Migration 0006 covers production; test stubs may not implement DDL.
+  }
+}
+
+async function purgeExpiredIdempotencyKeys(env, now) {
+  try {
+    await env.DB.prepare("DELETE FROM idempotency_keys WHERE created_at < ?")
+      .bind(now - IDEMPOTENCY_TTL_SEC)
+      .run();
+  } catch {
+    // Migration 0006 may not be applied yet (or a test stub lacks the table).
+  }
+}
+
+async function purgeExpiredB2bAuditLogs(env, now) {
+  try {
+    await env.DB.prepare("DELETE FROM b2b_audit_logs WHERE created_at < ?")
+      .bind(now - B2B_AUDIT_RETENTION_SEC)
+      .run();
+  } catch {
+    // Keep cleanup best-effort so it cannot block other scheduled purges.
+  }
+}
+
+function checkAndRecordL3Nonce(nonce, ts) {
+  const now = nowSec();
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > L3_REPLAY_WINDOW_SEC) return false;
+  for (const [k, exp] of L3_SEEN_NONCES) {
+    if (exp < now) L3_SEEN_NONCES.delete(k);
+  }
+  if (L3_SEEN_NONCES.has(nonce)) return false;
+  L3_SEEN_NONCES.set(nonce, now + L3_REPLAY_WINDOW_SEC);
+  return true;
+}
+
+async function readRequestBodyLimited(request, maxBytes) {
+  const clHeader = request.headers.get("Content-Length");
+  if (clHeader !== null) {
+    const declaredLen = Number(clHeader);
+    if (!Number.isFinite(declaredLen) || declaredLen > maxBytes) {
+      throw { status: 413, code: "PAYLOAD_TOO_LARGE", message: "请求体超过大小限制" };
+    }
+  }
+  if (!request.body) return "";
+  const t = await request.clone().text();
+  if (enc.encode(t).length > maxBytes) {
+    throw { status: 413, code: "PAYLOAD_TOO_LARGE", message: "请求体超过大小限制" };
+  }
+  return t;
+}
+
+async function consumeBodyTextLimited(request, maxBytes) {
+  const clHeader = request.headers.get("Content-Length");
+  if (clHeader !== null) {
+    const declaredLen = Number(clHeader);
+    if (!Number.isFinite(declaredLen) || declaredLen > maxBytes) {
+      throw { status: 413, code: "PAYLOAD_TOO_LARGE", message: "请求体超过大小限制" };
+    }
+  }
+  const t = await request.text();
+  if (enc.encode(t).length > maxBytes) {
+    throw { status: 413, code: "PAYLOAD_TOO_LARGE", message: "请求体超过大小限制" };
+  }
+  return t;
+}
+
+// P1-10: optional L3 HMAC transport signature parity with the Python reference server.
+// Format: hex(HMAC-SHA256(signingKey, rawBody || "|" || ts || "|" || nonce)).
+// Signing key is X-API-Key (or Bearer lx_live_ token) or env LINGXI_L3_SIGNING_SECRET.
+async function verifyL3RequestIfPresent(request, method, env) {
+  if (method !== "POST") return null;
+  const tsHdr = request.headers.get("X-Lingxi-Timestamp");
+  const nonceHdr = request.headers.get("X-Lingxi-Nonce");
+  const sigHdr = request.headers.get("X-Lingxi-Signature");
+  if (!tsHdr && !nonceHdr && !sigHdr) return null;
+  const reject = () => eres(401, "INVALID_SIGNATURE_OR_REPLAY", "L3 签名校验失败或命中 5 分钟防重放拦截");
+  if (!tsHdr || !nonceHdr || !sigHdr) return reject();
+  const tsTrim = tsHdr.trim();
+  if (!/^[+-]?\d+$/.test(tsTrim)) return reject();
+  const ts = parseInt(tsTrim, 10);
+  if (!Number.isSafeInteger(ts)) return reject();
+  let signingSecret = (request.headers.get("X-API-Key") || "").trim();
+  if (!signingSecret) {
+    const ah = request.headers.get("Authorization") || "";
+    if (ah.startsWith("Bearer ")) {
+      const token = ah.slice(7).trim();
+      if (token.startsWith("lx_live_")) signingSecret = token;
+    }
+  }
+  if (!signingSecret) signingSecret = String(env?.LINGXI_L3_SIGNING_SECRET || env?.L3_SIGNING_SECRET || "").trim();
+  if (!signingSecret) return reject();
+  if (!checkAndRecordL3Nonce(nonceHdr, ts)) return reject();
+  const maxBytes = new URL(request.url).pathname.startsWith("/api/v1/auth/") ? MAX_AUTH_BODY_BYTES : MAX_BODY_BYTES;
+  const rawBody = await readRequestBodyLimited(request, maxBytes);
+  const expected = await hmacSha256Hex(`${rawBody}|${ts}|${nonceHdr}`, signingSecret);
+  if (!ctEqualSecret(expected, sigHdr.trim())) return reject();
+  return null;
+}
+
+function applyCorsPolicy(request, env, response) {
+  const raw = String(env?.CORS_ORIGIN || "").trim();
+  if (!raw) return response;
+  const allow = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  const origin = (request.headers.get("Origin") || "").trim();
+  const headers = new Headers(response.headers);
+  headers.delete("Access-Control-Allow-Origin");
+  if (origin && allow.includes(origin)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Vary", "Origin");
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
 const randB64u = (n) => {
   const a = new Uint8Array(n);
   crypto.getRandomValues(a);
@@ -308,7 +470,7 @@ async function verifyPw(pw, stored) {
     k,
     256
   );
-  return eqSafe(toHex(new Uint8Array(bits)), parts[3]);
+  return ctEqualSecret(toHex(new Uint8Array(bits)), parts[3]);
 }
 
 async function hmacSign(data, secret) {
@@ -327,7 +489,7 @@ async function verifyToken(token, secret) {
   if (!token || !token.startsWith("lxt.")) return null;
   const p = token.split(".");
   if (p.length !== 3) return null;
-  if (!eqSafe(p[2], await hmacSign(p[1], secret))) return null;
+  if (!ctEqualSecret(p[2], await hmacSign(p[1], secret))) return null;
   try {
     const o = JSON.parse(dec.decode(b64uDec(p[1])));
     return o.sub && (!o.exp || o.exp >= nowSec()) ? o : null;
@@ -339,7 +501,7 @@ async function verifyToken(token, secret) {
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret"
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret, Idempotency-Key"
 };
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_AUTH_BODY_BYTES = 256 * 1024;
@@ -761,7 +923,7 @@ async function verifyAppleIdentityToken(env, rawToken, claimedUser = "", rawNonc
     throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken 缺少用户主体 sub" };
   }
   const claimed = String(claimedUser || "").trim();
-  if (claimed && !eqSafe(claimed, sub)) {
+  if (claimed && !ctEqualSecret(claimed, sub)) {
     throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple 用户标识与签名令牌主体不匹配" };
   }
   const allowedAuds = allowedAudRaw.split(",").map((s) => s.trim()).filter(Boolean);
@@ -771,7 +933,7 @@ async function verifyAppleIdentityToken(env, rawToken, claimedUser = "", rawNonc
   }
   const expectedNonceHash = await sha256(nonceRaw);
   const claimedNonce = typeof payload.nonce === "string" ? payload.nonce.trim().toLowerCase() : "";
-  if (!claimedNonce || !eqSafe(expectedNonceHash, claimedNonce)) {
+  if (!claimedNonce || !ctEqualSecret(expectedNonceHash, claimedNonce)) {
     throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "Apple identityToken nonce 校验失败" };
   }
   let keys = await fetchAppleJwks(env, false);
@@ -1035,14 +1197,17 @@ export default {
   async fetch(request, env) {
     const requestId = resolveRequestId(request);
     const resp = await handleRequest(request, env, requestId);
-    return withSecurityHeaders(resp, requestId);
+    return applyCorsPolicy(request, env, withSecurityHeaders(resp, requestId));
   },
-  // 定时清理过期的 relay 密文行与过期限流窗口（即使长期没有新的 POST/GET 也会物理删除）
+  // 定时清理过期的 relay 密文行、过期限流窗口、过期幂等键与超过 180 天的 B2B 审计日志
+  // （即使长期没有新的 POST/GET 也会物理删除）
   async scheduled(event, env, ctx) {
     const now = nowSec();
     const run = (async () => {
       await purgeExpiredRelayRows(env, now);
       await purgeExpiredRateLimitWindows(env, now);
+      await purgeExpiredIdempotencyKeys(env, now);
+      await purgeExpiredB2bAuditLogs(env, now);
     })();
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
     else await run;
@@ -1056,6 +1221,74 @@ async function handleRequest(request, env, requestId) {
     const m = request.method;
     const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
 
+    try {
+      // P1-10: optional L3 HMAC transport signature (only read body when L3 headers are present).
+      const l3Err = await verifyL3RequestIfPresent(request, m, env);
+      if (l3Err) return l3Err;
+
+      // P1-5: idempotency for authenticated mutating POST routes. When Idempotency-Key is absent
+      // the request is handled exactly as before (no body buffering, no table access).
+      if (m === "POST" && IDEMPOTENT_POST_ROUTES.has(path)) {
+        const idemRaw = request.headers.get("Idempotency-Key");
+        if (idemRaw !== null) {
+          const idemKey = idemRaw.trim();
+          if (!IDEMPOTENCY_KEY_RE.test(idemKey)) {
+            return eres(400, "BAD_REQUEST", "Idempotency-Key 必须为 16-64 位字母/数字/下划线/连字符");
+          }
+          const auth = await resolveAuth(request, env);
+          if (!auth) return eres(401, "UNAUTHORIZED", "请先登录");
+          const maxBytes = path.startsWith("/api/v1/auth/") ? MAX_AUTH_BODY_BYTES : MAX_BODY_BYTES;
+          const rawBody = await consumeBodyTextLimited(request, maxBytes);
+          const requestHash = await sha256(rawBody);
+          await ensureIdempotencyTable(env);
+          await purgeExpiredIdempotencyKeys(env, nowSec());
+          const existing = await env.DB.prepare(
+            "SELECT endpoint, request_hash, status, body FROM idempotency_keys WHERE user_id = ? AND idem_key = ?"
+          ).bind(auth.user.id, idemKey).first();
+          if (existing) {
+            if (existing.endpoint !== path || existing.request_hash !== requestHash) {
+              return eres(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key 已用于不同的请求内容或接口");
+            }
+            return new Response(existing.body, {
+              status: Number(existing.status) || 200,
+              headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...CORS }
+            });
+          }
+          const replayHeaders = new Headers(request.headers);
+          replayHeaders.delete("content-length");
+          const replayReq = new Request(request.url, {
+            method: request.method,
+            headers: replayHeaders,
+            body: rawBody
+          });
+          const inner = await dispatchRequest(replayReq, env, requestId);
+          const respText = await inner.clone().text();
+          // Only persist successful (2xx) responses: 4xx/429 must not poison the key for 24h.
+          if (inner.status >= 200 && inner.status < 300) {
+            try {
+              await env.DB.prepare(
+                "INSERT OR IGNORE INTO idempotency_keys (user_id, idem_key, endpoint, request_hash, status, body, created_at) VALUES (?,?,?,?,?,?,?)"
+              ).bind(auth.user.id, idemKey, path, requestHash, inner.status, respText, nowSec()).run();
+            } catch {
+              // Best-effort: response must still be returned even if the test stub cannot persist.
+            }
+          }
+          return inner;
+        }
+      }
+
+      return await dispatchRequest(request, env, requestId);
+    } catch (err) {
+      if (err && err.status && err.code) return eres(err.status, err.code, err.message);
+      return eres(500, "INTERNAL_ERROR", "服务端内部错误，请稍后重试", { requestId });
+    }
+}
+
+async function dispatchRequest(request, env, requestId) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const m = request.method;
+    const ip = request.headers.get("CF-Connecting-IP") || "0.0.0.0";
     try {
       // 1. Dashboard & Health
       if (m === "GET" && (path === "/" || path === "/dashboard")) {
@@ -1283,7 +1516,7 @@ async function handleRequest(request, env, requestId) {
         }
         if (authData.length < 37) return eres(401, "INVALID_WEBAUTHN_ASSERTION", "authenticatorData 长度不足");
         const expectedRpIdHash = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(rpId))));
-        if (!eqSafe(toHex(authData.slice(0, 32)), expectedRpIdHash)) {
+        if (!ctEqualSecret(toHex(authData.slice(0, 32)), expectedRpIdHash)) {
           return eres(401, "INVALID_WEBAUTHN_ASSERTION", "WebAuthn rpIdHash 校验失败");
         }
         const flags = authData[32];
@@ -1360,7 +1593,7 @@ async function handleRequest(request, env, requestId) {
         }
         const expectedRpIdHash = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(rpId))));
         const actualRpIdHash = toHex(authData.slice(0, 32));
-        if (!eqSafe(actualRpIdHash, expectedRpIdHash)) {
+        if (!ctEqualSecret(actualRpIdHash, expectedRpIdHash)) {
           return eres(401, "INVALID_WEBAUTHN_ASSERTION", "WebAuthn rpIdHash 校验失败");
         }
         const flags = authData[32];
@@ -1731,9 +1964,18 @@ async function handleRequest(request, env, requestId) {
           return eres(400, "BATCH_TOO_LARGE", `单次上报事件不能超过 ${MAX_TYPING_EVENTS_BATCH} 条`);
         }
         const now = nowSec();
+        // Validate the whole batch before any insert so an invalid eventID never partially applies.
+        const preparedEvents = [];
         for (const e of evs) {
-          await env.DB.prepare("INSERT INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,delete_count,undo_learn_count,glide_words,typo_corrected_count,ai_invocations,translate_chars,scheme_id,layout_id,active_hour,confusion_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(a.user.id, String(e.deviceID || a.deviceId), Number(e.startedAt || now), Math.max(1, Number(e.durationSeconds || 1)), Number(e.committedChars || 0), Number(e.committedWords || 0), Number(e.deleteCount || 0), Number(e.undoLearnCount || 0), Number(e.glideWords || 0), Number(e.typoCorrectedCount || 0), Number(e.aiInvocations || 0), Number(e.translateChars || 0), String(e.schemeID || "quanpin"), String(e.layoutID || "qwerty26"), Number(e.activeHour ?? 12), JSON.stringify(e.confusionCounts || {}), now).run();
+          if (!e || typeof e !== "object") continue;
+          const evId = normalizeEventId(e.eventID);
+          if (!evId.ok) return eres(400, "BAD_REQUEST", "eventID 必须为 1-64 位字母/数字/._:- 字符串");
+          preparedEvents.push({ e, evId: evId.value });
+        }
+        for (const { e, evId } of preparedEvents) {
+          const startedAt = clampAnalyticsTimestamp(e.startedAt, now);
+          await env.DB.prepare("INSERT OR IGNORE INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,delete_count,undo_learn_count,glide_words,typo_corrected_count,ai_invocations,translate_chars,scheme_id,layout_id,active_hour,confusion_json,created_at,event_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(a.user.id, String(e.deviceID || a.deviceId), startedAt, Math.max(1, Number(e.durationSeconds || 1)), Number(e.committedChars || 0), Number(e.committedWords || 0), Number(e.deleteCount || 0), Number(e.undoLearnCount || 0), Number(e.glideWords || 0), Number(e.typoCorrectedCount || 0), Number(e.aiInvocations || 0), Number(e.translateChars || 0), String(e.schemeID || "quanpin"), String(e.layoutID || "qwerty26"), Number(e.activeHour ?? 12), JSON.stringify(e.confusionCounts || {}), now, evId).run();
         }
         return jres({ ok: true, ingested: evs.length, profile: await recomputeProfile(env, a.user.id) });
       }
@@ -1749,10 +1991,17 @@ async function handleRequest(request, env, requestId) {
         if (logs.length > MAX_API_USAGE_BATCH) {
           return eres(400, "BATCH_TOO_LARGE", `单次 API 用量上报不能超过 ${MAX_API_USAGE_BATCH} 条`);
         }
+        const preparedLogs = [];
         for (const l of logs) {
           if (!l || !l.feature) continue;
-          await env.DB.prepare("INSERT INTO ai_api_usage_logs (user_id,feature,provider,target_lang,formal_tone,input_chars,output_chars,latency_ms,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
-            .bind(a.user.id, String(l.feature), String(l.provider || "gemini"), String(l.targetLang || "英文"), l.formalTone ? 1 : 0, Number(l.inputChars || 0), Number(l.outputChars || 0), Number(l.latencyMs || 0), Number(l.createdAt || now)).run();
+          const evId = normalizeEventId(l.eventID);
+          if (!evId.ok) return eres(400, "BAD_REQUEST", "eventID 必须为 1-64 位字母/数字/._:- 字符串");
+          preparedLogs.push({ l, evId: evId.value });
+        }
+        for (const { l, evId } of preparedLogs) {
+          const createdAt = clampAnalyticsTimestamp(l.createdAt, now);
+          await env.DB.prepare("INSERT OR IGNORE INTO ai_api_usage_logs (user_id,feature,provider,target_lang,formal_tone,input_chars,output_chars,latency_ms,created_at,event_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            .bind(a.user.id, String(l.feature), String(l.provider || "gemini"), String(l.targetLang || "英文"), l.formalTone ? 1 : 0, Number(l.inputChars || 0), Number(l.outputChars || 0), Number(l.latencyMs || 0), createdAt, evId).run();
         }
         return jres({ ok: true, profile: await recomputeProfile(env, a.user.id) });
       }
@@ -1927,35 +2176,42 @@ async function handleRequest(request, env, requestId) {
       if (m === "GET" && path === "/api/v1/compliance/export") {
         const a = await resolveAuth(request, env);
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
-        const [recs, devs, consents, prof] = await Promise.all([
+        const [recs, devs, consents, prof, usage] = await Promise.all([
           env.DB.prepare("SELECT namespace, record_key AS key, ciphertext_b64 AS ciphertextB64, lamport_ts AS lamportTS, device_id AS deviceID, tombstone, schema_version AS schemaVersion, updated_at AS updatedAt FROM sync_records WHERE user_id=?").bind(a.user.id).all(),
           env.DB.prepare("SELECT id, name, platform, app_ver AS appVer, last_seen AS lastSeen FROM devices WHERE user_id=?").bind(a.user.id).all(),
-          env.DB.prepare("SELECT id, scope, granted, at, policy_version AS policyVersion FROM consent_records WHERE user_id=? ORDER BY at DESC").bind(a.user.id).all(),
-          recomputeProfile(env, a.user.id)
+          env.DB.prepare("SELECT id, scope, granted, at, ip, policy_version AS policyVersion FROM consent_records WHERE user_id=? ORDER BY at DESC").bind(a.user.id).all(),
+          recomputeProfile(env, a.user.id),
+          env.DB.prepare("SELECT id, feature, provider, target_lang AS targetLang, formal_tone AS formalTone, input_chars AS inputChars, output_chars AS outputChars, latency_ms AS latencyMs, created_at AS createdAt FROM ai_api_usage_logs WHERE user_id=? ORDER BY created_at DESC LIMIT 1000").bind(a.user.id).all()
         ]);
+        const syncRecords = (recs.results || []).map((r) => ({
+          namespace: r.namespace,
+          key: r.key,
+          record_key: r.key,
+          ciphertext: r.ciphertextB64 || "",
+          ciphertextB64: r.ciphertextB64 || "",
+          lamportTS: r.lamportTS,
+          deviceID: r.deviceID,
+          tombstone: Boolean(r.tombstone),
+          schemaVersion: r.schemaVersion || 1,
+          updatedAt: r.updatedAt
+        }));
+        const account = { userID: a.user.id, email: a.user.email || "", username: a.user.username || "" };
         return jres({
           format: "LINGXI-GDPR-PORTABLE-EXPORT",
           exportedAt: nowSec(),
           // 与 Python 自托管端 `export_portable_user_data` 对齐的核心字段，
           // 保证「导出我的全部数据」在两个后端下结构一致（App 与契约测试只依赖这些键）。
-          account: { userID: a.user.id, email: a.user.email || "", username: a.user.username || "" },
-          syncVaultCiphertext: (recs.results || []).map((r) => ({
-            namespace: r.namespace,
-            key: r.key,
-            ciphertextB64: r.ciphertextB64 || "",
-            lamportTS: r.lamportTS,
-            deviceID: r.deviceID,
-            tombstone: r.tombstone,
-            schemaVersion: r.schemaVersion || 1,
-            updatedAt: r.updatedAt
-          })),
+          account,
+          syncVaultCiphertext: syncRecords,
           typingHabitAggregate: prof,
-          // Worker 端额外提供的设备列表与原始同步记录元数据（Python 端无对应结构，保留为超集）
-          user: { userID: a.user.id, email: a.user.email || "", username: a.user.username || "" },
+          // Worker 端额外提供的设备列表、原始同步记录元数据与 AI 用量日志（Python 端同名字段子集）
+          user: account,
           devices: devs.results || [],
-          syncRecordMetadata: recs.results || [],
+          syncRecordMetadata: syncRecords,
           consentAuditTrail: consents.results || [],
-          typingProfile: prof
+          aiUsageLogs: usage.results || [],
+          typingProfile: prof,
+          habitProfile: prof
         });
       }
 
@@ -1973,13 +2229,21 @@ async function handleRequest(request, env, requestId) {
         if (!a) return eres(401, "UNAUTHORIZED", "请先登录");
         const u = a.user.id;
         await ensurePasskeyTables(env);
-        for (const t of ["auth_sessions", "auth_codes", "passkey_credentials", "sync_records", "sync_state", "typing_habit_events", "ai_api_usage_logs", "user_typing_profiles", "consent_records", "devices"]) {
-          await env.DB.prepare("DELETE FROM " + t + " WHERE user_id=?").bind(u).run();
+        await ensureIdempotencyTable(env);
+        // P1-9: atomic batch delete across all user-owned tables; double delete -> 401 (user gone).
+        const stmts = [];
+        for (const t of ["auth_sessions", "auth_codes", "passkey_credentials", "sync_records", "sync_state", "typing_habit_events", "ai_api_usage_logs", "user_typing_profiles", "consent_records", "devices", "idempotency_keys"]) {
+          stmts.push(env.DB.prepare("DELETE FROM " + t + " WHERE user_id=?").bind(u));
         }
         for (const bucket of ["analytics:typing-events", "analytics:api-usage", "analytics:lexicon-habits"]) {
-          await env.DB.prepare("DELETE FROM rate_limit_windows WHERE bucket=?").bind(`${bucket}:${u}`).run();
+          stmts.push(env.DB.prepare("DELETE FROM rate_limit_windows WHERE bucket=?").bind(`${bucket}:${u}`));
         }
-        await env.DB.prepare("DELETE FROM users WHERE id=?").bind(u).run();
+        stmts.push(env.DB.prepare("DELETE FROM users WHERE id=?").bind(u));
+        if (typeof env.DB.batch === "function") {
+          await env.DB.batch(stmts);
+        } else {
+          for (const s of stmts) await s.run();
+        }
         return jres({ ok: true, deletedUserID: u });
       }
 
@@ -2031,7 +2295,7 @@ async function handleRequest(request, env, requestId) {
           return dbRateLimitResponse(rl.retryAfter, "B 端接口调用过于频繁，请稍后再试");
         }
 
-        await env.DB.prepare("DELETE FROM b2b_audit_logs WHERE created_at < ?").bind(now - 180 * 86400).run();
+        // P1-10: retention pruning moved to scheduled()/startup cleanup so aggregate is read-only wrt audit rows.
         await env.DB.prepare("UPDATE api_clients SET call_count=call_count+1, billable_units=billable_units+1 WHERE id=?").bind(cli.id).run();
         await env.DB.prepare(
           "INSERT INTO b2b_audit_logs (client_id,org,endpoint,target_user_id,scope_used,ip,status_code,created_at) VALUES (?,?,'/api/v1/b2b/aggregate-profiles','opted_in_cohort',?,?,200,?)"
@@ -2056,12 +2320,16 @@ async function handleRequest(request, env, requestId) {
         const denied = await requireAdmin(request, env, "注入演示数据");
         if (denied) return denied;
         const now = nowSec();
+        // P1-10: random per-call password returned once (never a fixed demo credential).
+        const demoPassword = `lx-demo-${randB64u(18)}`;
         let d = await env.DB.prepare("SELECT * FROM users WHERE email='demo@lingxi.ime'").first();
         if (!d) {
           const uid = crypto.randomUUID(), rk = `lx_live_${randHex(16)}`;
           await env.DB.prepare("INSERT INTO users (id,email,username,password_hash,api_key_hash,api_key_prefix,e2ee_salt,analytics_opt_in,opt_in_at,created_at,updated_at,last_login_at) VALUES (?,'demo@lingxi.ime','灵犀体验官',?,?,?,?,1,?,?,?,?)")
-            .bind(uid, await hashPw("lingxi2026"), await sha256(rk), rk.slice(0, 14) + "...", randHex(32), now, now, now, now).run();
+            .bind(uid, await hashPw(demoPassword), await sha256(rk), rk.slice(0, 14) + "...", randHex(32), now, now, now, now).run();
           d = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(uid).first();
+        } else {
+          await env.DB.prepare("UPDATE users SET password_hash=?, updated_at=? WHERE id=?").bind(await hashPw(demoPassword), now, d.id).run();
         }
         await env.DB.prepare("INSERT INTO devices (id,user_id,name,platform,app_ver,last_seen) VALUES ('iphone-16-pro',?,'iPhone 16 Pro','iOS',?,?) ON CONFLICT(user_id,id) DO UPDATE SET last_seen=excluded.last_seen").bind(d.id, VERSION, now).run();
         const nsSeed = [["lexicon", "user_lexicon", 12], ["settings", "lingxi_settings.json", 8], ["theme", "lingxi_theme.json", 5], ["phrases", "custom_words.json", 4]];
@@ -2081,7 +2349,7 @@ async function handleRequest(request, env, requestId) {
         await recomputeProfile(env, d.id);
         await env.DB.prepare("UPDATE user_typing_profiles SET domain_affinity_json=? WHERE user_id=?").bind(JSON.stringify({ primaryDomain: "科技与研发", domainScores: { "科技与研发": 42, "商务与职场": 26, "日常与社交": 18, "学术与创作": 9 }, analyzedWordCount: 95, avgLexiconWordLength: 2.8, preferredTone: "清晰干练", topTerms: ["大模型", "Cloudflare", "SwiftUI", "端到端加密"] }), d.id).run();
         await recomputeProfile(env, d.id);
-        return jres({ ok: true });
+        return jres({ ok: true, seeded: true, userID: d.id, demoPassword });
       }
 
       return eres(404, "NOT_FOUND", `未找到接口: ${m} ${path}`);

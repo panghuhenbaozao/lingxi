@@ -53,7 +53,7 @@ cd CloudflareWorker
 # 首次需要：npm i -D wrangler && npx wrangler login
 # 如使用 pnpm/yarn，命令等价，确保 wrangler 版本支持 D1 migrations。
 
-# 1) 应用 D1 迁移（仓库内 migrations/0001_initial_schema.sql、0002_relay_e2ee.sql、0003_auth_hardening.sql、0004_sync_and_rate_limits.sql，幂等；0002 已改为仅新增 v2 表，不再在部署前删除旧表）
+# 1) 应用 D1 迁移（仓库内 migrations/0001_initial_schema.sql、0002_relay_e2ee.sql、0003_auth_hardening.sql、0004_sync_and_rate_limits.sql、0006_idempotency_and_event_ids.sql，幂等；0002 已改为仅新增 v2 表，不再在部署前删除旧表）
 npx wrangler d1 migrations apply lingxi-cloud-db --remote
 
 # 2) 设置服务端必需密钥/变量（只在 Cloudflare 保存，不写入仓库）
@@ -65,6 +65,10 @@ npx wrangler secret put ADMIN_TOKEN
 npx wrangler secret put JWT_SECRET
 npx wrangler secret put APPLE_CLIENT_ID
 # 若通过 GitHub Actions 发布：配置 Secrets `APPLE_CLIENT_ID_PROD` 与 staging Environment Variable `APPLE_CLIENT_ID`
+# 可选：`CORS_ORIGIN`（逗号分隔的允许来源白名单）。未配置时保持原 `Access-Control-Allow-Origin: *`；
+#      配置后仅对白名单 Origin 回显该来源并设置 `Vary: Origin`，其他 Origin 不再获得 CORS 许可。
+# 可选：`LINGXI_L3_SIGNING_SECRET`（或 `L3_SIGNING_SECRET`）：未配置时 L3 签名以 `X-API-Key` 或 `Bearer lx_live_…` 为密钥；
+#      配置后优先用于校验 `X-Lingxi-Timestamp/Nonce/Signature`（5 分钟窗 + nonce 防重放）。
 
 # 3) 部署 Worker
 npx wrangler versions upload --env="" --var "GIT_SHA:$(git rev-parse --short=12 HEAD)" \
@@ -95,6 +99,13 @@ python Tools/probe_backend.py --admin-token-file ~/.lingxi-secrets/admin-token.t
 - **迁移 0003/0004 为增量变更**（认证加固表/列、lamport 索引与限流窗口），回滚 Worker 代码时无需回滚 schema；仍建议回滚前按 §5 导出/记录 Time Travel 书签。
 - **破坏性迁移 0005 只在部署后执行**：旧明文 `clipboard_relays` 表的删除位于 `migrations_post_deploy/0005_drop_legacy_relay.sql`，由 `deploy-worker.yml` 在新 Worker 通过验收探测后执行；部署前不要手工运行它，否则滚动窗口/回滚期间旧 Worker 会查询已删除的表。
 - **Sign in with Apple** 必须配置 `APPLE_CLIENT_ID`（或 `LINGXI_APPLE_CLIENT_ID` 自托管），否则 Apple 登录 fail-closed 503；部署流水线会直接失败。
+
+### 5.3.0 幂等键、事件去重与 L3 传输签名（P1-5 / P1-10）
+
+- **`Idempotency-Key`**：6 个已鉴权变更 POST 路由（`analytics/typing-events`、`analytics/api-usage`、`analytics/lexicon-habits`、`compliance/consent`、`auth/api-key/rotate`、`auth/password/change`）可选携带，格式 `^[A-Za-z0-9_-]{16,64}$`。同一用户 + 同 key + 同 endpoint + 同请求体 SHA-256 → 直接回放已存状态码/响应体且不重复执行副作用；同 key 不同 endpoint 或请求体 → `409 IDEMPOTENCY_CONFLICT`；格式非法 → `400 BAD_REQUEST`。只持久化 2xx 响应（4xx/429 不占用 key），24 小时后由 `scheduled()` 与请求路径机会式清理。存储表 `idempotency_keys` 由迁移 `0006_idempotency_and_event_ids.sql` 创建（`ensureIdempotencyTable` 仅作为测试桩兜底）。
+- **事件去重**：`typing-events` 与 `api-usage` 接受可选 `eventID`（`^[A-Za-z0-9._:-]{1,64}$`）；数据库以 `UNIQUE(user_id, event_id) WHERE event_id IS NOT NULL` 部分唯一索引 + `INSERT OR IGNORE` 去重，客户端重试同一 pending 事件不会重复计数。整批先校验再写入，非法 `eventID` 返回 400 且不产生部分写入。客户端时间戳被钳制在 `[now-7d, now]`。
+- **L3 传输签名（可选）**：仅当请求带有任一 `X-Lingxi-Timestamp` / `X-Lingxi-Nonce` / `X-Lingxi-Signature` 头时启用；三个头缺一、无签名密钥、超出 ±300s、nonce 重放或 HMAC 不匹配一律 `401 INVALID_SIGNATURE_OR_REPLAY`。签名格式 `hex(HMAC-SHA256(key, rawBody + "|" + ts + "|" + nonce))`；密钥优先 `X-API-Key` 或 `Bearer lx_live_…`，否则 `LINGXI_L3_SIGNING_SECRET`/`L3_SIGNING_SECRET`；不再回退 `JWT_SECRET`。Worker 端 nonce 缓存在 isolate 内存（多 isolate 下仍建议叠加 API Key 鉴权与限流），Python 参考端同语义。
+- **演示数据**：`POST /api/v1/dashboard/seed-demo` 仅管理员令牌可调用；每次生成随机一次性密码并在响应 `demoPassword` 返回（不再使用固定 `lingxi2026`），重复调用会重置演示账号密码为新的随机值。
 
 `probe_backend.py` 的通过条件：
 
@@ -136,12 +147,20 @@ curl -s -X POST https://lingxi-cloud.1455952.workers.dev/api/v1/relay/clipboard 
   -d '{"pairCode":"123456","contentText":"deploy smoke 123456","senderDevice":"probe"}'
 ```
 
+### 4.1 发布运维加固（P1-11）：迁移守卫与 D1 Time Travel 书签证据
+
+- **预部署迁移破坏性语句守卫**：`deploy-worker.yml` 的 staging 与生产 job 在 `wrangler d1 migrations apply` 之前运行守卫步骤，扫描 `CloudflareWorker/migrations/*.sql`（忽略 SQL 注释与字符串字面量）中的 `DROP TABLE`、`DROP COLUMN`、`RENAME TO`、`DELETE FROM`、`ALTER TABLE ... DROP`；命中即令该 job 失败。破坏性变更（如 `migrations_post_deploy/0005_drop_legacy_relay.sql`）只能放在 `migrations_post_deploy/`，由部署后步骤在新 Worker 通过验收探测后执行。
+- **D1 Time Travel 书签 artifact（仅元数据）**：迁移前执行 `npx wrangler d1 time-travel info <db> --json`，把书签 JSON 写入 `release-evidence-production/d1-time-travel-bookmark.json`（staging 为 `release-evidence-staging/d1-time-travel-bookmark.json`）并随对应 artifact 上传；若 `--json` 不受支持或输出不是非空 JSON，则回退为 `tee` 纯文本写入同一文件。生产为严格模式（命令失败或输出为空即中止部署）；staging 为 best-effort（失败仅告警，不写占位文件）。仍**禁止**在 runner 上导出/上传 D1 原始数据（不运行 `wrangler d1 export`），artifact 只含书签元数据。
+- **`check_release_evidence.py --require-d1-bookmark`**：生产探测证据校验带该参数，要求书签文件存在、非空、为有效 JSON 或文本，且不含原始导出/用户数据（拒绝 `INSERT INTO`/`CREATE TABLE`/SQL dump 标记、`content_text`/`password_hash`/`email`/`user_id` 等用户数据键、`status=unavailable` 占位、以及超过 512 KiB 的文件）。未带该参数时若目录中存在 `d1-time-travel-bookmark.json` 或 `d1-recovery.json` 仍会做同样校验，但缺失不报错（保持 `build-ipa.yml` 等既有调用兼容）。
+- **失败自动回滚**：`rollback.log` 与 GitHub step summary 会记录 `apply_migrations` / `post_deploy_migration` 的 outcome 以及书签文件内容；仅当预部署迁移已运行且部署后破坏性迁移（0005）已执行时，才在日志/summary 中输出人工 `wrangler d1 time-travel restore <db> --bookmark "<bookmark>"` 命令指引。CI **不会自动执行** Time Travel restore（整库回退会丢弃书签之后的新写入）。
+
 ## 5. 回滚
 
 - Worker：Cloudflare Dashboard → Workers → lingxi-cloud → Deployments → 选择上一版回滚。
 - Pages：Cloudflare Dashboard → Workers & Pages → lingxi-ime → Deployments → 选择上一版重新部署；**注意回滚 Pages 会让默认入口回到旧代码**，除非明确要恢复旧行为，否则应保持代理指向已修复 Worker。
 - D1：迁移目前有 `0001`、`0002`、`0003`、`0004`（均为部署前增量迁移；旧明文 relay 表删除为部署后 `migrations_post_deploy/0005_drop_legacy_relay.sql`）；回滚前先导出：
   `npx wrangler d1 export lingxi-cloud-db --remote --output backup.sql`。
+- D1 Time Travel（P1-11）：CI 在迁移前把书签元数据保存为 `release-evidence-production/d1-time-travel-bookmark.json`（staging 为 `release-evidence-staging/d1-time-travel-bookmark.json`），随 `worker-production-release-evidence` / `worker-staging-probe-report` artifact 保留 30 天；失败自动回滚时 `rollback.log` 与 step summary 会打印书签及 `npx wrangler d1 time-travel restore <db> --bookmark "<bookmark>"` 人工指引（仅当预部署迁移已运行且部署后破坏性迁移 0005 已执行时；CI 不自动执行）。手工查看当前书签：`npx wrangler d1 time-travel info lingxi-cloud-db`。前向增量迁移（0002–0004）通常只需回滚 Worker 代码，不需要 restore。
 - 不要在未备份时执行破坏性 SQL。
 
 ## 6. 令牌与密钥卫生

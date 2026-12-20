@@ -3,10 +3,11 @@
 # pull_request 触发时只运行 test job（契约/本地端到端），deploy-staging / deploy-production
 # 通过 job 级 if 明确禁止在 PR 上运行（PR 快速检查另见 pr-checks.yml）。
 # 流程：契约/端到端测试 → 部署 staging 冒烟 →
-# 生产（需人工批准 environment: production）→ Time Travel 书签 → D1 迁移 →
+# 生产（需人工批准 environment: production）→ 预部署迁移安全守卫 → Time Travel 书签 artifact → D1 迁移 →
 # versions upload（原子携带密钥）→ versions deploy 100% → 部署 Pages 入口代理 →
 # probe_backend.py 验收（含版本/commit、Pages 代理标记、认证加固只读契约校验、结构化 JSON 报告）→
-# 失败自动回滚 → 上传探测报告与部署日志 artifact（if: always()，不含密钥）。
+# 部署后破坏性迁移 0005 → 失败自动回滚（日志/summary 记录书签与人工 Time Travel restore 指引）→
+# 上传探测报告与部署日志 artifact（if: always()，不含密钥；仅书签元数据，不上传原始 D1 导出）。
 #
 # 所需 GitHub Secrets（最小权限）：
 #   CLOUDFLARE_API_TOKEN   账户 API Token。最小权限 scopes 建议：
@@ -218,6 +219,108 @@ jobs:
             exit 1
           fi
 
+      # P1-11：预部署迁移守卫。migrations/ 由 `wrangler d1 migrations apply` 在旧 Worker 仍在线时执行，
+      # 因此禁止任何破坏性语句（DROP TABLE / DROP COLUMN / RENAME TO / DELETE FROM / ALTER TABLE ... DROP）；
+      # 破坏性变更必须放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。
+      - name: 预部署迁移破坏性语句守卫
+        working-directory: CloudflareWorker
+        run: |
+          python -X utf8 - migrations <<'PY_GUARD'
+          import pathlib
+          import re
+          import sys
+
+          DESTRUCTIVE = (
+              ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
+              ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
+              ("RENAME TO", re.compile(r"\bRENAME\s+TO\b", re.IGNORECASE)),
+              ("DELETE FROM", re.compile(r"\bDELETE\s+FROM\b", re.IGNORECASE)),
+              ("ALTER TABLE ... DROP", re.compile(r"\bALTER\s+TABLE\b[^;]*\bDROP\b", re.IGNORECASE)),
+          )
+
+          def strip_sql(text):
+              """Remove SQL comments and string literals so prose/literals do not trip the guard."""
+              out = []
+              i = 0
+              n = len(text)
+              while i < n:
+                  if text.startswith("--", i):
+                      j = text.find("\n", i)
+                      i = n if j == -1 else j
+                  elif text.startswith("/*", i):
+                      j = text.find("*/", i + 2)
+                      i = n if j == -1 else j + 2
+                      out.append(" ")
+                  elif text[i] == "'":
+                      j = i + 1
+                      while j < n:
+                          if text[j] == "'":
+                              if j + 1 < n and text[j + 1] == "'":
+                                  j += 2
+                                  continue
+                              j += 1
+                              break
+                          j += 1
+                      out.append("''")
+                      i = j
+                  else:
+                      out.append(text[i])
+                      i += 1
+              return "".join(out)
+
+          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "migrations")
+          files = sorted(root.glob("*.sql")) if root.is_dir() else []
+          if not files:
+              print(f"::warning::未找到预部署迁移文件：{root}")
+              sys.exit(0)
+          hits = []
+          for path in files:
+              cleaned = strip_sql(path.read_text(encoding="utf-8", errors="replace"))
+              for label, pattern in DESTRUCTIVE:
+                  for match in pattern.finditer(cleaned):
+                      line = cleaned.count("\n", 0, match.start()) + 1
+                      hits.append(f"{path.as_posix()}:{line}: destructive statement `{label}`")
+          if hits:
+              for hit in hits:
+                  print(f"::error::{hit}")
+              print(
+                  "::error::预部署迁移（migrations/）包含破坏性语句；请改为部署前增量迁移，"
+                  "并把破坏性变更放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。"
+              )
+              sys.exit(1)
+          print(
+              f"D1 migration guard OK: scanned {len(files)} pre-deploy migration file(s), "
+              "no destructive statements (migrations_post_deploy/ is exempt)"
+          )
+          PY_GUARD
+
+      # 只记录 Time Travel 书签元数据（D1 自带 30 天时间点恢复），不上传任何用户行/原始导出。
+      # staging 为 best-effort：命令失败只告警并记录日志，不阻断 staging 部署（staging 的 wrangler
+      # database_id 可能尚未填写，或 --json 不受支持）；生产为严格模式（见 deploy-production）。
+      - name: 记录 staging D1 恢复点（Time Travel 书签）
+        working-directory: CloudflareWorker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -uo pipefail
+          mkdir -p ../release-evidence-staging
+          BOOKMARK_FILE=../release-evidence-staging/d1-time-travel-bookmark.json
+          ERR_FILE=../release-evidence-staging/d1-time-travel-info.stderr.log
+          JSON_OUT=$(mktemp)
+          if npx wrangler d1 time-travel info lingxi-cloud-db-staging --env staging --json > "$JSON_OUT" 2> "$ERR_FILE" \
+            && python -c 'import json, pathlib, sys; data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()); assert data; pathlib.Path(sys.argv[2]).write_text(json.dumps(data, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")' "$JSON_OUT" "$BOOKMARK_FILE"; then
+            echo "已记录 staging D1 Time Travel 书签元数据（JSON）到 $BOOKMARK_FILE"
+          else
+            echo "::warning::wrangler d1 time-travel info --json 不可用或输出不是非空 JSON，回退为纯文本记录（best-effort）"
+            npx wrangler d1 time-travel info lingxi-cloud-db-staging --env staging 2>> "$ERR_FILE" | tee "$BOOKMARK_FILE" || true
+            if [ ! -s "$BOOKMARK_FILE" ]; then
+              rm -f "$BOOKMARK_FILE"
+              echo "::warning::未能记录 staging D1 Time Travel 书签；staging 非生产恢复点，不阻断部署（详见 $ERR_FILE）"
+            fi
+          fi
+          rm -f "$JSON_OUT"
+
       - name: 部署 staging（独立 Worker + 独立 D1）
         working-directory: CloudflareWorker
         env:
@@ -305,23 +408,127 @@ jobs:
         run: npm i --no-save wrangler@4
 
       # 不在 runner 上导出 D1：导出文件随 job 结束销毁，若上传为 artifact 又会把用户数据暴露在公开仓库。
-      # 改为记录 D1 Time Travel 书签（D1 自带 30 天时间点恢复），出事时：
-      #   npx wrangler d1 time-travel restore <D1_NAME> --bookmark <下面打印的书签>
-      - name: 记录生产 D1 恢复点（Time Travel 书签）
+      # 只记录 Time Travel 书签元数据（D1 自带 30 天时间点恢复），出事时人工执行：
+      #   npx wrangler d1 time-travel restore <D1_NAME> --bookmark <书签>
+      # 生产为严格模式：wrangler 命令本身失败或输出为空则中止部署（没有恢复点不应继续迁移）；
+      # 若 --json 不受支持/输出不是非空 JSON，则回退为纯文本记录，不因格式变化阻断部署。
+      - name: 记录生产 D1 恢复点（Time Travel 书签，artifact 仅含书签元数据）
         working-directory: CloudflareWorker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_D1_NAME: ${{ secrets.CLOUDFLARE_D1_NAME }}
-        run: npx wrangler d1 time-travel info "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}"
+        run: |
+          set -uo pipefail
+          mkdir -p ../release-evidence-production
+          BOOKMARK_FILE=../release-evidence-production/d1-time-travel-bookmark.json
+          ERR_FILE=../release-evidence-production/d1-time-travel-info.stderr.log
+          JSON_OUT=$(mktemp)
+          trap 'rm -f "$JSON_OUT"' EXIT
+          if npx wrangler d1 time-travel info "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}" --json > "$JSON_OUT" 2> "$ERR_FILE" \
+            && python -c 'import json, pathlib, sys; data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()); assert data; pathlib.Path(sys.argv[2]).write_text(json.dumps(data, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")' "$JSON_OUT" "$BOOKMARK_FILE"; then
+            echo "已记录生产 D1 Time Travel 书签元数据（JSON）到 $BOOKMARK_FILE"
+          else
+            echo "::warning::wrangler d1 time-travel info --json 不可用或输出不是非空 JSON，回退为纯文本记录"
+            if ! npx wrangler d1 time-travel info "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}" 2>> "$ERR_FILE" | tee "$BOOKMARK_FILE"; then
+              echo "::error::未能记录生产 D1 Time Travel 书签（命令失败）；中止部署以免缺少恢复点"
+              exit 1
+            fi
+            if [ ! -s "$BOOKMARK_FILE" ]; then
+              echo "::error::未能记录生产 D1 Time Travel 书签（输出为空）；中止部署以免缺少恢复点"
+              exit 1
+            fi
+          fi
+          echo "书签元数据文件：$BOOKMARK_FILE（仅书签信息，不上传原始 D1 导出/用户行）"
+
+      # P1-11：预部署迁移守卫。migrations/ 由 `wrangler d1 migrations apply` 在旧 Worker 仍在线时执行，
+      # 因此禁止任何破坏性语句（DROP TABLE / DROP COLUMN / RENAME TO / DELETE FROM / ALTER TABLE ... DROP）；
+      # 破坏性变更必须放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。
+      - name: 预部署迁移破坏性语句守卫
+        working-directory: CloudflareWorker
+        run: |
+          python -X utf8 - migrations <<'PY_GUARD'
+          import pathlib
+          import re
+          import sys
+
+          DESTRUCTIVE = (
+              ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
+              ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
+              ("RENAME TO", re.compile(r"\bRENAME\s+TO\b", re.IGNORECASE)),
+              ("DELETE FROM", re.compile(r"\bDELETE\s+FROM\b", re.IGNORECASE)),
+              ("ALTER TABLE ... DROP", re.compile(r"\bALTER\s+TABLE\b[^;]*\bDROP\b", re.IGNORECASE)),
+          )
+
+          def strip_sql(text):
+              """Remove SQL comments and string literals so prose/literals do not trip the guard."""
+              out = []
+              i = 0
+              n = len(text)
+              while i < n:
+                  if text.startswith("--", i):
+                      j = text.find("\n", i)
+                      i = n if j == -1 else j
+                  elif text.startswith("/*", i):
+                      j = text.find("*/", i + 2)
+                      i = n if j == -1 else j + 2
+                      out.append(" ")
+                  elif text[i] == "'":
+                      j = i + 1
+                      while j < n:
+                          if text[j] == "'":
+                              if j + 1 < n and text[j + 1] == "'":
+                                  j += 2
+                                  continue
+                              j += 1
+                              break
+                          j += 1
+                      out.append("''")
+                      i = j
+                  else:
+                      out.append(text[i])
+                      i += 1
+              return "".join(out)
+
+          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "migrations")
+          files = sorted(root.glob("*.sql")) if root.is_dir() else []
+          if not files:
+              print(f"::warning::未找到预部署迁移文件：{root}")
+              sys.exit(0)
+          hits = []
+          for path in files:
+              cleaned = strip_sql(path.read_text(encoding="utf-8", errors="replace"))
+              for label, pattern in DESTRUCTIVE:
+                  for match in pattern.finditer(cleaned):
+                      line = cleaned.count("\n", 0, match.start()) + 1
+                      hits.append(f"{path.as_posix()}:{line}: destructive statement `{label}`")
+          if hits:
+              for hit in hits:
+                  print(f"::error::{hit}")
+              print(
+                  "::error::预部署迁移（migrations/）包含破坏性语句；请改为部署前增量迁移，"
+                  "并把破坏性变更放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。"
+              )
+              sys.exit(1)
+          print(
+              f"D1 migration guard OK: scanned {len(files)} pre-deploy migration file(s), "
+              "no destructive statements (migrations_post_deploy/ is exempt)"
+          )
+          PY_GUARD
 
       - name: 应用生产 D1 迁移
+        id: apply_migrations
         working-directory: CloudflareWorker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_D1_NAME: ${{ secrets.CLOUDFLARE_D1_NAME }}
-        run: npx wrangler d1 migrations apply "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}" --remote --force
+        run: |
+          set -o pipefail
+          mkdir -p ../release-evidence-production
+          npx wrangler d1 migrations apply "${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}" --remote --force \
+            2>&1 | tee ../release-evidence-production/d1-migrations-apply.log
+          echo "ran=true" >> "$GITHUB_OUTPUT"
 
       # 通过 `versions upload --secrets-file` 将代码、变量与密钥原子写入新版本（不触碰当前线上流量），
       # 避免 `wrangler secret put` 提前修改线上旧版本，也避免存在未发布版本时 `secret put` 报错。
@@ -446,6 +653,7 @@ jobs:
           python ../Tools/check_release_evidence.py \
             --dir ../release-evidence-production \
             --commit "$GITHUB_SHA" \
+            --require-d1-bookmark \
             --no-ipa --no-xcresult \
             --report-json ../release-evidence-production/evidence-check.json
 
@@ -467,18 +675,87 @@ jobs:
       # 只有真正执行过发布（成功后验收失败，或发布本身失败）才回滚；
       # 迁移/上传等发布前步骤失败时线上未变，回滚反而会把线上切到更旧的版本。
       # wrangler rollback 不带版本号 = 回到上一次 100% 部署，比按 versions list 下标取值可靠。
+      # D1 书签：保留到 rollback.log 与 step summary；仅当预部署迁移已应用（steps.apply_migrations）
+      # 且部署后破坏性迁移（steps.post_deploy_migration）实际执行过时，才在日志/summary 中给出
+      # `wrangler d1 time-travel restore <db> --bookmark "$BOOKMARK"` 人工指引。
+      # Time Travel restore 会整库回退并丢弃书签之后的新写入，CI 绝不自动执行，必须人工确认。
       - name: 失败自动回滚
         if: failure() && (steps.deploy.outcome == 'success' || steps.deploy.outcome == 'failure' || steps.deploy_pages.outcome == 'success' || steps.deploy_pages.outcome == 'failure')
         working-directory: CloudflareWorker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_NAME: ${{ secrets.CLOUDFLARE_D1_NAME }}
+          APPLY_MIGRATIONS_OUTCOME: ${{ steps.apply_migrations.outcome }}
+          POST_DEPLOY_MIGRATION_OUTCOME: ${{ steps.post_deploy_migration.outcome }}
         run: |
-          set -o pipefail
+          set -uo pipefail
           mkdir -p ../release-evidence-production
+          ROLLBACK_LOG=../release-evidence-production/rollback.log
+          ROLLBACK_STATUS=0
           npx wrangler rollback --env="" --yes \
             --message "auto rollback after failed run ${{ github.run_id }}" \
-            2>&1 | tee ../release-evidence-production/rollback.log
+            2>&1 | tee "$ROLLBACK_LOG" || ROLLBACK_STATUS=$?
+
+          BOOKMARK_FILE=../release-evidence-production/d1-time-travel-bookmark.json
+          BOOKMARK=""
+          if [ -s "$BOOKMARK_FILE" ]; then
+            BOOKMARK=$(python - "$BOOKMARK_FILE" <<'PY_BOOKMARK'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+          found = ""
+          try:
+              data = json.loads(text)
+          except ValueError:
+              data = None
+          if isinstance(data, dict):
+              for key, value in data.items():
+                  if "bookmark" in str(key).lower() and isinstance(value, str) and value.strip():
+                      found = value.strip()
+                      break
+          if not found:
+              match = re.search(r'"?(?:current_)?bookmark"?\s*[:=]\s*"?([A-Za-z0-9+/=_-]{8,})', text, re.IGNORECASE)
+              if match:
+                  found = match.group(1)
+          print(found)
+          PY_BOOKMARK
+          ) || true
+          fi
+
+          {
+            echo ""
+            echo "===== D1 recovery notes (P1-11) ====="
+            echo "apply_migrations_outcome=${APPLY_MIGRATIONS_OUTCOME:-skipped}"
+            echo "post_deploy_migration_outcome=${POST_DEPLOY_MIGRATION_OUTCOME:-skipped}"
+            if [ -s "$BOOKMARK_FILE" ]; then
+              echo "d1_time_travel_bookmark_file=$BOOKMARK_FILE"
+              echo "d1_time_travel_bookmark=${BOOKMARK:-<unparsed; see bookmark artifact>}"
+            else
+              echo "d1_time_travel_bookmark_file=MISSING ($BOOKMARK_FILE)"
+            fi
+            echo "D1 原始导出未生成/未上传（artifact 仅含书签元数据）。"
+            if { [ "${APPLY_MIGRATIONS_OUTCOME:-}" = "success" ] || [ "${APPLY_MIGRATIONS_OUTCOME:-}" = "failure" ]; } \
+              && { [ "${POST_DEPLOY_MIGRATION_OUTCOME:-}" = "success" ] || [ "${POST_DEPLOY_MIGRATION_OUTCOME:-}" = "failure" ]; }; then
+              echo "预部署迁移已运行且部署后破坏性迁移（0005）已执行。如需整库回退到迁移前恢复点，请人工确认后执行（CI 不自动执行）："
+              echo "  npx wrangler d1 time-travel restore \"${CLOUDFLARE_D1_NAME:-lingxi-cloud-db}\" --bookmark \"${BOOKMARK:-<bookmark-from-artifact>}\""
+              echo "注意：Time Travel restore 会整库回退并丢弃书签之后的新写入；若只需回滚 Worker 代码，勿执行 restore。"
+            else
+              echo "未同时满足“预部署迁移已运行 + 部署后破坏性迁移已执行”，不给出 time-travel restore 指引；前向增量迁移保留，回滚 Worker 版本即可。"
+            fi
+          } 2>&1 | tee -a "$ROLLBACK_LOG"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### 失败自动回滚（run ${{ github.run_id }}）"
+              echo "- apply_migrations=${APPLY_MIGRATIONS_OUTCOME:-skipped}, post_deploy_migration=${POST_DEPLOY_MIGRATION_OUTCOME:-skipped}"
+              echo "- D1 bookmark artifact: \`$BOOKMARK_FILE\` (${BOOKMARK:-unparsed})"
+              echo "- 人工回滚参考：docs/DEPLOY_BACKEND.md §5；Time Travel restore 仅人工执行。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$ROLLBACK_STATUS"
 
       - name: 上传生产探测报告与部署日志（artifact，无密钥）
         if: always()

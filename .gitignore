@@ -43,3 +43,7 @@ Tools/eval/out/
 .superpowers/
 分批提交8.1.bat
 推送8.1分支.bat
+
+# 发布运维取证目录（CI/本地核验生成，可能含书签元数据与日志，不入库）
+release-evidence/
+release-evidence-*/

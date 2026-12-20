@@ -109,7 +109,7 @@ actor CandidateService {
 
     /// 零等待缓存命中路径：用于按键后瞬间展示缓存候选，避免空候选闪烁。
     func cachedResponse(for request: CandidateRequest, generation: UInt64) -> CandidateResponse? {
-        guard generation >= latestGeneration, let entry = cache[request.cacheKey] else {
+        guard generation >= latestGeneration, let entry = cache[cacheKey(for: request)] else {
             return nil
         }
         return CandidateResponse(
@@ -138,7 +138,7 @@ actor CandidateService {
             return nil
         }
 
-        let key = request.cacheKey
+        let key = cacheKey(for: request)
         if let cached = cache[key] {
             touchOrder(key)
             return CandidateResponse(
@@ -216,6 +216,11 @@ actor CandidateService {
         cache.removeAll(keepingCapacity: false)
         cacheOrder.removeAll(keepingCapacity: false)
         engine.releaseMemory()
+    }
+
+    private func cacheKey(for request: CandidateRequest) -> String {
+        // 词库修订号参与缓存键：学习/删除/置顶后立即失效，跨进程学习也不会读到旧 boost/penalty。
+        "\(request.cacheKey)|r\(engine.userLexicon.cacheRevision)"
     }
 
     private func touchOrder(_ key: String) {

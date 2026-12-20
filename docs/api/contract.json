@@ -22,7 +22,8 @@
       "STEP_UP_REQUIRED",
       "INVALID_CHALLENGE",
       "AUTH_CODE_INVALID",
-      "APPLE_CLIENT_ID_NOT_CONFIGURED"
+      "APPLE_CLIENT_ID_NOT_CONFIGURED",
+      "IDEMPOTENCY_CONFLICT"
     ],
     "worker": [
       "INVALID_SIGNATURE",
@@ -288,6 +289,42 @@
       "pythonReference": true
     }
   ],
+  "protocol": {
+    "idempotency": {
+      "header": "Idempotency-Key",
+      "pattern": "^[A-Za-z0-9_-]{16,64}$",
+      "routes": [
+        "POST /api/v1/analytics/typing-events",
+        "POST /api/v1/analytics/api-usage",
+        "POST /api/v1/analytics/lexicon-habits",
+        "POST /api/v1/compliance/consent",
+        "POST /api/v1/auth/api-key/rotate",
+        "POST /api/v1/auth/password/change"
+      ],
+      "storage": "idempotency_keys(user_id, idem_key, endpoint, request_hash, status, body, created_at)",
+      "requestHash": "sha256(raw JSON request body)",
+      "replay": "same endpoint+hash -> stored status/body without re-executing; different endpoint or hash -> 409 IDEMPOTENCY_CONFLICT",
+      "invalidKey": "400 BAD_REQUEST",
+      "ttlSeconds": 86400
+    },
+    "eventDedupe": {
+      "typingEventsField": "eventID",
+      "apiUsageField": "eventID",
+      "pattern": "^[A-Za-z0-9._:-]{1,64}$",
+      "indexes": [
+        "UNIQUE(user_id, event_id) WHERE event_id IS NOT NULL on typing_habit_events",
+        "UNIQUE(user_id, event_id) WHERE event_id IS NOT NULL on ai_api_usage_logs"
+      ]
+    },
+    "l3RequestSignature": {
+      "headers": ["X-Lingxi-Timestamp", "X-Lingxi-Nonce", "X-Lingxi-Signature"],
+      "algorithm": "hex(HMAC-SHA256(key, rawBody + '|' + ts + '|' + nonce))",
+      "key": "X-API-Key (or Bearer lx_live_ token) or env LINGXI_L3_SIGNING_SECRET",
+      "windowSeconds": 300,
+      "partialHeaders": "401 INVALID_SIGNATURE_OR_REPLAY"
+    },
+    "analyticsTimestampClampSeconds": [2592000, 0]
+  },
   "relay": {
     "protocol": "LXRL2",
     "pairingTokenFormat": "LXR2.<6-digit-display-code>.<secretBase64URL>",

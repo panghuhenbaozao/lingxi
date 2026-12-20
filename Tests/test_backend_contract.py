@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any, Dict, Optional
 import unittest
 import urllib.error
 import urllib.parse
@@ -2047,6 +2048,482 @@ class BackendContractTests(unittest.TestCase):
                 "GET", "/api/v1/b2b/aggregate-profiles", headers={"X-Service-Key": "lxb_live_invalid"}
             )
             self.assertEqual(code_bad, 401, f"invalid X-Service-Key must return 401, got {code_bad}: {body_bad}")
+
+    # ------------------------------------------------------------ P1-5 / P1-9 / P1-10 / P1-11
+
+    def _raw_post(self, path: str, body_obj: Any, headers: Optional[Dict[str, str]] = None):
+        raw = json.dumps(body_obj).encode("utf-8")
+        req_headers = {"Content-Type": "application/json", "CF-Connecting-IP": self._client_ip}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(self.base_url + path, data=raw, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            return err.code, err.read().decode("utf-8")
+
+    def _local_db(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.db_path))
+        db.row_factory = sqlite3.Row
+        return db
+
+    def test_idempotency_replay_conflict_and_side_effect_dedup(self):
+        reg, bearer = self._register_user_with_consent("idem", consent=True)
+        user_id = reg["userID"]
+        key_typing = "idem-typing-" + uuid.uuid4().hex[:16]
+
+        # First call records the response and inserts exactly one event.
+        payload = {"events": [{"eventID": "evt-" + uuid.uuid4().hex[:12], "durationSeconds": 30, "committedChars": 90, "committedWords": 30, "startedAt": int(time.time())}]}
+        c1, t1 = self._raw_post("/api/v1/analytics/typing-events", payload, {**bearer, "Idempotency-Key": key_typing})
+        self.assertEqual(c1, 200, t1)
+        b1 = json.loads(t1)
+        # Same key + identical raw body -> identical response, no duplicate row.
+        c2, t2 = self._raw_post("/api/v1/analytics/typing-events", payload, {**bearer, "Idempotency-Key": key_typing})
+        self.assertEqual(c2, 200, t2)
+        self.assertEqual(t1, t2, "replayed idempotent response must be byte-identical")
+        self.assertEqual(b1.get("ingested"), 1)
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                ev_count = db.execute("SELECT COUNT(*) FROM typing_habit_events WHERE user_id = ?", (user_id,)).fetchone()[0]
+                idem = db.execute(
+                    "SELECT endpoint, request_hash, status FROM idempotency_keys WHERE user_id = ? AND idem_key = ?",
+                    (user_id, key_typing),
+                ).fetchone()
+            finally:
+                db.close()
+            self.assertEqual(ev_count, 1, "idempotent replay must not double-insert typing events")
+            self.assertEqual(idem["endpoint"], "/api/v1/analytics/typing-events")
+            self.assertEqual(idem["request_hash"], hashlib.sha256(json.dumps(payload).encode("utf-8")).hexdigest())
+            self.assertEqual(idem["status"], 200)
+
+        # Same key + different body -> 409 IDEMPOTENCY_CONFLICT; side effects NOT re-executed.
+        changed = {"events": [{"eventID": "evt-" + uuid.uuid4().hex[:12], "durationSeconds": 30, "committedChars": 91, "committedWords": 30}]}
+        c_conf, t_conf = self._raw_post("/api/v1/analytics/typing-events", changed, {**bearer, "Idempotency-Key": key_typing})
+        self.assertEqual(c_conf, 409, t_conf)
+        self.assertEqual(json.loads(t_conf).get("error", {}).get("code"), "IDEMPOTENCY_CONFLICT")
+        # Same key reused on a different endpoint -> 409 as well.
+        c_conf2, t_conf2 = self._raw_post("/api/v1/analytics/api-usage", {"feature": "polish"}, {**bearer, "Idempotency-Key": key_typing})
+        self.assertEqual(c_conf2, 409, t_conf2)
+        self.assertEqual(json.loads(t_conf2).get("error", {}).get("code"), "IDEMPOTENCY_CONFLICT")
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                ev_count = db.execute("SELECT COUNT(*) FROM typing_habit_events WHERE user_id = ?", (user_id,)).fetchone()[0]
+            finally:
+                db.close()
+            self.assertEqual(ev_count, 1, "conflicting idempotency replays must not execute side effects")
+
+        # api-usage replay
+        key_usage = "idem-usage-" + uuid.uuid4().hex[:16]
+        usage_payload = {"logs": [{"feature": "polish", "provider": "gemini", "inputChars": 20, "outputChars": 30}]}
+        cu1, tu1 = self._raw_post("/api/v1/analytics/api-usage", usage_payload, {**bearer, "Idempotency-Key": key_usage})
+        self.assertEqual(cu1, 200, tu1)
+        cu2, tu2 = self._raw_post("/api/v1/analytics/api-usage", usage_payload, {**bearer, "Idempotency-Key": key_usage})
+        self.assertEqual(cu2, 200, tu2)
+        self.assertEqual(tu1, tu2)
+        # consent replay
+        key_consent = "idem-consent-" + uuid.uuid4().hex[:16]
+        consent_payload = {"scope": "typing_analytics", "granted": True, "policyVersion": "2026.11-v1"}
+        cc1, tc1 = self._raw_post("/api/v1/compliance/consent", consent_payload, {**bearer, "Idempotency-Key": key_consent})
+        self.assertEqual(cc1, 200, tc1)
+        cc2, tc2 = self._raw_post("/api/v1/compliance/consent", consent_payload, {**bearer, "Idempotency-Key": key_consent})
+        self.assertEqual(cc2, 200, tc2)
+        self.assertEqual(tc1, tc2)
+        # api-key rotate replay returns the same rotated key without rotating again
+        key_rotate = "idem-rotate-" + uuid.uuid4().hex[:16]
+        cr1, tr1 = self._raw_post("/api/v1/auth/api-key/rotate", {}, {**bearer, "Idempotency-Key": key_rotate})
+        self.assertEqual(cr1, 200, tr1)
+        cr2, tr2 = self._raw_post("/api/v1/auth/api-key/rotate", {}, {**bearer, "Idempotency-Key": key_rotate})
+        self.assertEqual(cr2, 200, tr2)
+        self.assertEqual(tr1, tr2, "api-key rotate replay must return identical key without re-rotating")
+        self.assertEqual(json.loads(tr1)["apiKey"], json.loads(tr2)["apiKey"])
+
+        # Invalid key format -> 400 BAD_REQUEST
+        c_bad, t_bad = self._raw_post("/api/v1/compliance/consent", consent_payload, {**bearer, "Idempotency-Key": "short"})
+        self.assertEqual(c_bad, 400, t_bad)
+        self.assertEqual(json.loads(t_bad).get("error", {}).get("code"), "BAD_REQUEST")
+        # Old clients without the header behave as before (two real inserts).
+        c_plain, _ = self._raw_post("/api/v1/analytics/typing-events", {"events": [{"durationSeconds": 5, "committedChars": 5}]}, bearer)
+        self.assertEqual(c_plain, 200)
+
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                usage_count = db.execute("SELECT COUNT(*) FROM ai_api_usage_logs WHERE user_id = ?", (user_id,)).fetchone()[0]
+                consent_count = db.execute(
+                    "SELECT COUNT(*) FROM consent_records WHERE user_id = ? AND id = ?",
+                    (user_id, json.loads(tc1)["id"]),
+                ).fetchone()[0]
+            finally:
+                db.close()
+            self.assertEqual(usage_count, 1, "api-usage replay must not double-insert")
+            self.assertEqual(consent_count, 1, "consent replay must not double-insert")
+
+    def test_typing_event_and_api_usage_event_id_dedupe(self):
+        _reg, bearer = self._register_user_with_consent("evtid", consent=True)
+        event_id = "evt-" + uuid.uuid4().hex
+        first = {"events": [{"eventID": event_id, "durationSeconds": 20, "committedChars": 60, "committedWords": 20}]}
+        c1, b1 = self.request_json("POST", "/api/v1/analytics/typing-events", first, headers=bearer)
+        self.assertEqual(c1, 200, b1)
+        # Retry with the same eventID (different idempotency request, no Idempotency-Key) is ignored.
+        second = {"events": [{"eventID": event_id, "durationSeconds": 20, "committedChars": 60, "committedWords": 20}]}
+        c2, b2 = self.request_json("POST", "/api/v1/analytics/typing-events", second, headers=bearer)
+        self.assertEqual(c2, 200, b2)
+        self.assertEqual(b1["profile"].get("totalChars"), 60, "duplicate eventID must not be double counted")
+        # api-usage eventID dedupe
+        usage_id = "use-" + uuid.uuid4().hex
+        for _ in range(2):
+            cu, bu = self.request_json(
+                "POST",
+                "/api/v1/analytics/api-usage",
+                {"logs": [{"eventID": usage_id, "feature": "polish", "provider": "gemini", "inputChars": 10, "outputChars": 20}]},
+                headers=bearer,
+            )
+            self.assertEqual(cu, 200, bu)
+        self.assertEqual(bu["profile"]["aiFeatureBreakdown"]["polish"]["calls"], 1)
+        # Invalid eventID -> 400 BAD_REQUEST
+        c_bad, b_bad = self.request_json(
+            "POST", "/api/v1/analytics/typing-events", {"events": [{"eventID": "bad event id!"}]}, headers=bearer
+        )
+        self.assertEqual(c_bad, 400, b_bad)
+        self.assertEqual(b_bad.get("error", {}).get("code"), "BAD_REQUEST")
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                n = db.execute("SELECT COUNT(*) FROM typing_habit_events WHERE event_id = ?", (event_id,)).fetchone()[0]
+                nu = db.execute("SELECT COUNT(*) FROM ai_api_usage_logs WHERE event_id = ?", (usage_id,)).fetchone()[0]
+            finally:
+                db.close()
+            self.assertEqual(n, 1)
+            self.assertEqual(nu, 1)
+
+    def test_export_includes_devices_ai_usage_and_no_secret_hashes(self):
+        reg, bearer = self._register_user_with_consent("export", consent=True)
+        self.request_json(
+            "POST",
+            "/api/v1/analytics/typing-events",
+            {"events": [{"durationSeconds": 10, "committedChars": 30, "committedWords": 10}]},
+            headers=bearer,
+        )
+        self.request_json(
+            "POST",
+            "/api/v1/analytics/api-usage",
+            {"feature": "polish", "provider": "gemini", "inputChars": 10, "outputChars": 20},
+            headers=bearer,
+        )
+        self.request_json(
+            "POST",
+            "/api/v1/sync/push",
+            {"changes": [{"namespace": "settings", "key": "main", "ciphertext": "AA==", "lamportTS": 1, "deviceID": "dev-x"}]},
+            headers=bearer,
+        )
+        code, export = self.request_json("GET", "/api/v1/compliance/export", headers=bearer)
+        self.assertEqual(code, 200, export)
+        self.assertEqual(export.get("format"), "LINGXI-GDPR-PORTABLE-EXPORT")
+        for key in ("account", "user", "devices", "syncVaultCiphertext", "consentAuditTrail", "aiUsageLogs", "typingHabitAggregate", "typingProfile"):
+            self.assertIn(key, export, f"export missing {key}")
+        self.assertIsInstance(export["devices"], list)
+        self.assertGreaterEqual(len(export["syncVaultCiphertext"]), 1)
+        rec = export["syncVaultCiphertext"][0]
+        for field in ("namespace", "key", "record_key", "ciphertext", "lamportTS", "deviceID", "tombstone", "schemaVersion", "updatedAt"):
+            self.assertIn(field, rec, f"syncRecords entry missing {field}")
+        self.assertIsInstance(export["aiUsageLogs"], list)
+        self.assertGreaterEqual(len(export["aiUsageLogs"]), 1)
+        serialized = json.dumps(export, ensure_ascii=False)
+        for secret_field in ("api_key_hash", "password_hash", "refresh_token_hash", "apiKey"):
+            self.assertNotIn(f'"{secret_field}"', serialized, f"export must not include {secret_field}")
+
+    def test_delete_account_cascade_is_complete_and_double_delete_401(self):
+        reg, bearer = self._register_user_with_consent("delacct", consent=True)
+        user_id = reg["userID"]
+        # Create rows across tables that must be cascade-deleted.
+        self.request_json("POST", "/api/v1/analytics/typing-events", {"events": []}, headers=bearer)
+        self.request_json(
+            "POST",
+            "/api/v1/analytics/typing-events",
+            {"events": [{"eventID": "del-" + uuid.uuid4().hex, "durationSeconds": 10, "committedChars": 30}]},
+            headers=bearer,
+        )
+        self.request_json(
+            "POST", "/api/v1/auth/api-key/rotate", {}, headers={**bearer, "Idempotency-Key": "idem-del-" + uuid.uuid4().hex[:16]}
+        )
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                db.execute(
+                    "INSERT OR IGNORE INTO auth_codes (code_hash,user_id,state,code_challenge,device_id,mode,expires_at,used,created_at) VALUES (?,?,?,?,?,?,?,0,?)",
+                    ("codehash-" + uuid.uuid4().hex, user_id, "s", "cc", "dev", "login", int(time.time()) + 100, int(time.time())),
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO rate_limit_windows (bucket,window_start,count) VALUES (?,?,1)",
+                    (f"analytics:typing-events:{user_id}", 1),
+                )
+                db.commit()
+            finally:
+                db.close()
+
+        c_del, b_del = self.request_json("DELETE", "/api/v1/compliance/account", headers=bearer)
+        self.assertEqual(c_del, 200, b_del)
+        self.assertTrue(b_del.get("deleted") or b_del.get("ok"))
+        c_again, _ = self.request_json("DELETE", "/api/v1/compliance/account", headers=bearer)
+        self.assertEqual(c_again, 401, "double delete must return 401 (user gone)")
+        c_me, _ = self.request_json("GET", "/api/v1/me", headers=bearer)
+        self.assertEqual(c_me, 401)
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                for table in ("users", "auth_sessions", "auth_codes", "passkey_credentials", "sync_records", "sync_state", "typing_habit_events", "ai_api_usage_logs", "user_typing_profiles", "consent_records", "devices", "idempotency_keys"):
+                    col = "id" if table == "users" else "user_id"
+                    n = db.execute(f"SELECT COUNT(*) FROM {table} WHERE {col} = ?", (user_id,)).fetchone()[0]
+                    self.assertEqual(n, 0, f"delete cascade left {n} rows in {table}")
+                n_rl = db.execute("SELECT COUNT(*) FROM rate_limit_windows WHERE bucket LIKE ?", (f"%:{user_id}",)).fetchone()[0]
+            finally:
+                db.close()
+            self.assertEqual(n_rl, 0, "delete cascade must remove user's analytics rate-limit buckets")
+        else:
+            wsrc = WORKER_PATH.read_text(encoding="utf-8")
+            self.assertIn("env.DB.batch", wsrc, "Worker account deletion must use atomic DB.batch")
+            self.assertIn("idempotency_keys", wsrc)
+
+    def test_analytics_client_timestamps_are_clamped_to_past_window(self):
+        _reg, bearer = self._register_user_with_consent("clamp", consent=True)
+        now = int(time.time())
+        future = now + 10 * 86400
+        ancient = now - 30 * 86400
+        code, body = self.request_json(
+            "POST",
+            "/api/v1/analytics/typing-events",
+            {
+                "events": [
+                    {"startedAt": future, "durationSeconds": 10, "committedChars": 30, "eventID": "clamp-future-" + uuid.uuid4().hex[:8]},
+                    {"startedAt": ancient, "durationSeconds": 10, "committedChars": 15, "eventID": "clamp-old-" + uuid.uuid4().hex[:8]},
+                ]
+            },
+            headers=bearer,
+        )
+        self.assertEqual(code, 200, body)
+        self.request_json(
+            "POST",
+            "/api/v1/analytics/api-usage",
+            {"feature": "polish", "createdAt": future, "eventID": "clamp-use-" + uuid.uuid4().hex[:8]},
+            headers=bearer,
+        )
+        if self.server is not None:
+            db = self._local_db()
+            try:
+                rows = db.execute(
+                    "SELECT started_at, created_at FROM typing_habit_events WHERE user_id = ? ORDER BY started_at DESC",
+                    (_reg["userID"],),
+                ).fetchall()
+                usage_row = db.execute(
+                    "SELECT created_at FROM ai_api_usage_logs WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                    (_reg["userID"],),
+                ).fetchone()
+            finally:
+                db.close()
+            self.assertGreaterEqual(len(rows), 2)
+            after = int(time.time())
+            self.assertLessEqual(rows[0]["started_at"], after, "future startedAt must be clamped to server now")
+            self.assertGreaterEqual(rows[1]["started_at"], now - 7 * 86400 - 5, "old startedAt must be clamped to now-7d")
+            self.assertLessEqual(rows[1]["started_at"], now - 7 * 86400 + 5)
+            for row in rows:
+                self.assertLessEqual(row["created_at"], after, "created_at must be server now")
+                self.assertGreaterEqual(row["created_at"], now - 5)
+            self.assertLessEqual(usage_row["created_at"], after, "future createdAt must be clamped to server now")
+
+    def test_l3_partial_headers_and_missing_signing_key_rejected(self):
+        if self.server is None:
+            self.skipTest("L3 test exercises the Python reference server")
+        _reg, bearer = self._register_user_with_consent("l3", consent=True)
+        # Partial L3 headers -> 401 INVALID_SIGNATURE_OR_REPLAY
+        c_partial, b_partial = self.request_json(
+            "POST",
+            "/api/v1/analytics/lexicon-habits",
+            {"words": []},
+            headers={**bearer, "X-Lingxi-Timestamp": str(int(time.time()))},
+        )
+        self.assertEqual(c_partial, 401, b_partial)
+        self.assertEqual(b_partial.get("error", {}).get("code"), "INVALID_SIGNATURE_OR_REPLAY")
+        # All three headers but no X-API-Key and no LINGXI_L3_SIGNING_SECRET -> must NOT fall back to jwt_secret -> 401
+        ts = str(int(time.time()))
+        nonce = "nonce-" + uuid.uuid4().hex
+        c_nokey, b_nokey = self.request_json(
+            "POST",
+            "/api/v1/analytics/lexicon-habits",
+            {"words": []},
+            headers={**bearer, "X-Lingxi-Timestamp": ts, "X-Lingxi-Nonce": nonce, "X-Lingxi-Signature": "00" * 32},
+        )
+        self.assertEqual(c_nokey, 401, b_nokey)
+        self.assertEqual(b_nokey.get("error", {}).get("code"), "INVALID_SIGNATURE_OR_REPLAY")
+        # Old jwt_secret as HMAC key must also be rejected
+        body = json.dumps({"words": []}).encode("utf-8")
+        db = self.server.RequestHandlerClass.db
+        sig_jwt = __import__("hmac").new(db.jwt_secret.encode("utf-8"), body + f"|{ts}|{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+        c_jwt, b_jwt = self.request_json(
+            "POST",
+            "/api/v1/analytics/lexicon-habits",
+            {"words": []},
+            headers={**bearer, "X-Lingxi-Timestamp": ts, "X-Lingxi-Nonce": nonce + "b", "X-Lingxi-Signature": sig_jwt},
+        )
+        self.assertEqual(c_jwt, 401, b_jwt)
+
+    def test_backup_drill_reports_checksum_schema_and_counts(self):
+        self._require_local_server()
+        with tempfile.TemporaryDirectory() as snap_dir:
+            snap_path = Path(snap_dir) / "lingxi_snapshot_test.sqlite3"
+            report = lingxi_server.run_backup_and_restore_drill(self.db_path, snapshot_out=snap_path)
+            self.assertTrue(snap_path.exists())
+            snap_sha = hashlib.sha256(snap_path.read_bytes()).hexdigest()
+        self.assertEqual(report["status"], "verified")
+        self.assertEqual(report["integrityCheck"], "ok")
+        self.assertEqual(report["foreignKeyCheck"], "ok")
+        self.assertTrue(report["schemaMatch"])
+        self.assertTrue(report["countsMatch"])
+        self.assertRegex(report["snapshotSha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(report["snapshotSha256"], snap_sha)
+        self.assertIsInstance(report["tables"], list)
+        self.assertGreaterEqual(report["restoredTables"], 16)
+
+    def test_migration_0006_idempotency_and_event_ids(self):
+        migration_dir = ROOT / "CloudflareWorker" / "migrations"
+        migration_path = migration_dir / "0006_idempotency_and_event_ids.sql"
+        self.assertTrue(migration_path.exists(), "CloudflareWorker/migrations/0006_idempotency_and_event_ids.sql must exist")
+        conn = sqlite3.connect(":memory:")
+        try:
+            for path in sorted(migration_dir.glob("*.sql")) + sorted((ROOT / "CloudflareWorker" / "migrations_post_deploy").glob("*.sql")):
+                conn.executescript(path.read_text(encoding="utf-8"))
+            # Re-running 0006 must be safe (idempotent-ish; ALTER errors ignored like other migrations).
+            try:
+                conn.executescript(migration_path.read_text(encoding="utf-8"))
+            except sqlite3.OperationalError:
+                pass
+            applied = conn.execute("SELECT version, name FROM schema_migrations").fetchall()
+            idem_cols = [row[1] for row in conn.execute("PRAGMA table_info(idempotency_keys)").fetchall()]
+            idem_pk = [row[1] for row in conn.execute("PRAGMA table_info(idempotency_keys)").fetchall() if row[5]]
+            ev_cols = {row[1] for row in conn.execute("PRAGMA table_info(typing_habit_events)").fetchall()}
+            usage_cols = {row[1] for row in conn.execute("PRAGMA table_info(ai_api_usage_logs)").fetchall()}
+            ev_indexes = {row[1] for row in conn.execute("PRAGMA index_list(typing_habit_events)").fetchall()}
+            usage_indexes = {row[1] for row in conn.execute("PRAGMA index_list(ai_api_usage_logs)").fetchall()}
+            conn.execute("INSERT INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,created_at,event_id) VALUES ('u','d',1,1,1,1,1,'e1')")
+            conn.execute("INSERT OR IGNORE INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,created_at,event_id) VALUES ('u','d',1,1,1,1,1,'e1')")
+            conn.execute("INSERT OR IGNORE INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,created_at,event_id) VALUES ('u','d',1,1,1,1,1,NULL)")
+            conn.execute("INSERT OR IGNORE INTO typing_habit_events (user_id,device_id,started_at,duration_seconds,committed_chars,committed_words,created_at,event_id) VALUES ('u','d',1,1,1,1,1,NULL)")
+            dedup_count = conn.execute("SELECT COUNT(*) FROM typing_habit_events").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIn((6, "0006_idempotency_and_event_ids"), applied)
+        self.assertEqual(
+            idem_cols,
+            ["user_id", "idem_key", "endpoint", "request_hash", "status", "body", "created_at"],
+        )
+        self.assertEqual(idem_pk, ["user_id", "idem_key"])
+        self.assertIn("event_id", ev_cols)
+        self.assertIn("event_id", usage_cols)
+        self.assertIn("idx_typing_events_user_event", ev_indexes)
+        self.assertIn("idx_ai_usage_user_event", usage_indexes)
+        self.assertEqual(dedup_count, 3, "unique (user_id,event_id) dedupes non-null ids; NULL ids are unaffected")
+
+        fresh = sqlite3.connect(":memory:")
+        try:
+            fresh.executescript((SERVER_DIR / "schema.sql").read_text(encoding="utf-8"))
+            fresh_applied = fresh.execute("SELECT version, name FROM schema_migrations").fetchall()
+            fresh_tables = {row[0] for row in fresh.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        finally:
+            fresh.close()
+        self.assertIn("idempotency_keys", fresh_tables)
+        self.assertIn((6, "0006_idempotency_and_event_ids"), fresh_applied)
+        # Python _init_schema must also create migration 0006 structures on a fresh DB.
+        self._require_local_server()
+        db = self._local_db()
+        try:
+            local_applied = [tuple(r) for r in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
+            local_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        finally:
+            db.close()
+        self.assertIn("idempotency_keys", local_tables)
+        self.assertIn((6, "0006_idempotency_and_event_ids"), local_applied)
+        worker_src = WORKER_PATH.read_text(encoding="utf-8")
+        server_src = (SERVER_DIR / "lingxi_server.py").read_text(encoding="utf-8")
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            self.assertIn("idempotency_keys", src, f"{label} missing idempotency_keys usage")
+            self.assertIn("IDEMPOTENCY_CONFLICT", src, f"{label} missing IDEMPOTENCY_CONFLICT")
+            self.assertIn("Idempotency-Key", src, f"{label} missing Idempotency-Key header handling")
+            self.assertIn("event_id", src, f"{label} missing event_id dedupe column usage")
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            self.assertIn("Idempotency-Key", src, f"{label} CORS/header list must include Idempotency-Key")
+
+    def test_demo_seed_uses_random_password_not_fixed_literal(self):
+        worker_src = WORKER_PATH.read_text(encoding="utf-8")
+        server_src = (SERVER_DIR / "lingxi_server.py").read_text(encoding="utf-8")
+        for label, src in (("worker.js", worker_src), ("lingxi_server.py", server_src)):
+            for literal in ("lingxi2026", "lingxi-demo-2026"):
+                self.assertNotIn(literal, src, f"{label} must not contain fixed seed-demo password {literal}")
+            self.assertIn("demoPassword", src, f"{label} must return the generated demo password once")
+        if self.server is not None:
+            os.environ["LINGXI_ADMIN_TOKEN"] = "seed-admin-token"
+            admin = {"X-Admin-Token": "seed-admin-token"}
+            c1, r1 = self.request_json("POST", "/api/v1/dashboard/seed-demo", {}, headers=admin)
+            self.assertEqual(c1, 200, r1)
+            p1 = r1.get("demoPassword", "")
+            self.assertTrue(p1 and len(p1) >= 16, f"seed-demo must return random demoPassword: {r1}")
+            c2, r2 = self.request_json("POST", "/api/v1/dashboard/seed-demo", {}, headers=admin)
+            self.assertEqual(c2, 200, r2)
+            self.assertNotEqual(r1.get("demoPassword"), r2.get("demoPassword"), "each seed call must generate a fresh password")
+            c_login, login_res = self.request_json(
+                "POST", "/api/v1/auth/login", {"account": "architect@lingxi.im", "password": r2["demoPassword"]}
+            )
+            self.assertEqual(c_login, 200, login_res)
+            c_old, _ = self.request_json(
+                "POST", "/api/v1/auth/login", {"account": "architect@lingxi.im", "password": "lingxi-demo-2026"}
+            )
+            self.assertEqual(c_old, 401, "old fixed demo password must no longer work")
+
+    def test_b2b_aggregate_does_not_delete_audit_rows(self):
+        if self.server is not None:
+            os.environ["LINGXI_ADMIN_TOKEN"] = "audit-admin-token"
+            admin = {"X-Admin-Token": "audit-admin-token"}
+            c_cli, cli = self.request_json("POST", "/api/v1/b2b/clients", {"org": "AuditOrg", "rateLimit": 50}, headers=admin)
+            self.assertEqual(c_cli, 201, cli)
+            client_id = cli.get("clientID") or cli.get("id")
+            db = self._local_db()
+            try:
+                old_ts = int(time.time()) - 400 * 86400
+                db.execute(
+                    "INSERT INTO b2b_audit_logs (client_id,org,endpoint,target_user_id,scope_used,ip,status_code,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (client_id, "AuditOrg", "/api/v1/b2b/aggregate-profiles", "aggregate", "aggregate:read", "127.0.0.1", 200, old_ts),
+                )
+                db.commit()
+            finally:
+                db.close()
+            c_agg, agg = self.request_json("GET", "/api/v1/b2b/aggregate-profiles", headers={"X-Service-Key": cli["serviceKey"]})
+            self.assertEqual(c_agg, 200, agg)
+            db = self._local_db()
+            try:
+                old_rows = db.execute(
+                    "SELECT COUNT(*) FROM b2b_audit_logs WHERE client_id = ? AND created_at = ?", (client_id, old_ts)
+                ).fetchone()[0]
+            finally:
+                db.close()
+            self.assertEqual(old_rows, 1, "aggregate read path must not delete historical audit rows")
+            # Explicit cleanup entrypoint prunes rows older than 180 days.
+            purged = self.server.RequestHandlerClass.db.purge_expired_b2b_audit_logs()
+            self.assertGreaterEqual(purged, 1)
+            db = self._local_db()
+            try:
+                remaining = db.execute(
+                    "SELECT COUNT(*) FROM b2b_audit_logs WHERE client_id = ? AND created_at = ?", (client_id, old_ts)
+                ).fetchone()[0]
+            finally:
+                db.close()
+            self.assertEqual(remaining, 0)
+        else:
+            wsrc = WORKER_PATH.read_text(encoding="utf-8")
+            agg_pos = wsrc.find('path === "/api/v1/b2b/aggregate-profiles"')
+            agg_block = wsrc[agg_pos:agg_pos + 3500]
+            self.assertNotIn("DELETE FROM b2b_audit_logs", agg_block, "Worker aggregate must not delete audit rows")
+            self.assertIn("purgeExpiredB2bAuditLogs", wsrc)
 
 
 if __name__ == "__main__":

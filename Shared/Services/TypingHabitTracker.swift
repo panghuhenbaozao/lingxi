@@ -71,6 +71,12 @@ public struct TypingHabitEventPayload: Codable, Equatable {
     public var activeHour: Int
     public var deviceID: String
     public var confusionCounts: [String: Int]
+    /// P1-5：客户端生成的事件唯一 ID，用于服务端去重与上传重试复用；旧版待上传事件解码后可能为 nil。
+    public var eventID: String?
+
+    public static func newEventID() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
 
     public init(
         startedAt: Int = Int(Date().timeIntervalSince1970),
@@ -87,7 +93,8 @@ public struct TypingHabitEventPayload: Codable, Equatable {
         layoutID: String = "qwerty26",
         activeHour: Int = Calendar.current.component(.hour, from: Date()),
         deviceID: String = SyncInfra.deviceIdentity().deviceID,
-        confusionCounts: [String: Int] = [:]
+        confusionCounts: [String: Int] = [:],
+        eventID: String? = nil
     ) {
         self.startedAt = startedAt
         self.durationSeconds = max(1, durationSeconds)
@@ -104,6 +111,7 @@ public struct TypingHabitEventPayload: Codable, Equatable {
         self.activeHour = ((activeHour % 24) + 24) % 24
         self.deviceID = deviceID
         self.confusionCounts = confusionCounts
+        self.eventID = eventID ?? Self.newEventID()
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,6 +131,7 @@ public struct TypingHabitEventPayload: Codable, Equatable {
         activeHour = try c.decodeIfPresent(Int.self, forKey: .activeHour) ?? 12
         deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID) ?? "ios-default"
         confusionCounts = try c.decodeIfPresent([String: Int].self, forKey: .confusionCounts) ?? [:]
+        eventID = try c.decodeIfPresent(String.self, forKey: .eventID)
     }
 }
 
@@ -135,6 +144,12 @@ public struct AIAPIUsagePayload: Codable, Equatable {
     public var outputChars: Int
     public var latencyMs: Int
     public var createdAt: Int
+    /// P1-5：客户端生成的调用记录唯一 ID，用于服务端去重与上传重试复用；旧版待上传日志解码后可能为 nil。
+    public var eventID: String?
+
+    public static func newEventID() -> String {
+        UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
 
     public init(
         feature: String,
@@ -144,7 +159,8 @@ public struct AIAPIUsagePayload: Codable, Equatable {
         inputChars: Int,
         outputChars: Int,
         latencyMs: Int,
-        createdAt: Int = Int(Date().timeIntervalSince1970)
+        createdAt: Int = Int(Date().timeIntervalSince1970),
+        eventID: String? = nil
     ) {
         self.feature = feature
         self.provider = provider
@@ -154,6 +170,24 @@ public struct AIAPIUsagePayload: Codable, Equatable {
         self.outputChars = max(0, outputChars)
         self.latencyMs = max(0, latencyMs)
         self.createdAt = createdAt
+        self.eventID = eventID ?? Self.newEventID()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case feature, provider, targetLang, formalTone, inputChars, outputChars, latencyMs, createdAt, eventID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        feature = try c.decode(String.self, forKey: .feature)
+        provider = try c.decode(String.self, forKey: .provider)
+        targetLang = try c.decodeIfPresent(String.self, forKey: .targetLang) ?? "英文"
+        formalTone = try c.decodeIfPresent(Bool.self, forKey: .formalTone) ?? false
+        inputChars = max(0, try c.decodeIfPresent(Int.self, forKey: .inputChars) ?? 0)
+        outputChars = max(0, try c.decodeIfPresent(Int.self, forKey: .outputChars) ?? 0)
+        latencyMs = max(0, try c.decodeIfPresent(Int.self, forKey: .latencyMs) ?? 0)
+        createdAt = try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? Int(Date().timeIntervalSince1970)
+        eventID = try c.decodeIfPresent(String.self, forKey: .eventID)
     }
 }
 
@@ -221,10 +255,22 @@ public final class TypingHabitTracker {
     private static let allAILogsFile = "lingxi_ai_usage_all.json"
     private static let pendingAILogsFile = "lingxi_ai_usage_pending.json"
     private static let profileFile = "lingxi_habit_profile.json"
+    /// 主 App 与键盘扩展对习惯文件的所有读改写共用同一跨进程锁（AppGroup 内已串行化进程内并发）。
+    private static let mutationLockFile = "lingxi_habit_tracker_mutation.lock"
 
     private let queue = DispatchQueue(label: "com.lingxi.habittracker", qos: .utility)
 
     public init() {}
+
+    /// 在跨进程文件锁内执行读改写；锁不可用时拒绝写入，避免退回无锁路径造成跨进程丢写。
+    private static func withHabitMutationLock<T>(_ body: () -> T) -> T? {
+        do {
+            return try AppGroup.withCrossProcessLock(mutationLockFile, body)
+        } catch {
+            Redactor.diagnose("TypingHabitTracker 跨进程锁不可用，已拒绝本次写入：\(error.localizedDescription)")
+            return nil
+        }
+    }
 
     /// 记录一次打字会话或实时击键批次，并立即更新打字习惯画像。
     @discardableResult
@@ -239,26 +285,33 @@ public final class TypingHabitTracker {
                 isTypingStatsEnabled: settings.typingStatsEnabled
             )
         ) else { return currentProfile() }
-        queue.sync {
-            var all = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.allEventsFile) ?? []
-            all.append(event)
-            if all.count > 500 {
-                all = Array(all.suffix(500))
-            }
-            _ = AppGroup.writeJSON(all, to: Self.allEventsFile)
-
-            var pending = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.pendingEventsFile) ?? []
-            pending.append(event)
-            if pending.count > 200 {
-                pending = Array(pending.suffix(200))
-            }
-            _ = AppGroup.writeJSON(pending, to: Self.pendingEventsFile)
-
-            let aiLogs = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.allAILogsFile) ?? []
-            let profile = Self.computeProfile(events: all, aiLogs: aiLogs)
-            _ = AppGroup.writeJSON(profile, to: Self.profileFile)
-            return profile
+        var normalized = event
+        if normalized.eventID == nil || normalized.eventID?.isEmpty == true {
+            normalized.eventID = TypingHabitEventPayload.newEventID()
         }
+        let updatedProfile: UserTypingHabitProfile? = queue.sync {
+            Self.withHabitMutationLock {
+                var all = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.allEventsFile) ?? []
+                all.append(normalized)
+                if all.count > 500 {
+                    all = Array(all.suffix(500))
+                }
+                _ = AppGroup.writeJSON(all, to: Self.allEventsFile)
+
+                var pending = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.pendingEventsFile) ?? []
+                pending.append(normalized)
+                if pending.count > 200 {
+                    pending = Array(pending.suffix(200))
+                }
+                _ = AppGroup.writeJSON(pending, to: Self.pendingEventsFile)
+
+                let aiLogs = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.allAILogsFile) ?? []
+                let profile = Self.computeProfile(events: all, aiLogs: aiLogs)
+                _ = AppGroup.writeJSON(profile, to: Self.profileFile)
+                return profile
+            }
+        }
+        return updatedProfile ?? currentProfile()
     }
 
     /// 记录一次 AI 写作或实时翻译 API 调用习惯，并立即更新画像。
@@ -275,26 +328,33 @@ public final class TypingHabitTracker {
                 isAIConfigured: true
             )
         ) else { return currentProfile() }
-        queue.sync {
-            var allAI = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.allAILogsFile) ?? []
-            allAI.append(usage)
-            if allAI.count > 300 {
-                allAI = Array(allAI.suffix(300))
-            }
-            _ = AppGroup.writeJSON(allAI, to: Self.allAILogsFile)
-
-            var pendingAI = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.pendingAILogsFile) ?? []
-            pendingAI.append(usage)
-            if pendingAI.count > 150 {
-                pendingAI = Array(pendingAI.suffix(150))
-            }
-            _ = AppGroup.writeJSON(pendingAI, to: Self.pendingAILogsFile)
-
-            let events = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.allEventsFile) ?? []
-            let profile = Self.computeProfile(events: events, aiLogs: allAI)
-            _ = AppGroup.writeJSON(profile, to: Self.profileFile)
-            return profile
+        var normalized = usage
+        if normalized.eventID == nil || normalized.eventID?.isEmpty == true {
+            normalized.eventID = AIAPIUsagePayload.newEventID()
         }
+        let updatedProfile: UserTypingHabitProfile? = queue.sync {
+            Self.withHabitMutationLock {
+                var allAI = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.allAILogsFile) ?? []
+                allAI.append(normalized)
+                if allAI.count > 300 {
+                    allAI = Array(allAI.suffix(300))
+                }
+                _ = AppGroup.writeJSON(allAI, to: Self.allAILogsFile)
+
+                var pendingAI = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.pendingAILogsFile) ?? []
+                pendingAI.append(normalized)
+                if pendingAI.count > 150 {
+                    pendingAI = Array(pendingAI.suffix(150))
+                }
+                _ = AppGroup.writeJSON(pendingAI, to: Self.pendingAILogsFile)
+
+                let events = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.allEventsFile) ?? []
+                let profile = Self.computeProfile(events: events, aiLogs: allAI)
+                _ = AppGroup.writeJSON(profile, to: Self.profileFile)
+                return profile
+            }
+        }
+        return updatedProfile ?? currentProfile()
     }
 
     public func currentProfile() -> UserTypingHabitProfile {
@@ -310,7 +370,9 @@ public final class TypingHabitTracker {
 
     public func saveServerProfile(_ profile: UserTypingHabitProfile) {
         queue.sync {
-            _ = AppGroup.writeJSON(profile, to: Self.profileFile)
+            _ = Self.withHabitMutationLock {
+                _ = AppGroup.writeJSON(profile, to: Self.profileFile)
+            }
         }
     }
 
@@ -320,9 +382,48 @@ public final class TypingHabitTracker {
         }
     }
 
+    /// P1-5：为待上传事件补齐并持久化稳定 eventID（兼容旧版无 eventID 的 pending 文件），
+    /// 上传失败重试时复用同一 ID 供服务端去重。
+    public func pendingEventsWithStableEventIDs() -> [TypingHabitEventPayload] {
+        queue.sync {
+            Self.withHabitMutationLock {
+                var pending = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.pendingEventsFile) ?? []
+                var changed = false
+                for idx in pending.indices where pending[idx].eventID == nil || pending[idx].eventID?.isEmpty == true {
+                    pending[idx].eventID = TypingHabitEventPayload.newEventID()
+                    changed = true
+                }
+                if changed {
+                    _ = AppGroup.writeJSON(pending, to: Self.pendingEventsFile)
+                }
+                return pending
+            } ?? []
+        }
+    }
+
+    /// 仅移除本次已成功上传的 pending 事件，保留上传期间键盘扩展新追加的事件。
+    public func removePendingEvents(withIDs ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        queue.sync {
+            Self.withHabitMutationLock {
+                var pending = AppGroup.readJSON([TypingHabitEventPayload].self, from: Self.pendingEventsFile) ?? []
+                let before = pending.count
+                pending.removeAll { item in
+                    guard let eventID = item.eventID, !eventID.isEmpty else { return false }
+                    return ids.contains(eventID)
+                }
+                if pending.count != before {
+                    _ = AppGroup.writeJSON(pending, to: Self.pendingEventsFile)
+                }
+            }
+        }
+    }
+
     public func clearPendingEvents() {
         queue.sync {
-            _ = AppGroup.writeJSON([TypingHabitEventPayload](), to: Self.pendingEventsFile)
+            Self.withHabitMutationLock {
+                _ = AppGroup.writeJSON([TypingHabitEventPayload](), to: Self.pendingEventsFile)
+            }
         }
     }
 
@@ -332,20 +433,60 @@ public final class TypingHabitTracker {
         }
     }
 
+    /// P1-5：为待上传 AI 调用日志补齐并持久化稳定 eventID，重试复用同一 ID。
+    public func pendingAILogsWithStableEventIDs() -> [AIAPIUsagePayload] {
+        queue.sync {
+            Self.withHabitMutationLock {
+                var pending = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.pendingAILogsFile) ?? []
+                var changed = false
+                for idx in pending.indices where pending[idx].eventID == nil || pending[idx].eventID?.isEmpty == true {
+                    pending[idx].eventID = AIAPIUsagePayload.newEventID()
+                    changed = true
+                }
+                if changed {
+                    _ = AppGroup.writeJSON(pending, to: Self.pendingAILogsFile)
+                }
+                return pending
+            } ?? []
+        }
+    }
+
+    /// 仅移除本次已成功上传的 pending AI 调用日志，保留上传期间新追加的记录。
+    public func removePendingAILogs(withIDs ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        queue.sync {
+            Self.withHabitMutationLock {
+                var pending = AppGroup.readJSON([AIAPIUsagePayload].self, from: Self.pendingAILogsFile) ?? []
+                let before = pending.count
+                pending.removeAll { item in
+                    guard let eventID = item.eventID, !eventID.isEmpty else { return false }
+                    return ids.contains(eventID)
+                }
+                if pending.count != before {
+                    _ = AppGroup.writeJSON(pending, to: Self.pendingAILogsFile)
+                }
+            }
+        }
+    }
+
     public func clearPendingAILogs() {
         queue.sync {
-            _ = AppGroup.writeJSON([AIAPIUsagePayload](), to: Self.pendingAILogsFile)
+            Self.withHabitMutationLock {
+                _ = AppGroup.writeJSON([AIAPIUsagePayload](), to: Self.pendingAILogsFile)
+            }
         }
     }
 
     public func clearAllLocalHabits() {
         queue.sync {
-            _ = AppGroup.writeJSON([TypingHabitEventPayload](), to: Self.allEventsFile)
-            _ = AppGroup.writeJSON([TypingHabitEventPayload](), to: Self.pendingEventsFile)
-            _ = AppGroup.writeJSON([AIAPIUsagePayload](), to: Self.allAILogsFile)
-            _ = AppGroup.writeJSON([AIAPIUsagePayload](), to: Self.pendingAILogsFile)
-            let empty = Self.computeProfile(events: [], aiLogs: [])
-            _ = AppGroup.writeJSON(empty, to: Self.profileFile)
+            Self.withHabitMutationLock {
+                _ = AppGroup.writeJSON([TypingHabitEventPayload](), to: Self.allEventsFile)
+                _ = AppGroup.writeJSON([TypingHabitEventPayload](), to: Self.pendingEventsFile)
+                _ = AppGroup.writeJSON([AIAPIUsagePayload](), to: Self.allAILogsFile)
+                _ = AppGroup.writeJSON([AIAPIUsagePayload](), to: Self.pendingAILogsFile)
+                let empty = Self.computeProfile(events: [], aiLogs: [])
+                _ = AppGroup.writeJSON(empty, to: Self.profileFile)
+            }
         }
     }
 
