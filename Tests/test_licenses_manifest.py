@@ -3,6 +3,8 @@
 Checks:
 - every file under Tools/data/ (except the lock itself) is listed;
 - listed files that exist have matching size and SHA-256 (fail on mismatch);
+  entries marked ``hash_encoding: text-lf`` are normalized CRLF -> LF first so
+  Windows CRLF working copies and LF CI checkouts verify identically;
 - git-ignored raw upstream rime_* downloads and generated resources that are
   absent are skipped with a printed note (they are documented as optional);
 - generated resources that exist have matching hashes;
@@ -14,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -22,12 +25,21 @@ DATA_DIR = ROOT / "Tools" / "data"
 LICENSES_PATH = ROOT / "THIRD_PARTY_LICENSES.md"
 
 
-def sha256_of(path: pathlib.Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def canonical_bytes(path: pathlib.Path, entry: dict) -> bytes:
+    """Read file bytes in the manifest's canonical form.
+
+    Text entries marked ``hash_encoding == "text-lf"`` are hashed after
+    CRLF -> LF normalization so the manifest verifies identically on a Windows
+    CRLF working copy and on an LF CI checkout. Binary files stay raw.
+    """
+    data = path.read_bytes()
+    if entry.get("hash_encoding") == "text-lf":
+        return data.replace(b"\r\n", b"\n")
+    return data
+
+
+def sha256_of(path: pathlib.Path, entry: dict | None = None) -> str:
+    return hashlib.sha256(canonical_bytes(path, entry or {})).hexdigest()
 
 
 class LicensesManifestTests(unittest.TestCase):
@@ -88,8 +100,9 @@ class LicensesManifestTests(unittest.TestCase):
                     continue
                 self.fail(f"listed Tools/data file missing on disk: {entry['path']}")
             with self.subTest(path=entry["path"]):
-                self.assertEqual(entry["size"], path.stat().st_size)
-                self.assertEqual(entry["sha256"], sha256_of(path))
+                data = canonical_bytes(path, entry)
+                self.assertEqual(entry["size"], len(data))
+                self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_generated_resources_hashes_when_present(self):
         for entry in self.generated:
@@ -100,9 +113,34 @@ class LicensesManifestTests(unittest.TestCase):
                 print(f"NOTE: skipping absent generated resource {entry['path']}")
                 continue
             with self.subTest(path=entry["path"]):
-                self.assertEqual(entry["size"], path.stat().st_size)
-                self.assertEqual(entry["sha256"], sha256_of(path))
+                data = canonical_bytes(path, entry)
+                self.assertEqual(entry["size"], len(data))
+                self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
                 self.assertTrue(entry["bundled_in_ipa"])
+
+    def test_text_lf_entries_verify_from_crlf_and_lf_copies(self):
+        text_entries = [
+            entry for entry in self.entries + self.generated
+            if entry.get("hash_encoding") == "text-lf"
+        ]
+        self.assertTrue(text_entries, "expected at least one text-lf manifest entry")
+        with tempfile.TemporaryDirectory(prefix="lingxi-lock-eol-") as directory:
+            base = pathlib.Path(directory)
+            for entry in text_entries:
+                path = ROOT / entry["path"]
+                if not path.exists():
+                    continue
+                lf = canonical_bytes(path, entry)
+                crlf = lf.replace(b"\n", b"\r\n")
+                lf_path = base / "lf.bin"
+                crlf_path = base / "crlf.bin"
+                lf_path.write_bytes(lf)
+                crlf_path.write_bytes(crlf)
+                with self.subTest(path=entry["path"]):
+                    self.assertEqual(entry["size"], len(lf))
+                    self.assertEqual(entry["sha256"], sha256_of(lf_path, entry))
+                    self.assertEqual(entry["sha256"], sha256_of(crlf_path, entry))
+                    self.assertNotEqual(lf, crlf)
 
     def test_ipa_bundling_flags_match_project_yml(self):
         project = (ROOT / "project.yml").read_text(encoding="utf-8")

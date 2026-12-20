@@ -6,7 +6,8 @@
   "notes": [
     "bundled_in_ipa reflects project.yml: only Keyboard/Resources/pinyin.sqlite and Keyboard/Resources/supplement_lexicon.tsv are copied into the LingxiKeyboard extension resources; WowType zh-extra.tsv is embedded indirectly via Shared/EmojiCatalog.swift.",
     "Files under Tools/data/rime_ice, rime_u and rime_wubi are git-ignored raw upstream downloads; tests skip them with a note when absent.",
-    "Upstream comparisons were performed on 2026-12-20 over HTTPS; upstream main may move afterwards."
+    "Upstream comparisons were performed on 2026-12-20 over HTTPS; upstream main may move afterwards.",
+    "Text entries marked hash_encoding=text-lf are hashed after CRLF->LF normalization so the manifest verifies identically on Windows CRLF working copies and LF CI checkouts; binary files are hashed raw."
   ],
   "files": [
     {
@@ -406,8 +407,8 @@
     },
     {
       "path": "Tools/data/extra_words.txt",
-      "size": 2530,
-      "sha256": "f4b00af44eb567264448393cae64555b0fb00d47a3cb8d3c05ceaddb1507a5e2",
+      "size": 2373,
+      "sha256": "ade7d93e51f9dd1ea523607f6e03f2c57ce8577ac60830ef59c401065a07a361",
       "bundled_in_ipa": false,
       "bundled_in_tests": false,
       "required_in_workspace": true,
@@ -417,12 +418,13 @@
       "modification": "Lingxi-authored",
       "feeds": [
         "Keyboard/Resources/pinyin.sqlite"
-      ]
+      ],
+      "hash_encoding": "text-lf"
     },
     {
       "path": "Tools/data/china_geo.tsv",
-      "size": 182773,
-      "sha256": "cf094a303dccbd1942743295d1ffd0b4776c1958eff78cf6b7301c8dddda14a1",
+      "size": 176369,
+      "sha256": "b6949f3d22c0327a3ad88d595372241558ec35e3361e5f25209537084c0a6077",
       "bundled_in_ipa": false,
       "bundled_in_tests": false,
       "required_in_workspace": true,
@@ -432,7 +434,8 @@
       "modification": "auto-generated; generation script not committed in this repository",
       "feeds": [
         "Keyboard/Resources/pinyin.sqlite"
-      ]
+      ],
+      "hash_encoding": "text-lf"
     },
     {
       "path": "Tools/data/lingxi_challenge_v1.json",
@@ -448,15 +451,16 @@
     },
     {
       "path": "Tools/data/lingxi_input_eval.json",
-      "size": 88712,
-      "sha256": "17a31a6a338267d41712b62eead8cdea77ce961e11a828698d16fed2795efde9",
+      "size": 84762,
+      "sha256": "996cb62305254fab86b57bd12e0ba33132044fb60865e87be6534de7e5b097df",
       "bundled_in_ipa": false,
       "bundled_in_tests": false,
       "required_in_workspace": true,
       "role": "synthetic input-quality evaluation dataset (docs/INPUT_QUALITY_EVALUATION.md)",
       "license": "MIT (project-authored synthetic data)",
       "license_status": "project-authored",
-      "modification": "Lingxi-authored synthetic data"
+      "modification": "Lingxi-authored synthetic data",
+      "hash_encoding": "text-lf"
     }
   ],
   "generated_resources": [
@@ -474,11 +478,12 @@
       "path": "Keyboard/Resources/supplement_lexicon.tsv",
       "role": "supplementary rare-character readings and curated phrases",
       "generator": "Tools/build_supplement_lexicon.py",
-      "notes": "Existing Lingxi-unsigned.ipa carries an older 137666-byte copy (sha256 bbd72a19c622013182633f355204560ad7e5b639a565b78dc36f38c75e2feee3), so the checked-in .ipa is stale relative to this file.",
+      "notes": "Canonical LF text (hash_encoding=text-lf); git stores LF and .gitattributes normalizes text files to LF on checkout. Existing Lingxi-unsigned.ipa carries the same 137666-byte LF copy (sha256 bbd72a19c622013182633f355204560ad7e5b639a565b78dc36f38c75e2feee3); the IPA itself predates later source fixes.",
       "required_in_workspace": false,
-      "size": 140331,
-      "sha256": "32048716a719be9eb60f73a188fbe4687080b9387f3e47865c225a29dabeb586",
-      "bundled_in_ipa": true
+      "size": 137666,
+      "sha256": "bbd72a19c622013182633f355204560ad7e5b639a565b78dc36f38c75e2feee3",
+      "bundled_in_ipa": true,
+      "hash_encoding": "text-lf"
     },
     {
       "path": "Shared/EmojiCatalog.swift",
