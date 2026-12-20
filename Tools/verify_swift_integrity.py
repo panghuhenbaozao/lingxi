@@ -88,9 +88,19 @@ def _check_balanced_delimiters(rel: str, text: str) -> str | None:
     return None
 
 
+SKIP_SCAN_DIRS = {".git", "build", "build-test", "DerivedData", ".lingxi_ui_backup", ".build", "node_modules"}
+
+
+def _iter_swift_files(base: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(
+        p for p in base.rglob("*.swift")
+        if not any(part in SKIP_SCAN_DIRS for part in p.relative_to(base).parts)
+    )
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
-    swift_files = sorted(root.rglob("*.swift"))
+    swift_files = _iter_swift_files(root)
     if not swift_files:
         print("ERROR: No Swift files found", file=sys.stderr)
         return 1
@@ -109,7 +119,7 @@ def main() -> int:
     for tname, dirs in targets.items():
         seen = defaultdict(list)
         for d in dirs:
-            for p in sorted((root / d).rglob("*.swift")):
+            for p in _iter_swift_files(root / d):
                 rel = p.relative_to(root).as_posix()
                 text = p.read_text(encoding="utf-8")
                 for kind, name in top_decl_re.findall(text):
@@ -125,7 +135,8 @@ def main() -> int:
         rel = p.relative_to(root).as_posix()
         text = p.read_text(encoding="utf-8")
         all_texts.append(text)
-        if (rel.startswith("Shared/") or rel.startswith("Keyboard/")) and "UIApplication.shared" in text:
+        code_only = _strip_comments_and_strings(text)
+        if (rel.startswith("Shared/") or rel.startswith("Keyboard/")) and "UIApplication.shared" in code_only:
             print(f"ERROR: Extension-unsafe UIApplication.shared in {rel}", file=sys.stderr)
             return 1
         if re.search(r"\b(TODO|FIXME)\b", text):
@@ -162,11 +173,20 @@ def main() -> int:
             (r"\.chartXSelection\s*\(", ".chartXSelection (iOS 17+)"),
             (r"\.chartScrollableAxes\s*\(", ".chartScrollableAxes (iOS 17+)"),
             (r"\.containerBackground\s*\(", ".containerBackground (iOS 17+)"),
+            (r"\.containerRelativeFrame\s*\(", ".containerRelativeFrame (iOS 17+)"),
             (r"\.scrollTargetBehavior\s*\(", ".scrollTargetBehavior (iOS 17+)"),
             (r"\.scrollPosition\s*\(", ".scrollPosition (iOS 17+)"),
+            (r"\.scrollClipDisabled\s*\(", ".scrollClipDisabled (iOS 17+)"),
+            (r"\.scrollTransition\s*\(", ".scrollTransition (iOS 17+)"),
+            (r"\.inspector\s*\(", ".inspector (iOS 17+)"),
+            (r"\.popoverTip\s*\(", ".popoverTip (iOS 17+)"),
+            (r"\.visualEffect\s*\(", ".visualEffect (iOS 17+)"),
+            (r"\.phaseAnimator\s*\(", ".phaseAnimator (iOS 17+)"),
+            (r"\.keyframeAnimator\s*\(", ".keyframeAnimator (iOS 17+)"),
+            (r"\.onChange\s*\(\s*of\s*:[^)\n]*\binitial\s*:", ".onChange(of:initial:) (iOS 17+)"),
             (r"\bOSAllocatedUnfairLock\b", "OSAllocatedUnfairLock (iOS 16+ / check availability)"),
         ):
-            if re.search(ios17_pat, text):
+            if re.search(ios17_pat, code_only):
                 print(f"ERROR: Found post-iOS-16.0 API {ios17_name} in {rel} (deployment target is iOS 16.0)", file=sys.stderr)
                 return 1
         for sf5_sym in (
@@ -187,17 +207,16 @@ def main() -> int:
             if '#"' in raw_line and r"\u{" in raw_line:
                 print(f"ERROR: Invalid ICU regex escape \\u{{...}} inside raw Swift string in {rel}:{raw_ln} (use \\uXXXX)", file=sys.stderr)
                 return 1
-        code_only = _strip_comments_and_strings(text)
         if "NavigationStack(path:" in code_only and "NavigationLink {" in code_only:
             print(f"ERROR: Mixed NavigationStack(path:) with legacy NavigationLink {{ }} in {rel} (crashes on iOS 16-18)", file=sys.stderr)
             return 1
         if rel.endswith("AISettingsView.swift") and "LazyVGrid(" in code_only:
             print(f"ERROR: Found LazyVGrid inside List in {rel} (causes UICollectionViewListCell self-sizing crash)", file=sys.stderr)
             return 1
-        for m in re.finditer(r"\.onChange\s*\(\s*of:[^\n]+\)\s*\{([^\n]*)", text):
+        for m in re.finditer(r"\.onChange\s*\(\s*of:[^\n]+\)\s*\{([^\n]*)", code_only):
             rest = m.group(1).strip()
             if " in" not in rest:
-                next_line = text[m.end() : m.end() + 80].splitlines()[0] if m.end() < len(text) else ""
+                next_line = code_only[m.end() : m.end() + 80].splitlines()[0] if m.end() < len(code_only) else ""
                 if " in" not in next_line:
                     print(f"ERROR: Found iOS 17+ 0-arg .onChange in {rel}: {m.group(0)}", file=sys.stderr)
                     return 1
@@ -295,18 +314,10 @@ def main() -> int:
             if "maxTotalCachedRows" not in text:
                 print("ERROR: PinyinEngine must enforce maxTotalCachedRows RAM ceiling for Keyboard Extension Jetsam safety", file=sys.stderr)
                 return 1
-        if rel in {
-            "Keyboard/UI/TopToolbarView.swift",
-            "Keyboard/UI/CandidateBarView.swift",
-            "Keyboard/UI/AIAssistantPanelView.swift",
-            "Keyboard/UI/ClipboardPanelView.swift",
-            "Keyboard/UI/QuickSettingsSheetView.swift",
-            "Keyboard/UI/NumberPadView.swift",
-            "Keyboard/UI/EmojiSymbolPanelView.swift",
-            "Keyboard/UI/LiveInputDockView.swift",
-            "Keyboard/UI/TextEditingPadView.swift",
-            "Keyboard/UI/VoiceInputPanelView.swift",
-            "Keyboard/UI/ScreenshotVisionPanelView.swift",
+        if rel.startswith("Keyboard/UI/") and rel not in {
+            "Keyboard/UI/KeyboardCanvasView.swift",
+            "Keyboard/UI/T9KeyboardCanvasView.swift",
+            "Keyboard/UI/ThemeApplier.swift",
         }:
             lines = text.splitlines()
             for idx, line in enumerate(lines):

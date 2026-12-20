@@ -42,9 +42,11 @@ on:
       - "Tools/e2e_backend_local.py"
       - "Tools/probe_backend.py"
       - "Tools/check_release_evidence.py"
+      - "Tools/check_d1_migrations.py"
       - "Tests/test_pages_proxy.mjs"
       - "Tests/test_probe_backend.py"
       - "Tests/test_check_release_evidence.py"
+      - "Tests/test_check_d1_migrations.py"
       - ".github/workflows/deploy-worker.yml"
   push:
     branches: [main]
@@ -55,9 +57,11 @@ on:
       - "Tools/e2e_backend_local.py"
       - "Tools/probe_backend.py"
       - "Tools/check_release_evidence.py"
+      - "Tools/check_d1_migrations.py"
       - "Tests/test_pages_proxy.mjs"
       - "Tests/test_probe_backend.py"
       - "Tests/test_check_release_evidence.py"
+      - "Tests/test_check_d1_migrations.py"
       - ".github/workflows/deploy-worker.yml"
 
 concurrency:
@@ -136,10 +140,15 @@ jobs:
       - name: Python 契约测试（Python 参考实现全量）
         run: python -m unittest discover -s Tests -p "test_backend_contract.py" -v
 
-      - name: 后端工具与 Pages 代理测试（Node + Python）
+      - name: 后端工具、D1 迁移守卫与 Pages 代理测试（Node + Python）
         run: |
+          node --check CloudflareWorker/src/worker.js
+          node --check CloudflareWorker/src/dashboard.js
+          node --check CloudflareWorker/src/access.js
+          node --check CloudflareWorker/pages/_worker.js
           node --test Tests/test_pages_proxy.mjs
-          python -m unittest Tests.test_probe_backend Tests.test_check_release_evidence -v
+          python -X utf8 -B Tools/check_d1_migrations.py CloudflareWorker/migrations
+          python -m unittest Tests.test_probe_backend Tests.test_check_release_evidence Tests.test_check_d1_migrations -v
 
       - name: 验证未配置 ADMIN_TOKEN 时 fail-closed（503）
         working-directory: CloudflareWorker
@@ -224,75 +233,7 @@ jobs:
       # 破坏性变更必须放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。
       - name: 预部署迁移破坏性语句守卫
         working-directory: CloudflareWorker
-        run: |
-          python -X utf8 - migrations <<'PY_GUARD'
-          import pathlib
-          import re
-          import sys
-
-          DESTRUCTIVE = (
-              ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
-              ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
-              ("RENAME TO", re.compile(r"\bRENAME\s+TO\b", re.IGNORECASE)),
-              ("DELETE FROM", re.compile(r"\bDELETE\s+FROM\b", re.IGNORECASE)),
-              ("ALTER TABLE ... DROP", re.compile(r"\bALTER\s+TABLE\b[^;]*\bDROP\b", re.IGNORECASE)),
-          )
-
-          def strip_sql(text):
-              """Remove SQL comments and string literals so prose/literals do not trip the guard."""
-              out = []
-              i = 0
-              n = len(text)
-              while i < n:
-                  if text.startswith("--", i):
-                      j = text.find("\n", i)
-                      i = n if j == -1 else j
-                  elif text.startswith("/*", i):
-                      j = text.find("*/", i + 2)
-                      i = n if j == -1 else j + 2
-                      out.append(" ")
-                  elif text[i] == "'":
-                      j = i + 1
-                      while j < n:
-                          if text[j] == "'":
-                              if j + 1 < n and text[j + 1] == "'":
-                                  j += 2
-                                  continue
-                              j += 1
-                              break
-                          j += 1
-                      out.append("''")
-                      i = j
-                  else:
-                      out.append(text[i])
-                      i += 1
-              return "".join(out)
-
-          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "migrations")
-          files = sorted(root.glob("*.sql")) if root.is_dir() else []
-          if not files:
-              print(f"::warning::未找到预部署迁移文件：{root}")
-              sys.exit(0)
-          hits = []
-          for path in files:
-              cleaned = strip_sql(path.read_text(encoding="utf-8", errors="replace"))
-              for label, pattern in DESTRUCTIVE:
-                  for match in pattern.finditer(cleaned):
-                      line = cleaned.count("\n", 0, match.start()) + 1
-                      hits.append(f"{path.as_posix()}:{line}: destructive statement `{label}`")
-          if hits:
-              for hit in hits:
-                  print(f"::error::{hit}")
-              print(
-                  "::error::预部署迁移（migrations/）包含破坏性语句；请改为部署前增量迁移，"
-                  "并把破坏性变更放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。"
-              )
-              sys.exit(1)
-          print(
-              f"D1 migration guard OK: scanned {len(files)} pre-deploy migration file(s), "
-              "no destructive statements (migrations_post_deploy/ is exempt)"
-          )
-          PY_GUARD
+        run: python -X utf8 -B ../Tools/check_d1_migrations.py migrations
 
       # 只记录 Time Travel 书签元数据（D1 自带 30 天时间点恢复），不上传任何用户行/原始导出。
       # staging 为 best-effort：命令失败只告警并记录日志，不阻断 staging 部署（staging 的 wrangler
@@ -446,75 +387,7 @@ jobs:
       # 破坏性变更必须放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。
       - name: 预部署迁移破坏性语句守卫
         working-directory: CloudflareWorker
-        run: |
-          python -X utf8 - migrations <<'PY_GUARD'
-          import pathlib
-          import re
-          import sys
-
-          DESTRUCTIVE = (
-              ("DROP TABLE", re.compile(r"\bDROP\s+TABLE\b", re.IGNORECASE)),
-              ("DROP COLUMN", re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)),
-              ("RENAME TO", re.compile(r"\bRENAME\s+TO\b", re.IGNORECASE)),
-              ("DELETE FROM", re.compile(r"\bDELETE\s+FROM\b", re.IGNORECASE)),
-              ("ALTER TABLE ... DROP", re.compile(r"\bALTER\s+TABLE\b[^;]*\bDROP\b", re.IGNORECASE)),
-          )
-
-          def strip_sql(text):
-              """Remove SQL comments and string literals so prose/literals do not trip the guard."""
-              out = []
-              i = 0
-              n = len(text)
-              while i < n:
-                  if text.startswith("--", i):
-                      j = text.find("\n", i)
-                      i = n if j == -1 else j
-                  elif text.startswith("/*", i):
-                      j = text.find("*/", i + 2)
-                      i = n if j == -1 else j + 2
-                      out.append(" ")
-                  elif text[i] == "'":
-                      j = i + 1
-                      while j < n:
-                          if text[j] == "'":
-                              if j + 1 < n and text[j + 1] == "'":
-                                  j += 2
-                                  continue
-                              j += 1
-                              break
-                          j += 1
-                      out.append("''")
-                      i = j
-                  else:
-                      out.append(text[i])
-                      i += 1
-              return "".join(out)
-
-          root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "migrations")
-          files = sorted(root.glob("*.sql")) if root.is_dir() else []
-          if not files:
-              print(f"::warning::未找到预部署迁移文件：{root}")
-              sys.exit(0)
-          hits = []
-          for path in files:
-              cleaned = strip_sql(path.read_text(encoding="utf-8", errors="replace"))
-              for label, pattern in DESTRUCTIVE:
-                  for match in pattern.finditer(cleaned):
-                      line = cleaned.count("\n", 0, match.start()) + 1
-                      hits.append(f"{path.as_posix()}:{line}: destructive statement `{label}`")
-          if hits:
-              for hit in hits:
-                  print(f"::error::{hit}")
-              print(
-                  "::error::预部署迁移（migrations/）包含破坏性语句；请改为部署前增量迁移，"
-                  "并把破坏性变更放到 migrations_post_deploy/（新 Worker 通过验收后再执行）。"
-              )
-              sys.exit(1)
-          print(
-              f"D1 migration guard OK: scanned {len(files)} pre-deploy migration file(s), "
-              "no destructive statements (migrations_post_deploy/ is exempt)"
-          )
-          PY_GUARD
+        run: python -X utf8 -B ../Tools/check_d1_migrations.py migrations
 
       - name: 应用生产 D1 迁移
         id: apply_migrations

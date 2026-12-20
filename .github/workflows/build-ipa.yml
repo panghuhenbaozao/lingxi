@@ -31,13 +31,19 @@ jobs:
       - name: Verify Pinyin Dictionary, Prototype & Cloud Backend Server
         run: |
           set -o pipefail
+          mkdir -p release-evidence
           (
             python3 Tools/verify_swift_integrity.py &&
+            python3 Tools/check_docs_stats.py &&
+            python3 Tools/check_d1_migrations.py CloudflareWorker/migrations &&
             node --check CloudflareWorker/src/worker.js &&
+            node --check CloudflareWorker/src/dashboard.js &&
+            node --check CloudflareWorker/src/access.js &&
+            node --check CloudflareWorker/pages/_worker.js &&
             python3 -m unittest discover -s Tests -p 'test_*.py' &&
             python3 Tools/engine_prototype.py &&
             python3 Server/lingxi_server.py --self-test &&
-            python3 Server/lingxi_server.py --backup-drill
+            python3 Server/lingxi_server.py --backup-drill > release-evidence/backup-drill.json
           ) 2>&1 | tee precheck.log || {
             SUMMARY=$(tail -n 30 precheck.log | tr '\r\n' ' | ' | cut -c1-1200)
             echo "::error::PRECHECK_FAILURE: ${SUMMARY}"
@@ -130,9 +136,8 @@ jobs:
           cp Lingxi-unsigned.ipa.sha256 ../release-evidence/Lingxi-unsigned.ipa.sha256
           cp Lingxi-unsigned.ipa ../release-evidence/Lingxi-unsigned.ipa
           # L5 backup drill evidence (metadata only: integrity check + table counts, no user rows/plaintext).
-          # The precheck step above already ran --backup-drill; record a machine-readable result artifact.
+          # Sanitize the --backup-drill output captured once during precheck into clean JSON evidence.
           mkdir -p ../release-evidence
-          python3 ../Server/lingxi_server.py --backup-drill > ../release-evidence/backup-drill.json
           python3 - <<'PY_DRILL'
           import json, pathlib, sys
           path = pathlib.Path("../release-evidence/backup-drill.json")

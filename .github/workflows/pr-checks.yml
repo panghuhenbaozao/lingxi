@@ -41,14 +41,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Node tests (Worker + Pages proxy, no third-party deps)
-        run: node --test Tests/*.mjs
+      - name: Node syntax & unit tests (Worker + Pages proxy, no third-party deps)
+        run: |
+          node --check CloudflareWorker/src/worker.js
+          node --check CloudflareWorker/src/dashboard.js
+          node --check CloudflareWorker/src/access.js
+          node --check CloudflareWorker/pages/_worker.js
+          node --test Tests/*.mjs
 
       - name: Python unit tests (contract, probe, release evidence, guardrails)
         run: python -m unittest discover -s Tests -p "test_*.py" -v
 
-      - name: Structural guardrails
-        run: python -X utf8 -B Tools/ci_guardrails.py
+      - name: Swift static integrity, guardrails, docs stats & D1 migration guard
+        run: |
+          python -X utf8 -B Tools/verify_swift_integrity.py
+          python -X utf8 -B Tools/ci_guardrails.py
+          python -X utf8 -B Tools/check_docs_stats.py
+          python -X utf8 -B Tools/check_d1_migrations.py CloudflareWorker/migrations
 
       - name: Python reference backend self-test
         run: python Server/lingxi_server.py --self-test

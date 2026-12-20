@@ -67,6 +67,8 @@ class GuardrailTests(unittest.TestCase):
         rejected = 'fatalError("boom")'
         self.assertTrue(ci_guardrails.FATAL_ERROR_OK.search(allowed))
         self.assertFalse(ci_guardrails.FATAL_ERROR_OK.search(rejected))
+        self.assertEqual([], ci_guardrails.forbidden_errors_for_file("Shared/Sample.swift", '// do not call fatalError("boom")\n'))
+        self.assertEqual(1, len(ci_guardrails.forbidden_errors_for_file("Shared/Sample.swift", 'fatalError("boom")\n')))
 
     def test_design_md_changelog_is_rejected(self):
         self.assertEqual([], ci_guardrails.design_doc_errors("# Design\n\n## 1. Rules\n"))
@@ -96,7 +98,10 @@ class WorkflowGuardrailTests(unittest.TestCase):
         text = _workflow_text("pr-checks.yml")
         self.assertIn("node --test Tests/*.mjs", text)
         self.assertIn('python -m unittest discover -s Tests -p "test_*.py"', text)
+        self.assertIn("python -X utf8 -B Tools/verify_swift_integrity.py", text)
         self.assertIn("python -X utf8 -B Tools/ci_guardrails.py", text)
+        self.assertIn("python -X utf8 -B Tools/check_docs_stats.py", text)
+        self.assertIn("python -X utf8 -B Tools/check_d1_migrations.py CloudflareWorker/migrations", text)
         self.assertIn("python Server/lingxi_server.py --self-test", text)
         self.assertIn("yaml.safe_load", text)
         self.assertIn("json.loads", text)
@@ -246,11 +251,15 @@ class ReleaseOpsHardeningTests(unittest.TestCase):
 
     def test_deploy_worker_guards_pre_deploy_migrations_before_apply(self):
         data = _yaml_workflow("deploy-worker.yml")
+        guard_script = (ROOT / "Tools" / "check_d1_migrations.py").read_text(encoding="utf-8")
+        for needle in ("DROP TABLE", "DROP COLUMN", "RENAME TO", "DELETE FROM", "ALTER TABLE"):
+            self.assertIn(needle, guard_script)
+        self.assertIn("migrations_post_deploy", guard_script)
         for job_name in ("deploy-staging", "deploy-production"):
             job = data["jobs"][job_name]
             runs = [step.get("run", "") for step in job["steps"]]
             guard_idx = next(
-                (i for i, run in enumerate(runs) if "PY_GUARD" in run),
+                (i for i, run in enumerate(runs) if "check_d1_migrations.py" in run),
                 None,
             )
             self.assertIsNotNone(guard_idx, f"{job_name}: migration guard step missing")
@@ -260,14 +269,10 @@ class ReleaseOpsHardeningTests(unittest.TestCase):
             )
             self.assertIsNotNone(apply_idx, f"{job_name}: migrations apply step missing")
             self.assertLess(guard_idx, apply_idx, f"{job_name}: guard must run before migrations apply")
-            guard_run = runs[guard_idx]
-            for needle in ("DROP TABLE", "DROP COLUMN", "RENAME TO", "DELETE FROM", "ALTER TABLE"):
-                self.assertIn(needle, guard_run)
-            self.assertIn("migrations_post_deploy", guard_run)
         # Production bookmark is captured before the guard and before migrations apply.
         production = _job_block(_workflow_text("deploy-worker.yml"), "deploy-production")
         bookmark_idx = production.index("d1-time-travel-bookmark.json")
-        guard_idx = production.index("PY_GUARD")
+        guard_idx = production.index("check_d1_migrations.py")
         apply_idx = production.index("npx wrangler d1 migrations apply")
         self.assertLess(bookmark_idx, guard_idx)
         self.assertLess(guard_idx, apply_idx)
@@ -279,8 +284,8 @@ class ReleaseOpsHardeningTests(unittest.TestCase):
         data = _yaml_workflow("deploy-worker.yml")
         guard_runs = _job_step_runs(data["jobs"]["deploy-production"], "预部署迁移破坏性语句守卫")
         self.assertEqual(1, len(guard_runs))
-        run = guard_runs[0]
-        snippet = run.split("<<'PY_GUARD'\n", 1)[1].split("\nPY_GUARD", 1)[0]
+        self.assertIn("check_d1_migrations.py", guard_runs[0])
+        guard_path = ROOT / "Tools" / "check_d1_migrations.py"
         safe_sql = (
             "-- comment mentioning DROP TABLE and DELETE FROM is fine\n"
             "ALTER TABLE passkey_challenges ADD COLUMN mode TEXT NOT NULL DEFAULT 'login';\n"
@@ -299,7 +304,7 @@ class ReleaseOpsHardeningTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             (root / "0001_safe.sql").write_text(safe_sql, encoding="utf-8")
             result = subprocess.run(
-                [sys.executable, "-X", "utf8", "-", str(root)], input=snippet, text=True, encoding="utf-8", capture_output=True
+                [sys.executable, "-X", "utf8", "-B", str(guard_path), str(root)], text=True, encoding="utf-8", capture_output=True
             )
             self.assertEqual(0, result.returncode, result.stdout + result.stderr)
             for index, (sql, expected) in enumerate(cases.items()):
@@ -307,7 +312,7 @@ class ReleaseOpsHardeningTests(unittest.TestCase):
                 case_dir.mkdir()
                 (case_dir / "0002_case.sql").write_text(sql + "\n", encoding="utf-8")
                 case_result = subprocess.run(
-                    [sys.executable, "-X", "utf8", "-", str(case_dir)], input=snippet, text=True, encoding="utf-8", capture_output=True
+                    [sys.executable, "-X", "utf8", "-B", str(guard_path), str(case_dir)], text=True, encoding="utf-8", capture_output=True
                 )
                 self.assertEqual(expected == 0, case_result.returncode == 0, sql + case_result.stdout)
 
