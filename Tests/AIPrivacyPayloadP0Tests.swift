@@ -438,7 +438,8 @@ final class AIPrivacyPayloadP0Tests: PrivacyIsolatedTestCase {
     func testShieldRedactsLingxiTokensAndBearerHeaders() {
         let input = "Authorization: Bearer abcdef1234567890 access lxt.mock.token refresh lxr_abcdefghijkl key lx_live_abcdefghijkl short sk-ant-1234567890ab"
         let result = AIPrivacyShield.sanitize(input, style: .placeholder)
-        for raw in ("abcdef1234567890", "lxt.mock.token", "lxr_abcdefghijkl", "lx_live_abcdefghijkl", "sk-ant-1234567890ab") {
+        let secrets: [String] = ["abcdef1234567890", "lxt.mock.token", "lxr_abcdefghijkl", "lx_live_abcdefghijkl", "sk-ant-1234567890ab"]
+        for raw in secrets {
             XCTAssertFalse(result.sanitizedText.contains(raw), "shield leaked secret: \(raw)")
         }
         XCTAssertEqual(result.hits.filter { $0.category == "API 密钥" }.count, 5)
