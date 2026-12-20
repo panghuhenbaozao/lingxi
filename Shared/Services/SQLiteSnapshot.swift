@@ -3,11 +3,12 @@ import SQLite3
 
 enum SQLiteSnapshot {
     enum SnapshotError: LocalizedError {
-        case invalid, unavailable
+        case invalid, unavailable, copyFailed
         var errorDescription: String? {
             switch self {
             case .invalid: return "数据库备份无效或缺少必要的数据表，原库未替换。"
             case .unavailable: return "数据库正忙或快照写入失败，请稍后重试。"
+            case .copyFailed: return "数据库快照写入或关闭失败，请稍后重试。"
             }
         }
     }
