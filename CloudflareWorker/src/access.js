@@ -72,9 +72,16 @@ async function fetchAccessJwks(env, team, forceRefresh = false) {
     return accessJwksCache.keys;
   }
 
-  const resp = await fetch(`https://${team}.cloudflareaccess.com/cdn-cgi/access/certs`, {
-    headers: { Accept: "application/json" }
-  });
+  let resp;
+  try {
+    const fetchOpts = { headers: { Accept: "application/json" } };
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      fetchOpts.signal = AbortSignal.timeout(5000);
+    }
+    resp = await fetch(`https://${team}.cloudflareaccess.com/cdn-cgi/access/certs`, fetchOpts);
+  } catch {
+    throw { status: 503, code: "ACCESS_KEY_UNAVAILABLE", message: "无法连接 Cloudflare Access 公钥服务，已启用 fail-closed 保护" };
+  }
   if (!resp.ok) {
     throw { status: 503, code: "ACCESS_KEY_UNAVAILABLE", message: "无法获取 Cloudflare Access 公钥，已启用 fail-closed 保护" };
   }

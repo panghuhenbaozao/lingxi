@@ -21,6 +21,42 @@
 const UPSTREAM_ORIGIN = "https://lingxi-cloud.1455952.workers.dev";
 const PROXY_HEADER = "X-Lingxi-Pages-Proxy";
 const PROXY_VERSION = "v1";
+const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
+
+async function readLimitedBody(request, maxBytes) {
+  const cl = request.headers.get("content-length");
+  if (cl !== null) {
+    const declared = Number(cl);
+    if (!Number.isFinite(declared) || declared < 0 || declared > maxBytes) {
+      return null;
+    }
+  }
+  if (!request.body || typeof request.body.getReader !== "function") {
+    const buf = await request.arrayBuffer();
+    return buf.byteLength <= maxBytes ? buf : null;
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch {}
+      return null;
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
 
 function upstreamURL(requestURL) {
   const incoming = new URL(requestURL);
@@ -53,7 +89,11 @@ export default {
       redirect: "manual",
     };
     if (request.method !== "GET" && request.method !== "HEAD") {
-      init.body = await request.arrayBuffer();
+      const limitedBody = await readLimitedBody(request, MAX_PROXY_BODY_BYTES);
+      if (limitedBody === null) {
+        return proxyError(413, "PAYLOAD_TOO_LARGE", "请求体超过 2 MiB 大小限制");
+      }
+      init.body = limitedBody;
     }
 
     let upstream;

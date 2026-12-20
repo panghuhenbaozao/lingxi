@@ -949,3 +949,23 @@ test("Web 控制台退出登录：先 POST /api/v1/auth/logout 吊销服务端�
   assert.equal(run2.document.byId.get("me-badge").textContent, "未登录");
   assert.ok(!storage2.map.has("lx_cf_token"), "后端失败时本地令牌仍必须清除");
 });
+
+test("自托管 Server/dashboard.html：零内联事件、nonce 占位符、escHTML 防 XSS 与 Worker HTML no-store", async () => {
+  const serverHtml = readFileSync(new URL("../Server/dashboard.html", import.meta.url), "utf8");
+  assert.match(serverHtml, /<script\s+nonce="__CSP_NONCE__">/);
+  for (const handler of ["onclick", "oninput", "onkeydown", "onerror", "onload"]) {
+    assert.ok(!new RegExp(`\\b${handler}\\s*=`).test(serverHtml), `Server/dashboard.html 不得包含内联 ${handler}=`);
+  }
+  assert.ok(serverHtml.includes("escHTML(item.label)"), "renderSchemeAndAI 必须转义 item.label");
+  assert.ok(serverHtml.includes("escHTML(item.val)"), "renderSchemeAndAI 必须转义 item.val");
+  const scriptMatches = [...serverHtml.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)];
+  assert.equal(scriptMatches.length, 1);
+  assert.doesNotThrow(() => new vm.Script(scriptMatches[0][1]), "Server/dashboard.html 内联脚本必须可被编译");
+
+  const worker = await importWorker();
+  const res = await worker.default.fetch(new Request("https://lingxi.example/dashboard"), {
+    DB: { prepare: () => ({ bind() { return this; }, first: async () => null, all: async () => ({ results: [] }), run: async () => ({}) }) },
+    JWT_SECRET: "test-jwt-secret-1234567890"
+  });
+  assert.equal(res.headers.get("cache-control"), "no-store");
+});

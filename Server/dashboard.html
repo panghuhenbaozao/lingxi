@@ -312,11 +312,11 @@
       </div>
     </div>
     <div class="toolbar-actions">
-      <span class="badge"><span class="dot-green"></span> <span id="srv-status">服务在线 v4.0</span></span>
-      <button class="btn mono" id="lan-url-btn" onclick="copyLanURL()" title="点击复制 iPhone 局域网服务器地址">📱 探测局域网地址…</button>
-      <button class="btn" onclick="seedDemoData()">✨ 注入演示打字与词库样本</button>
-      <button class="btn" onclick="refreshDashboard()">↻ 刷新数据</button>
-      <button class="btn" onclick="toggleTheme()">◑ 亮/暗墨玉</button>
+      <span class="badge"><span class="dot-green"></span> <span id="srv-status">服务在线 v5.3</span></span>
+      <button class="btn mono" id="lan-url-btn" data-action="copyLanURL" title="点击复制 iPhone 局域网服务器地址">📱 探测局域网地址…</button>
+      <button class="btn" data-action="seedDemoData">✨ 注入演示打字与词库样本</button>
+      <button class="btn" data-action="refreshDashboard">↻ 刷新数据</button>
+      <button class="btn" data-action="toggleTheme">◑ 亮/暗墨玉</button>
     </div>
   </header>
 
@@ -362,25 +362,25 @@
         </div>
         <div class="input-row">
           <input id="relay-token" class="input input-mono" style="min-width:280px;flex:1;" value="" maxlength="128" autocomplete="off" spellcheck="false" placeholder="粘贴手机上的配对令牌 LXR2.xxxxxx.xxxx…" />
-          <button class="btn" onclick="connectRelayStream()">连接实时通道</button>
-          <button class="btn" onclick="sendDemoOTP()">💬 模拟发短信验证码到手机键盘</button>
+          <button class="btn" data-action="connectRelayStream">连接实时通道</button>
+          <button class="btn" data-action="sendDemoOTP">💬 模拟发短信验证码到手机键盘</button>
           <span class="badge" title="与 iOS ClipboardRelayCrypto 字节级互通：浏览器本地 HKDF-SHA256 + AES-256-GCM 加密，服务器不可见明文">🔒 强制 E2EE (LXRL2)</span>
         </div>
         <div class="input-row">
           <input id="relay-text" class="input" placeholder="输入要秒传到手机键盘顶栏的文字、链接或验证码…" />
-          <button class="btn btn-primary" onclick="pushRelayClipboard()">秒传到手机</button>
+          <button class="btn btn-primary" data-action="pushRelayClipboard">秒传到手机</button>
         </div>
-        <div style="margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:12px;">
+        <div style="margin-top:12px;padding:12px;border:1px solid var(--border-hairline);border-radius:12px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
             <strong style="font-size:13px;">⌨️ 电脑反向键盘（Windows/Mac 机械键盘 E2EE 直打进 iPhone）</strong>
             <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-slate);cursor:pointer;user-select:none;">
               <input id="rkb-enter" type="checkbox" checked /> Enter 直接发送（Shift+Enter 换行）
             </label>
           </div>
-          <textarea id="rkb-input" class="input" rows="3" style="width:100%;" placeholder="在电脑打完直接按 Enter，经 LXRL2 端到端加密推送到 iPhone 键盘一键落入光标…" onkeydown="handleReverseKeyboardKey(event)"></textarea>
+          <textarea id="rkb-input" class="input" rows="3" style="width:100%;" placeholder="在电脑打完直接按 Enter，经 LXRL2 端到端加密推送到 iPhone 键盘一键落入光标…"></textarea>
           <div class="input-row" style="margin-top:8px;margin-bottom:0;justify-content:space-between;">
             <span id="rkb-meta" style="font-size:12px;color:var(--text-stone);">端到端加密通道待命 · 服务端不可见明文</span>
-            <button class="btn btn-primary" onclick="pushReverseKeyboard()">⌨️ 发送到 iPhone 光标</button>
+            <button class="btn btn-primary" data-action="pushReverseKeyboard">⌨️ 发送到 iPhone 光标</button>
           </div>
         </div>
         <div class="relay-feed" id="relay-feed">
@@ -431,7 +431,7 @@
         <div class="input-row" style="margin-bottom: 0;">
           <input id="new-pack-name" class="input" style="max-width: 170px;" placeholder="新词包名 (如：法律术语包)" />
           <input id="new-pack-tsv" class="input input-mono" placeholder="WowType TSV (如：fy	法院诉讼)" />
-          <button class="btn" onclick="publishCommunityPack()">+ 发布到社区仓</button>
+          <button class="btn" data-action="publishCommunityPack">+ 发布到社区仓</button>
         </div>
       </div>
     </section>
@@ -441,8 +441,8 @@
       <div class="card-header" style="flex-wrap: wrap;">
         <div class="card-title">👤 客户 / 用户打字习惯画像与智能引擎调优报表</div>
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <input id="profile-search" class="input" style="min-width:190px; padding:6px 10px; font-size:12px;" placeholder="搜索用户名、邮箱、方案或标签…" oninput="filterProfiles()" />
-          <button class="btn" style="padding:6px 12px; font-size:12px;" onclick="exportProfilesJSON()">📥 导出画像 JSON</button>
+          <input id="profile-search" class="input" style="min-width:190px; padding:6px 10px; font-size:12px;" placeholder="搜索用户名、邮箱、方案或标签…" />
+          <button class="btn" style="padding:6px 12px; font-size:12px;" data-action="exportProfilesJSON">📥 导出画像 JSON</button>
           <span class="badge">实时计算 · 零原文存储</span>
         </div>
       </div>
@@ -476,7 +476,7 @@
         </div>
         <div class="input-row">
           <input id="b2b-org" class="input" placeholder="输入企业客户名称 (如：灵犀企业版 SaaS)" />
-          <button class="btn btn-primary" onclick="createB2BClient()">+ 签发企业密钥 (lxb_live_...)</button>
+          <button class="btn btn-primary" data-action="createB2BClient">+ 签发企业密钥 (lxb_live_...)</button>
         </div>
         <div style="overflow-x: auto;">
           <table>
@@ -518,7 +518,7 @@
 
   <div id="toast" class="toast"></div>
 
-  <script>
+  <script nonce="__CSP_NONCE__">
     let lastOverviewData = null;
     let currentLanURL = '';
 
@@ -585,11 +585,32 @@
       root.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
     }
 
-    async function apiJSON(method, path, body = null, extraHeaders = {}) {
-      const opts = { method, headers: { 'Content-Type': 'application/json', ...extraHeaders } };
+    let memoryAdminToken = '';
+    async function apiJSON(method, path, body = null, extraHeaders = {}, _retried = false) {
+      const headers = { 'Content-Type': 'application/json', ...extraHeaders };
+      if (memoryAdminToken && !headers['X-Admin-Token']) {
+        headers['X-Admin-Token'] = memoryAdminToken;
+      }
+      const opts = { method, headers };
       if (body) opts.body = JSON.stringify(body);
       const res = await fetch(path, opts);
-      return await res.json();
+      let parsed = {};
+      try { parsed = await res.json(); } catch (_) {}
+      if (res.status === 401 && !_retried && typeof window.prompt === 'function') {
+        const entered = window.prompt('请输入管理员令牌（LINGXI_ADMIN_TOKEN），仅保存在当前标签页内存：');
+        if (entered && entered.trim()) {
+          memoryAdminToken = entered.trim();
+          return apiJSON(method, path, body, extraHeaders, true);
+        }
+        memoryAdminToken = '';
+      } else if (res.status === 401 && _retried) {
+        memoryAdminToken = '';
+      }
+      if (!res.ok) {
+        const msg = parsed?.error?.message || `HTTP ${res.status}`;
+        throw new Error(msg);
+      }
+      return parsed;
     }
 
     async function refreshDashboard() {
@@ -652,7 +673,7 @@
       entries.forEach(item => {
         const div = document.createElement('div');
         div.className = 'heat-cell';
-        div.innerHTML = `<div class="heat-title">${item.label}</div><div class="heat-val">${item.val}</div>`;
+        div.innerHTML = `<div class="heat-title">${escHTML(item.label)}</div><div class="heat-val">${escHTML(item.val)}</div>`;
         grid.appendChild(div);
       });
     }
@@ -762,7 +783,7 @@
           <td class="mono">${escHTML(c.keyPrefix)}</td>
           <td class="mono" style="font-size:11px">${escHTML(c.scopes)}</td>
           <td class="mono">${escHTML(c.callCount)} 次 / ${escHTML(c.billableUnits)} 单元</td>
-          <td><button class="btn" style="padding:4px 10px;font-size:11px" data-b2b-id="${escHTML(c.id)}" onclick="testB2BCall(this.dataset.b2bId)">模拟企业计费查询</button></td>
+          <td><button class="btn" style="padding:4px 10px;font-size:11px" data-action="testB2BCall" data-b2b-id="${escHTML(c.id)}">模拟企业计费查询</button></td>
         </tr>
       `).join('');
     }
@@ -1105,23 +1126,35 @@
     }
 
     async function createB2BClient() {
-      const org = document.getElementById('b2b-org').value.trim() || '灵犀企业分析客户';
-      const res = await apiJSON('POST', '/api/v1/b2b/clients', { org, scopes: 'profile:read,aggregate:read' });
-      document.getElementById('b2b-org').value = '';
-      showToast(`已签发企业密钥：${res.serviceKey}`);
-      refreshDashboard();
+      try {
+        const org = document.getElementById('b2b-org').value.trim() || '灵犀企业分析客户';
+        const res = await apiJSON('POST', '/api/v1/b2b/clients', { org, scopes: 'profile:read,aggregate:read' });
+        document.getElementById('b2b-org').value = '';
+        showToast(`已签发企业密钥：${res.serviceKey}`);
+        refreshDashboard();
+      } catch (e) {
+        showToast('签发失败：' + e.message);
+      }
     }
 
     async function testB2BCall(clientId) {
-      await apiJSON('POST', '/api/v1/b2b/simulate-query', { clientID: clientId });
-      showToast('已执行 B 端聚合画像查询并记入 180 天审计流水');
-      refreshDashboard();
+      try {
+        await apiJSON('POST', '/api/v1/b2b/simulate-query', { clientID: clientId });
+        showToast('已执行 B 端聚合画像查询并记入 180 天审计流水');
+        refreshDashboard();
+      } catch (e) {
+        showToast('查询失败：' + e.message);
+      }
     }
 
     async function seedDemoData() {
-      await apiJSON('POST', '/api/v1/dashboard/seed-demo', {});
-      showToast('✨ 已注入完整演示用户、打字习惯、易混音热力图与企业审计样本');
-      refreshDashboard();
+      try {
+        await apiJSON('POST', '/api/v1/dashboard/seed-demo', {});
+        showToast('✨ 已注入完整演示用户、打字习惯、易混音热力图与企业审计样本');
+        refreshDashboard();
+      } catch (e) {
+        showToast('注入失败：' + e.message);
+      }
     }
 
     async function publishCommunityPack() {
@@ -1131,16 +1164,43 @@
         showToast('请输入新词包名称与 TSV 词条内容');
         return;
       }
-      await apiJSON('POST', '/api/v1/community/packs', {
-        name,
-        category: '社区共创',
-        tsv: tsv.replace(/\t/g, '\t').replace(/\n/g, '\n')
-      });
-      document.getElementById('new-pack-name').value = '';
-      document.getElementById('new-pack-tsv').value = '';
-      showToast(`📦 已发布社区词包「${name}」，App 端可立即拉取订阅`);
-      refreshDashboard();
+      try {
+        await apiJSON('POST', '/api/v1/community/packs', {
+          name,
+          category: '社区共创',
+          tsv: tsv.replace(/\\t/g, '\t').replace(/\\n/g, '\n')
+        });
+        document.getElementById('new-pack-name').value = '';
+        document.getElementById('new-pack-tsv').value = '';
+        showToast(`📦 已发布社区词包「${name}」，App 端可立即拉取订阅`);
+        refreshDashboard();
+      } catch (e) {
+        showToast('发布失败：' + e.message);
+      }
     }
+
+    const ACTION_HANDLERS = {
+      copyLanURL,
+      seedDemoData,
+      refreshDashboard,
+      toggleTheme,
+      connectRelayStream,
+      sendDemoOTP,
+      pushRelayClipboard,
+      pushReverseKeyboard,
+      publishCommunityPack,
+      exportProfilesJSON,
+      createB2BClient,
+      testB2BCall: (el) => testB2BCall(el.dataset.b2bId)
+    };
+    document.addEventListener('click', (e) => {
+      const btn = e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-action]') : null;
+      if (!btn) return;
+      const fn = ACTION_HANDLERS[btn.dataset.action];
+      if (typeof fn === 'function') fn(btn);
+    });
+    document.getElementById('rkb-input')?.addEventListener('keydown', handleReverseKeyboardKey);
+    document.getElementById('profile-search')?.addEventListener('input', filterProfiles);
 
     refreshDashboard();
     if (lxRelayParseToken(document.getElementById('relay-token')?.value)) connectRelayStream();

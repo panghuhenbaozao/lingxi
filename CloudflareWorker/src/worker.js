@@ -107,7 +107,10 @@ const EVENT_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const ANALYTICS_CLIENT_TS_WINDOW_SEC = 7 * 86400;
 const B2B_AUDIT_RETENTION_SEC = 180 * 86400;
 const L3_REPLAY_WINDOW_SEC = 300;
+const MAX_L3_SEEN_NONCES = 10000;
 const L3_SEEN_NONCES = new Map();
+const initializedIdempotencyDBs = new WeakSet();
+const initializedAuthDBs = new WeakSet();
 
 const clampAnalyticsTimestamp = (raw, now) => {
   if (raw === undefined || raw === null || raw === "") return now;
@@ -127,11 +130,13 @@ const normalizeEventId = (raw) => {
 };
 
 async function ensureIdempotencyTable(env) {
+  if (env?.DB && typeof env.DB === "object" && initializedIdempotencyDBs.has(env.DB)) return;
   try {
     await env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS idempotency_keys (user_id TEXT NOT NULL, idem_key TEXT NOT NULL, endpoint TEXT NOT NULL, request_hash TEXT NOT NULL, status INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, idem_key))"
     ).run();
     await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created ON idempotency_keys(created_at)").run();
+    if (env?.DB && typeof env.DB === "object") initializedIdempotencyDBs.add(env.DB);
   } catch {
     // Migration 0006 covers production; test stubs may not implement DDL.
   }
@@ -157,12 +162,30 @@ async function purgeExpiredB2bAuditLogs(env, now) {
   }
 }
 
-function checkAndRecordL3Nonce(nonce, ts) {
-  const now = nowSec();
-  if (!Number.isFinite(ts) || Math.abs(now - ts) > L3_REPLAY_WINDOW_SEC) return false;
+function pruneL3Nonces(now) {
   for (const [k, exp] of L3_SEEN_NONCES) {
     if (exp < now) L3_SEEN_NONCES.delete(k);
   }
+  while (L3_SEEN_NONCES.size >= MAX_L3_SEEN_NONCES) {
+    const oldest = L3_SEEN_NONCES.keys().next().value;
+    if (oldest === undefined) break;
+    L3_SEEN_NONCES.delete(oldest);
+  }
+}
+
+function isL3NonceFresh(nonce, ts) {
+  const now = nowSec();
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > L3_REPLAY_WINDOW_SEC) return false;
+  if (L3_SEEN_NONCES.size > 0) {
+    const exp = L3_SEEN_NONCES.get(nonce);
+    if (exp !== undefined && exp >= now) return false;
+  }
+  return true;
+}
+
+function recordL3Nonce(nonce) {
+  const now = nowSec();
+  pruneL3Nonces(now);
   if (L3_SEEN_NONCES.has(nonce)) return false;
   L3_SEEN_NONCES.set(nonce, now + L3_REPLAY_WINDOW_SEC);
   return true;
@@ -224,11 +247,12 @@ async function verifyL3RequestIfPresent(request, method, env) {
   }
   if (!signingSecret) signingSecret = String(env?.LINGXI_L3_SIGNING_SECRET || env?.L3_SIGNING_SECRET || "").trim();
   if (!signingSecret) return reject();
-  if (!checkAndRecordL3Nonce(nonceHdr, ts)) return reject();
+  if (!isL3NonceFresh(nonceHdr, ts)) return reject();
   const maxBytes = new URL(request.url).pathname.startsWith("/api/v1/auth/") ? MAX_AUTH_BODY_BYTES : MAX_BODY_BYTES;
   const rawBody = await readRequestBodyLimited(request, maxBytes);
   const expected = await hmacSha256Hex(`${rawBody}|${ts}|${nonceHdr}`, signingSecret);
   if (!ctEqualSecret(expected, sigHdr.trim())) return reject();
+  if (!recordL3Nonce(nonceHdr)) return reject();
   return null;
 }
 
@@ -290,6 +314,7 @@ function derToP1363(der) {
 }
 
 async function ensureAuthTables(env) {
+  if (env?.DB && typeof env.DB === "object" && initializedAuthDBs.has(env.DB)) return;
   const bestEffort = async (sql) => {
     try {
       await env.DB.prepare(sql).run();
@@ -316,6 +341,7 @@ async function ensureAuthTables(env) {
     "CREATE TABLE IF NOT EXISTS device_challenges (id TEXT PRIMARY KEY, hardware_id TEXT NOT NULL, nonce TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)"
   );
   await bestEffort("CREATE INDEX IF NOT EXISTS idx_device_challenges_expires ON device_challenges(expires_at)");
+  if (env?.DB && typeof env.DB === "object") initializedAuthDBs.add(env.DB);
 }
 
 async function ensurePasskeyTables(env) {
@@ -866,11 +892,18 @@ async function fetchAppleJwks(env, forceRefresh = false) {
   if (!forceRefresh && appleJwksCache.keys && now - appleJwksCache.fetchedAt < 3600) {
     return appleJwksCache.keys;
   }
-  const resp = await fetch("https://appleid.apple.com/auth/keys", {
-    headers: { Accept: "application/json" }
-  });
+  let resp;
+  try {
+    const fetchOpts = { headers: { Accept: "application/json" } };
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      fetchOpts.signal = AbortSignal.timeout(5000);
+    }
+    resp = await fetch("https://appleid.apple.com/auth/keys", fetchOpts);
+  } catch {
+    throw { status: 503, code: "APPLE_KEY_UNAVAILABLE", message: "无法连接 Apple 公钥服务，请稍后重试" };
+  }
   if (!resp.ok) {
-    throw { status: 401, code: "INVALID_APPLE_TOKEN", message: "无法获取 Apple 公钥以校验身份令牌" };
+    throw { status: 503, code: "APPLE_KEY_UNAVAILABLE", message: "无法获取 Apple 公钥以校验身份令牌" };
   }
   const data = await resp.json();
   const keys = Array.isArray(data?.keys) ? data.keys : [];
@@ -972,8 +1005,13 @@ async function verifyAppleIdentityToken(env, rawToken, claimedUser = "", rawNonc
 async function resolveAuth(req, env) {
   const ah = req.headers.get("Authorization") || "";
   if (ah.startsWith("Bearer ")) {
+    const bearerToken = ah.slice(7).trim();
+    if (bearerToken.startsWith("lx_live_")) {
+      const u = await env.DB.prepare("SELECT * FROM users WHERE api_key_hash = ?").bind(await sha256(bearerToken)).first();
+      if (u) return { user: u, deviceId: "api-key-client", sessionID: null, authMethod: "api-key" };
+    }
     const sec = requireJwtSecret(env);
-    const p = await verifyToken(ah.slice(7).trim(), sec);
+    const p = await verifyToken(bearerToken, sec);
     const sid = p && typeof p.sid === "string" ? p.sid.trim() : "";
     if (p && p.sub && sid) {
       const sess = await env.DB.prepare(
@@ -1024,14 +1062,18 @@ async function issueSession(env, user, devId, rawKey = null) {
   return out;
 }
 
-async function recomputeProfile(env, uid) {
+async function recomputeProfile(env, uid, domainAffinityOverride = null) {
   const now = nowSec();
   const evs = (await env.DB.prepare("SELECT * FROM typing_habit_events WHERE user_id = ? ORDER BY started_at DESC LIMIT 500").bind(uid).all()).results || [];
   const ais = (await env.DB.prepare("SELECT * FROM ai_api_usage_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 300").bind(uid).all()).results || [];
-  const ex = await env.DB.prepare("SELECT domain_affinity_json FROM user_typing_profiles WHERE user_id = ?").bind(uid).first();
   let da = { primaryDomain: "综合通用", domainScores: {}, analyzedWordCount: 0, avgLexiconWordLength: 0, preferredTone: "自然流畅", topTerms: [] };
-  if (ex && ex.domain_affinity_json) {
-    try { da = { ...da, ...JSON.parse(ex.domain_affinity_json) }; } catch {}
+  if (domainAffinityOverride && typeof domainAffinityOverride === "object") {
+    da = { ...da, ...domainAffinityOverride };
+  } else {
+    const ex = await env.DB.prepare("SELECT domain_affinity_json FROM user_typing_profiles WHERE user_id = ?").bind(uid).first();
+    if (ex && ex.domain_affinity_json) {
+      try { da = { ...da, ...JSON.parse(ex.domain_affinity_json) }; } catch {}
+    }
   }
 
   let tc = 0, tw = 0, td = 0, tdel = 0, tul = 0, tgl = 0, ttp = 0, peak = 0;
@@ -1208,6 +1250,18 @@ export default {
       await purgeExpiredRateLimitWindows(env, now);
       await purgeExpiredIdempotencyKeys(env, now);
       await purgeExpiredB2bAuditLogs(env, now);
+      for (const sql of [
+        "DELETE FROM auth_sessions WHERE expires_at <= ?",
+        "DELETE FROM passkey_challenges WHERE expires_at <= ?",
+        "DELETE FROM auth_codes WHERE expires_at <= ?",
+        "DELETE FROM device_challenges WHERE expires_at <= ?"
+      ]) {
+        try {
+          await env.DB.prepare(sql).bind(now).run();
+        } catch {
+          // Best-effort cleanup across optional auth tables.
+        }
+      }
     })();
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(run);
     else await run;
@@ -1295,7 +1349,7 @@ async function dispatchRequest(request, env, requestId) {
         const nonce = newCspNonce();
         return new Response(renderDashboardHTML(nonce), {
           status: 200,
-          headers: { "Content-Type": "text/html; charset=utf-8", ...CORS, ...htmlSecurityHeaders(nonce) }
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...CORS, ...htmlSecurityHeaders(nonce) }
         });
       }
       if (m === "GET" && (path === "/api/v1/health" || path === "/v1/health")) {
@@ -1324,9 +1378,12 @@ async function dispatchRequest(request, env, requestId) {
           for (const [k, v] of Object.entries(pj(r.confusion_matrix_json, {}))) cm[k] = (cm[k] || 0) + Number(v || 0);
           for (const [k, v] of Object.entries(pj(r.domain_affinity_json, {}).domainScores || {})) ds[k] = (ds[k] || 0) + Number(v || 0);
           for (const [k, v] of Object.entries(pj(r.ai_feature_breakdown_json, {}))) {
-            if (!ab[k]) ab[k] = { calls: 0, avgLatencyMs: 0 };
-            ab[k].calls += v.calls || 0;
-            ab[k].avgLatencyMs = v.avgLatencyMs || 0;
+            const c = Number(v?.calls || 0);
+            const lat = Number(v?.avgLatencyMs || 0);
+            if (!ab[k]) ab[k] = { calls: 0, avgLatencyMs: 0, _latSum: 0 };
+            ab[k].calls += c;
+            ab[k]._latSum += lat * c;
+            ab[k].avgLatencyMs = ab[k].calls > 0 ? Math.round(ab[k]._latSum / ab[k].calls) : 0;
           }
           profiles.push({
             userID: String(r.user_id || "").slice(0, 8) + "…",
@@ -1343,6 +1400,10 @@ async function dispatchRequest(request, env, requestId) {
             habitTags: pj(r.habit_tags_json, ["灵犀云端用户"]),
             tuningRecommendations: pj(r.tuning_recommendations_json, [])
           });
+        }
+
+        for (const item of Object.values(ab)) {
+          delete item._latSum;
         }
 
         return jres({
@@ -1414,7 +1475,12 @@ async function dispatchRequest(request, env, requestId) {
       if (m === "DELETE" && path.startsWith("/api/v1/community/packs/")) {
         const denied = await requireAdmin(request, env, "删除社区词包");
         if (denied) return denied;
-        const packId = decodeURIComponent(path.slice("/api/v1/community/packs/".length));
+        let packId;
+        try {
+          packId = decodeURIComponent(path.slice("/api/v1/community/packs/".length));
+        } catch {
+          return eres(400, "BAD_REQUEST", "无效的词包 ID 编码");
+        }
         await env.DB.prepare("DELETE FROM community_lexicons WHERE id=?").bind(packId).run();
         return jres({ ok: true, deleted: packId });
       }
@@ -1818,16 +1884,21 @@ async function dispatchRequest(request, env, requestId) {
             "INSERT INTO users (id,email,username,apple_sub,api_key_hash,api_key_prefix,e2ee_salt,created_at,updated_at,last_login_at) VALUES (?,?,'灵犀用户',?,?,?,?,?,?,?)"
           ).bind(uid, `apple_${subHash}@privaterelay.lingxi.ime`, sub, await sha256(rawKey), rawKey.slice(0, 14) + "...", randHex(32), now, now, now).run();
           u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(uid).first();
+        } else {
+          await env.DB.prepare("UPDATE users SET last_login_at=? WHERE id=?").bind(now, u.id).run();
         }
         return jres(await issueSession(env, u, dev, rawKey));
       }
 
       if (m === "POST" && path === "/api/v1/auth/refresh") {
         const b = await rjson(request, MAX_AUTH_BODY_BYTES), rt = String(b.refreshToken || "").trim();
-        const s = rt ? await env.DB.prepare("SELECT * FROM auth_sessions WHERE refresh_token_hash=? AND expires_at>?").bind(await sha256(rt), nowSec()).first() : null;
+        const now = nowSec();
+        const s = rt ? await env.DB.prepare("SELECT * FROM auth_sessions WHERE refresh_token_hash=? AND expires_at>?").bind(await sha256(rt), now).first() : null;
         if (!s) return eres(401, "INVALID_REFRESH", "会话已过期，请重新登录");
         const u = await env.DB.prepare("SELECT * FROM users WHERE id=?").bind(s.user_id).first();
-        await env.DB.prepare("DELETE FROM auth_sessions WHERE token_id=?").bind(s.token_id).run();
+        const del = await env.DB.prepare("DELETE FROM auth_sessions WHERE token_id=?").bind(s.token_id).run();
+        if (rowChanges(del) !== 1) return eres(401, "INVALID_REFRESH", "会话已失效或已被刷新，请重新登录");
+        if (!u) return eres(401, "USER_NOT_FOUND", "账号不存在或已注销");
         return jres(await issueSession(env, u, s.device_id));
       }
 
@@ -2077,9 +2148,7 @@ async function dispatchRequest(request, env, requestId) {
         } else {
           daObj = { primaryDomain: "综合通用", domainScores: {}, analyzedWordCount: 0, avgLexiconWordLength: 0, preferredTone: String(b.preferredTone || "自然流畅"), topTerms: [] };
         }
-        await recomputeProfile(env, a.user.id);
-        await env.DB.prepare("UPDATE user_typing_profiles SET domain_affinity_json=?, updated_at=? WHERE user_id=?").bind(JSON.stringify(daObj), nowSec(), a.user.id).run();
-        return jres({ ok: true, profile: await recomputeProfile(env, a.user.id) });
+        return jres({ ok: true, profile: await recomputeProfile(env, a.user.id, daObj) });
       }
 
       if (m === "GET" && path === "/api/v1/analytics/habits") {

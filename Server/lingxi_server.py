@@ -860,6 +860,9 @@ class JWTCodec:
 class SlidingWindowRateLimiter:
     """L4 三维滑动时间窗限流器（支持按 IP / user_id / api_client 限流）。"""
 
+    MAX_BUCKETS = 10000
+    MAX_SEEN_NONCES = 10000
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._buckets: Dict[str, List[float]] = {}
@@ -869,6 +872,12 @@ class SlidingWindowRateLimiter:
         now = time.time()
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._buckets) >= self.MAX_BUCKETS and key not in self._buckets:
+                stale = [k for k, vals in self._buckets.items() if not vals or vals[-1] <= cutoff]
+                for k in stale:
+                    del self._buckets[k]
+                while len(self._buckets) >= self.MAX_BUCKETS:
+                    self._buckets.pop(next(iter(self._buckets)))
             history = [t for t in self._buckets.get(key, []) if t > cutoff]
             if len(history) >= max_calls:
                 self._buckets[key] = history
@@ -877,45 +886,87 @@ class SlidingWindowRateLimiter:
             self._buckets[key] = history
             return True
 
-    def check_and_record_nonce(self, nonce: str, ts: int) -> bool:
-        """L3: 5 分钟时间窗 + Nonce 防重放校验。"""
+    def is_nonce_fresh(self, nonce: str, ts: int) -> bool:
+        """L3: 检查时间戳窗口与 nonce 是否未出现过（不写入，避免未验签预投毒）。"""
         now = time.time()
         if abs(now - ts) > REPLAY_WINDOW_SECONDS:
             return False
+        with self._lock:
+            exp = self._seen_nonces.get(nonce)
+            if exp is not None and exp >= now:
+                return False
+            return True
+
+    def record_nonce(self, nonce: str) -> bool:
+        """L3: 验签通过后登记 nonce，防止 5 分钟窗内重放并限制内存上限。"""
+        now = time.time()
         with self._lock:
             expired = [k for k, exp in self._seen_nonces.items() if exp < now]
             for k in expired:
                 del self._seen_nonces[k]
             if nonce in self._seen_nonces:
                 return False
+            while len(self._seen_nonces) >= self.MAX_SEEN_NONCES:
+                self._seen_nonces.pop(next(iter(self._seen_nonces)))
             self._seen_nonces[nonce] = now + REPLAY_WINDOW_SECONDS
             return True
+
+    def check_and_record_nonce(self, nonce: str, ts: int) -> bool:
+        """L3: 5 分钟时间窗 + Nonce 防重放校验（兼容直接调用方）。"""
+        if not self.is_nonce_fresh(nonce, ts):
+            return False
+        return self.record_nonce(nonce)
 
 
 class ClipboardRelayHub:
     """跨设备剪贴板实时推流广播中心（按 channel_id 哈希分组唤醒，不接触密钥或明文）。"""
 
+    MAX_CHANNELS = 4096
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._conds: Dict[str, threading.Condition] = {}
         self._latest_seq: Dict[str, int] = {}
+        self._last_touch: Dict[str, float] = {}
+
+    def _prune_if_needed_locked(self, active_channel: str) -> None:
+        if len(self._conds) < self.MAX_CHANNELS or active_channel in self._conds:
+            return
+        now = time.time()
+        stale = [k for k, ts in self._last_touch.items() if now - ts > 600 and k != active_channel]
+        for k in stale:
+            self._conds.pop(k, None)
+            self._latest_seq.pop(k, None)
+            self._last_touch.pop(k, None)
+        while len(self._conds) >= self.MAX_CHANNELS:
+            oldest = min((k for k in self._last_touch if k != active_channel), key=lambda k: self._last_touch[k], default=None)
+            if oldest is None:
+                break
+            self._conds.pop(oldest, None)
+            self._latest_seq.pop(oldest, None)
+            self._last_touch.pop(oldest, None)
 
     def notify(self, channel_id: str, item_id: int) -> None:
         with self._lock:
+            self._prune_if_needed_locked(channel_id)
             cond = self._conds.setdefault(channel_id, threading.Condition())
             self._latest_seq[channel_id] = item_id
+            self._last_touch[channel_id] = time.time()
         with cond:
             cond.notify_all()
 
     def wait_for_update(self, channel_id: str, last_seq: int, timeout: float = 15.0) -> int:
         with self._lock:
+            self._prune_if_needed_locked(channel_id)
             cond = self._conds.setdefault(channel_id, threading.Condition())
+            self._last_touch[channel_id] = time.time()
             cur = self._latest_seq.get(channel_id, 0)
             if cur > last_seq:
                 return cur
         with cond:
             cond.wait(timeout=timeout)
         with self._lock:
+            self._last_touch[channel_id] = time.time()
             return self._latest_seq.get(channel_id, last_seq)
 
 
@@ -2625,36 +2676,45 @@ class LingxiDatabase:
             finally:
                 conn.close()
 
-    def ingest_api_usage(self, user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def ingest_api_usage_batch(self, user_id: str, payloads: List[Dict[str, Any]]) -> Dict[str, Any]:
         now = int(time.time())
-        event_id = normalize_event_id(payload.get("eventID"))
-        created_at = clamp_analytics_timestamp(payload.get("createdAt"), now)
-        feature = str(payload.get("feature", "ai_polish")).strip() or "ai_polish"
-        provider = str(payload.get("provider", "gemini")).strip() or "gemini"
-        target_lang = str(payload.get("targetLang", "英文")).strip() or "英文"
-        formal_tone = 1 if payload.get("formalTone", False) else 0
-        input_chars = max(0, int(payload.get("inputChars", 0)))
-        output_chars = max(0, int(payload.get("outputChars", 0)))
-        latency_ms = max(0, int(payload.get("latencyMs", 0)))
+        rows: List[Tuple[Any, ...]] = []
+        for payload in payloads:
+            if not isinstance(payload, dict):
+                continue
+            event_id = normalize_event_id(payload.get("eventID"))
+            created_at = clamp_analytics_timestamp(payload.get("createdAt"), now)
+            feature = str(payload.get("feature", "ai_polish")).strip() or "ai_polish"
+            provider = str(payload.get("provider", "gemini")).strip() or "gemini"
+            target_lang = str(payload.get("targetLang", "英文")).strip() or "英文"
+            formal_tone = 1 if payload.get("formalTone", False) else 0
+            input_chars = max(0, int(payload.get("inputChars", 0)))
+            output_chars = max(0, int(payload.get("outputChars", 0)))
+            latency_ms = max(0, int(payload.get("latencyMs", 0)))
+            rows.append((user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars, latency_ms, created_at, event_id))
 
         with self._lock:
             conn = self._connect()
             try:
                 self._require_analytics_consent(conn, user_id)
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO ai_api_usage_logs
-                        (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars,
-                         latency_ms, created_at, event_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars, latency_ms, created_at, event_id),
-                )
+                if rows:
+                    conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO ai_api_usage_logs
+                            (user_id, feature, provider, target_lang, formal_tone, input_chars, output_chars,
+                             latency_ms, created_at, event_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
                 profile = self._recompute_user_profile(conn, user_id, now)
                 conn.commit()
                 return profile
             finally:
                 conn.close()
+
+    def ingest_api_usage(self, user_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.ingest_api_usage_batch(user_id, [payload])
 
     def _recompute_user_profile(self, conn: sqlite3.Connection, user_id: str, now: int) -> Dict[str, Any]:
         agg = conn.execute(
@@ -3408,8 +3468,12 @@ class LingxiDatabase:
 
                 ab = json.loads(r["ai_feature_breakdown_json"] or "{}")
                 for k, v in ab.items():
-                    cur = ai_agg.setdefault(k, {"calls": 0, "avgLatencyMs": int(v.get("avgLatencyMs", 0))})
-                    cur["calls"] += int(v.get("calls", 0))
+                    calls_n = int(v.get("calls", 0))
+                    lat_ms = int(v.get("avgLatencyMs", 0))
+                    cur = ai_agg.setdefault(k, {"calls": 0, "avgLatencyMs": 0, "_latSum": 0})
+                    cur["calls"] += calls_n
+                    cur["_latSum"] += lat_ms * calls_n
+                    cur["avgLatencyMs"] = int(round(cur["_latSum"] / cur["calls"])) if cur["calls"] > 0 else 0
 
                 cm = json.loads(r["confusion_matrix_json"] or "{}") if "confusion_matrix_json" in r.keys() else {}
                 for k, v in cm.items():
@@ -3473,6 +3537,9 @@ class LingxiDatabase:
                 for r in conn.execute("SELECT * FROM b2b_audit_logs ORDER BY created_at DESC LIMIT 15").fetchall()
             ]
 
+            for item in ai_agg.values():
+                item.pop("_latSum", None)
+
             return {
                 "version": SERVER_VERSION,
                 "stats": {
@@ -3498,9 +3565,9 @@ class LingxiDatabase:
                         "name": p["name"],
                         "category": p["category"],
                         "version": p["version"],
-                        "wordCount": len([ln for ln in p["tsv"].splitlines() if ln and not ln.startswith("#")]),
+                        "wordCount": int(p.get("wordCount", len([ln for ln in str(p.get("tsv", "")).splitlines() if ln.strip() and not ln.startswith("#")]))),
                     }
-                    for p in COMMUNITY_LEXICON_PACKS
+                    for p in self.list_community_packs()
                 ],
                 "profiles": profiles_list,
                 "b2bClients": b2b_clients,
@@ -3646,9 +3713,15 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
     def _client_ip(self) -> str:
         return self.client_address[0] if self.client_address else "127.0.0.1"
 
-    def _cors_origin(self) -> str:
-        origin = os.environ.get("LINGXI_CORS_ORIGIN", "*").strip()
-        return origin if origin else "*"
+    def _cors_origin(self) -> Tuple[Optional[str], bool]:
+        raw_cfg = os.environ.get("LINGXI_CORS_ORIGIN", "*").strip()
+        if not raw_cfg or raw_cfg == "*":
+            return "*", False
+        allow = [s.strip() for s in raw_cfg.split(",") if s.strip()]
+        req_origin = (self.headers.get("Origin") or "").strip() if hasattr(self, "headers") else ""
+        if req_origin and req_origin in allow:
+            return req_origin, True
+        return None, True
 
     def _resolve_request_id(self) -> str:
         cached = getattr(self, "_cached_request_id", None)
@@ -3666,10 +3739,9 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, data: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self._send_json_bytes(status, body, extra_headers)
         capture = getattr(self, "_idem_capture", None)
-        # Only successful (2xx) responses are persisted: failed/transient responses (4xx/429)
-        # must not poison the key for 24h and should be retryable without side effects.
+        # Persist BEFORE flushing HTTP response so immediate client retries see the stored record.
+        # Only successful (2xx) responses are persisted: 4xx/429 must not poison the key for 24h.
         if capture is not None and 200 <= int(status) < 300 and not capture.get("stored"):
             capture["stored"] = True
             self._idem_capture = None
@@ -3683,14 +3755,19 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                     body.decode("utf-8"),
                 )
             except Exception:
-                # Best-effort persistence: never fail the already-sent response.
+                # Best-effort persistence: response must still be returned.
                 pass
+        self._send_json_bytes(status, body, extra_headers)
 
     def _send_json_bytes(self, status: int, body: bytes, extra_headers: Optional[Dict[str, str]] = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+        cors_origin, vary_origin = self._cors_origin()
+        if cors_origin:
+            self.send_header("Access-Control-Allow-Origin", cors_origin)
+        if vary_origin:
+            self.send_header("Vary", "Origin")
         self.send_header(
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, X-API-Key, X-Admin-Token, X-Service-Key, X-Lingxi-Timestamp, X-Lingxi-Nonce, X-Lingxi-Signature, X-Relay-Channel-Secret, Idempotency-Key",
@@ -3711,6 +3788,7 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
         body = html_text.encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Frame-Options", "DENY")
         script_src = (
@@ -3838,11 +3916,13 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             )
         if not signing_secret:
             return False
-        if not self.db.limiter.check_and_record_nonce(nonce_hdr, ts_val):
+        if not self.db.limiter.is_nonce_fresh(nonce_hdr, ts_val):
             return False
         msg = raw_body + f"|{ts_val}|{nonce_hdr}".encode("utf-8")
         expected = hmac.new(signing_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, sig_hdr.strip())
+        if not hmac.compare_digest(expected, sig_hdr.strip()):
+            return False
+        return self.db.limiter.record_nonce(nonce_hdr)
 
     def _is_admin_authorized(self) -> Tuple[bool, bool]:
         """检查环境变量 LINGXI_ADMIN_TOKEN；配置后管理与 B2B 签发接口强制鉴权。"""
@@ -3927,7 +4007,9 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
             # 1. Web 可视化控制台看板
             if path in ("/", "/dashboard"):
                 if DASHBOARD_HTML_PATH.exists():
-                    self._send_html(DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
+                    page_nonce = secrets.token_hex(16)
+                    html_doc = DASHBOARD_HTML_PATH.read_text(encoding="utf-8").replace("__CSP_NONCE__", page_nonce)
+                    self._send_html(html_doc, script_nonce=page_nonce)
                 else:
                     self._send_html("<h1>Lingxi Cloud Dashboard</h1>")
                 return
@@ -4048,7 +4130,11 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
-                self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+                cors_origin, vary_origin = self._cors_origin()
+                if cors_origin:
+                    self.send_header("Access-Control-Allow-Origin", cors_origin)
+                if vary_origin:
+                    self.send_header("Vary", "Origin")
                 self._send_security_headers()
                 self.end_headers()
                 try:
@@ -4520,11 +4606,10 @@ class LingxiHTTPRequestHandler(BaseHTTPRequestHandler):
                     for log_item in raw_logs:
                         if isinstance(log_item, dict):
                             normalize_event_id(log_item.get("eventID"))
-                    profile: Dict[str, Any] = {}
-                    for log_item in raw_logs:
-                        if isinstance(log_item, dict):
-                            profile = self.db.ingest_api_usage(user_id, log_item)
-                    if not profile:
+                    dict_logs = [item for item in raw_logs if isinstance(item, dict)]
+                    if dict_logs:
+                        profile = self.db.ingest_api_usage_batch(user_id, dict_logs)
+                    else:
                         profile = self.db.get_typing_habit_profile(user_id)
                 else:
                     profile = self.db.ingest_api_usage(user_id, body)

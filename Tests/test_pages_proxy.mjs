@@ -104,3 +104,21 @@ test("returns 502 JSON with proxy marker when upstream fetch throws", async () =
   assert.equal(response.headers.get(PROXY_HEADER), "v1");
   assert.equal(body.error.code, "UPSTREAM_UNAVAILABLE");
 });
+
+test("rejects POST bodies larger than 2 MiB with 413 without calling upstream", async () => {
+  let upstreamCalled = false;
+  globalThis.fetch = async () => {
+    upstreamCalled = true;
+    return new Response("ok");
+  };
+  const oversized = new Uint8Array(2 * 1024 * 1024 + 16);
+  const response = await proxy.fetch(new Request("https://lingxi-ime.pages.dev/api/v1/sync/push", {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: oversized,
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 413);
+  assert.equal(body.error.code, "PAYLOAD_TOO_LARGE");
+  assert.equal(upstreamCalled, false, "must reject oversized body before forwarding upstream");
+});

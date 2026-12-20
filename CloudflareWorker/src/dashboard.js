@@ -11,7 +11,7 @@ return `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>灵犀输入法 (Lingxi IME) · Cloudflare 云端全栈控制台 v4.2</title>
+<title>灵犀输入法 (Lingxi IME) · Cloudflare 云端全栈控制台 v5.3</title>
 <style>
 :root{
   --bg:#F2F3F7;--card:#FFFFFF;--surf:#F6F7FA;--line:#E4E7EE;--ink:#0A0A0A;--slate:#3B4252;--mut:#6E7480;
@@ -83,7 +83,7 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
     </div>
   </div>
   <div class="acts">
-    <span class="pill"><span class="dot"></span><span id="srv-st">D1 在线 v4.2.0</span></span>
+    <span class="pill"><span class="dot"></span><span id="srv-st">D1 在线 v5.3.0</span></span>
     <button class="btn mono" id="url-btn" data-action="copyOrigin">📱 复制接入地址</button>
     <button class="btn" data-action="seedDemo">✨ 注入完整演示数据</button>
     <button class="btn" data-action="refreshAll">↻ 刷新</button>
@@ -199,10 +199,10 @@ pre.tsv{background:var(--card);border:1px solid var(--line);border-radius:8px;pa
         <input id="relay-txt" class="in" placeholder="输入要秒传到 iPhone 键盘顶栏的长文本、网址或验证码…" />
         <button class="btn btn-p" data-action="pushRelay">🚀 立即秒传到手机</button>
       </div>
-      <div style="margin-top:12px;padding:12px;border:1px solid var(--bd);border-radius:12px;background:var(--bg2)">
+      <div style="margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surf)">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
           <div style="font-size:13px;font-weight:700">⌨️ 电脑反向键盘（Windows/Mac 机械键盘 E2EE 直打进 iPhone）</div>
-          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);cursor:pointer;user-select:none">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mut);cursor:pointer;user-select:none">
             <input id="rkb-enter" type="checkbox" checked /> Enter 直接发送（Shift+Enter 换行）
           </label>
         </div>
@@ -774,44 +774,73 @@ async function connectSSE() {
   if (st) st.textContent = '实时通道已连接 (' + tokenInfo.pairCode + ')';
   toast('已连接高熵配对通道：' + tokenInfo.pairCode);
   loadRelay();
-  let retryDelay = 800;
+  let retryDelay = 3000;
+  let serverRetryMs = 3000;
+  let lastRelaySig = null;
   while (SSE === ctrl) {
     let received = false;
+    let overrideWaitMs = 0;
     try {
       const res = await fetch('/api/v1/relay/stream', {
         method: 'GET',
         headers: { 'Accept': 'text/event-stream', 'X-Relay-Channel-Secret': tokenInfo.secret },
         signal: ctrl ? ctrl.signal : undefined
       });
-      if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
-        if (st) st.textContent = res.status === 401 || res.status === 403 ? '实时通道鉴权失败' : '实时通道不可用';
+      if (res.status === 401 || res.status === 403) {
+        if (st) st.textContent = '实时通道鉴权失败';
         return;
       }
-      if (st) st.textContent = '实时通道已连接 (' + tokenInfo.pairCode + ')';
-      retryDelay = 800;
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (SSE === ctrl) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        received = true;
-        buf += dec.decode(chunk.value || new Uint8Array(), { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\\n\\n')) >= 0) {
-          const frame = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          if (frame.split('\\n').some(line => line.indexOf('data:') === 0)) loadRelay();
+      if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+        const raRaw = res.headers && typeof res.headers.get === 'function' ? res.headers.get('Retry-After') : null;
+        const raSec = raRaw ? Number(raRaw) : NaN;
+        if (Number.isFinite(raSec) && raSec > 0) {
+          overrideWaitMs = Math.min(60000, Math.max(3000, Math.ceil(raSec * 1000)));
+        }
+        if (st) st.textContent = res.status === 429 ? '实时通道限流退避中' : '实时通道重连中 (' + tokenInfo.pairCode + ')';
+      } else {
+        if (st) st.textContent = '实时通道已连接 (' + tokenInfo.pairCode + ')';
+        retryDelay = serverRetryMs;
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        while (SSE === ctrl) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          received = true;
+          buf += dec.decode(chunk.value || new Uint8Array(), { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\\n\\n')) >= 0) {
+            const frame = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const lines = frame.split('\\n');
+            for (const line of lines) {
+              if (line.indexOf('retry:') === 0) {
+                const ms = parseInt(line.slice(6).trim(), 10);
+                if (Number.isFinite(ms) && ms > 0) {
+                  serverRetryMs = Math.min(60000, Math.max(3000, ms));
+                }
+              }
+            }
+            const dataLines = lines.filter(line => line.indexOf('data:') === 0).map(line => line.slice(5).trim());
+            if (dataLines.length > 0) {
+              const sig = dataLines.join('\\n');
+              if (sig !== lastRelaySig) {
+                lastRelaySig = sig;
+                loadRelay();
+              }
+            }
+          }
         }
       }
     } catch (_) {
       if (SSE !== ctrl) return;
     }
     if (SSE !== ctrl) return;
-    if (st) st.textContent = '实时通道重连中 (' + tokenInfo.pairCode + ')';
-    const wait = received ? retryDelay : Math.min(retryDelay * 2, 8000);
+    if (st && st.textContent.indexOf('限流') === -1) st.textContent = '实时通道重连中 (' + tokenInfo.pairCode + ')';
+    const baseWait = received ? Math.max(serverRetryMs, 3000) : Math.min(Math.max(retryDelay * 2, 3000), 30000);
+    const wait = overrideWaitMs > 0 ? Math.max(overrideWaitMs, baseWait) : baseWait;
     await new Promise(resolve => setTimeout(resolve, wait));
-    retryDelay = Math.min(retryDelay * 2, 8000);
+    retryDelay = received ? Math.max(serverRetryMs, 3000) : Math.min(Math.max(retryDelay * 2, 3000), 30000);
   }
 }
 

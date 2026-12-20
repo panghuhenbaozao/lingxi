@@ -649,3 +649,48 @@ test("CORS: env.CORS_ORIGIN allowlist reflects allowed origins only; default sta
   assert.equal(denied.headers.get("access-control-allow-origin"), null, "must never reflect arbitrary Origin");
   assert.equal(denied.headers.get("access-control-allow-credentials"), null);
 });
+
+test("L3 anti-poisoning, Bearer lx_live_ parity, and malformed packId 400", async () => {
+  const { DB, req } = await setup();
+  const user = seedUser(DB, { id: "u-l3-parity", email: "l3parity@lingxi.test" });
+
+  // Bearer lx_live_ should authenticate /api/v1/me identically to X-API-Key
+  const meByBearerKey = await req("GET", "/api/v1/me", undefined, { Authorization: `Bearer ${API_KEY}` });
+  assert.equal(meByBearerKey.status, 200, meByBearerKey.text);
+  assert.equal(meByBearerKey.body.user.userID, user.id);
+
+  // Forged L3 signature with nonce must NOT poison the nonce for a subsequent valid request
+  const bodyObj = { scope: "typing_analytics", granted: true };
+  const rawBody = JSON.stringify(bodyObj);
+  const ts = String(nowSec());
+  const nonce = `antipoison_${randomBytes(6).toString("hex")}`;
+  const forged = await req("POST", "/api/v1/compliance/consent", bodyObj, {
+    "X-API-Key": API_KEY,
+    "X-Lingxi-Timestamp": ts,
+    "X-Lingxi-Nonce": nonce,
+    "X-Lingxi-Signature": "0".repeat(64)
+  });
+  assert.equal(forged.status, 401);
+
+  const validSig = createHmac("sha256", API_KEY).update(`${rawBody}|${ts}|${nonce}`).digest("hex");
+  const valid = await req("POST", "/api/v1/compliance/consent", bodyObj, {
+    "X-API-Key": API_KEY,
+    "X-Lingxi-Timestamp": ts,
+    "X-Lingxi-Nonce": nonce,
+    "X-Lingxi-Signature": validSig
+  });
+  assert.equal(valid.status, 200, `forged attempt must not poison valid nonce: ${valid.text}`);
+
+  // Replay of valid nonce must now be rejected
+  const replay = await req("POST", "/api/v1/compliance/consent", bodyObj, {
+    "X-API-Key": API_KEY,
+    "X-Lingxi-Timestamp": ts,
+    "X-Lingxi-Nonce": nonce,
+    "X-Lingxi-Signature": validSig
+  });
+  assert.equal(replay.status, 401);
+
+  // Malformed percent encoding in packId must return 400 instead of 500
+  const badPack = await req("DELETE", "/api/v1/community/packs/%E0%A4%A", undefined, { "X-Admin-Token": ADMIN_TOKEN });
+  assert.equal(badPack.status, 400);
+});
