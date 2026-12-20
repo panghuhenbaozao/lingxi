@@ -54,6 +54,9 @@ extension KeyboardViewController {
             refreshToolbar()
         case .toggleLang:
             commitRawIfNeeded()
+            // 滑动切换语言也必须使旧候选学习撤销和输入撤销跨过语言边界失效。
+            lastSelectionUndo = nil
+            clearUndoBuffer()
             isEnglishMode.toggle()
             shiftState = .lowercase
             refreshUI()

@@ -41,6 +41,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python test dependencies
+        run: python -m pip install --quiet pyyaml
+
       - name: Node syntax & unit tests (Worker + Pages proxy, no third-party deps)
         run: |
           node --check CloudflareWorker/src/worker.js
@@ -64,7 +67,6 @@ jobs:
 
       - name: Validate workflow YAML and JSON files
         run: |
-          python -m pip install --quiet pyyaml
           python - <<'PY'
           import json
           import pathlib

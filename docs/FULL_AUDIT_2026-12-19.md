@@ -35,6 +35,8 @@
 | `python Tools/engine_prototype.py` | 核心 92/92，WowType regress 66/66 |
 | `python Tools/probe_backend.py`（只读 GET，2 次重试） | **FAIL：两个生产入口均暴露**，见 P0-1 |
 
+> 以上为 2026-12-19 审计当时数据。2026-12-20 修复后复测：Swift 静态完整性 295 文件/3 target、guardrails 0 warning、Python 274 项（271 通过、3 跳过）、Node 75/75 通过；仍未运行 Xcode/XCTest/真机/wrangler 远端。
+
 未执行：Xcode/xcodebuild/XCTest、模拟器/真机、签名 IPA 安装、Wrangler/Miniflare 并发集成、真机网络抓包与故障注入。
 
 ## 3. 执行摘要
@@ -229,6 +231,9 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 
 ### P2-2 PR 合并前 CI 触发与工具链可复现性
 
+> **处理状态（2026-12-20）**：已新增 `pr-checks.yml`（pull_request 触发，Node/Python/静态检查/参考后端自测，无 Xcode），并在 Python 单测前安装 PyYAML 以免 5 个 workflow YAML 守卫用例在 CI 跳过；`deploy-worker.yml` 的 PR/push 路径过滤补齐 `Server/**` 与 `docs/api/contract.json`，Wrangler 固定为 `4.147.0`；`build-ipa.yml` 的 XcodeGen 固定为 `2.44.1` 发布包；`Tools/check_d1_migrations.py`、Time Travel 书签 artifact、`probe_backend.py --contract` 与 `check_release_evidence.py` 已接入。
+> **仍未完成**：`build-ipa.yml` 仍只在 push 到 `feat/**`/`main` 后跑 Swift 编译与 XCTest（PR 阶段无 Swift 编译）；Wrangler 无 lockfile/npm ci；仓库 required status checks 需在 GitHub 设置中人工开启。
+
 - workflows 缺 `pull_request` 触发；普通 PR/fix/release 分支可能无自动测试；XcodeGen 由 Homebrew 浮动，Wrangler 仅锁主版本 4 且无 lockfile；staging 迁移先于 Worker 上传，失败回滚不回滚 schema。
 - 证据：`build-ipa.yml:3-7,13,47-51`、`deploy-worker.yml:24-34,60-62,151-153,200-222,272-313`、`CloudflareWorker/src/package.json:1-4`。
 - 门槛：required PR checks、固定 XcodeGen/Wrangler 版本 + lockfile/npm ci、d1 export artifact + bookmark 留存、staging 真实合约与双入口 probe。
@@ -243,16 +248,22 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 
 ### P2-4 第三方数据/代码许可闭环
 
+> **处理状态（2026-12-20）**：`Tools/data/SOURCES.lock.json` 记录全部 `Tools/data/**` 与生成资源的 SHA-256/大小/`bundled_in_ipa`，`Tests/test_licenses_manifest.py` 校验清单完整性与哈希，`THIRD_PARTY_LICENSES.md` 已逐文件列出来源/版本/许可。仍不是完整 SBOM：`regress.tsv` 上游路径、rime-ice/rime-stroke 二级条款、`china_geo.tsv`、`extra_words.txt`、`EmojiCatalog.swift` 的 CLDR 派生关系均标为 unverified。
+
 - IPA 实际携带构建器合成的 `pinyin.sqlite`、Tatoeba 派生词频、rime-radical-pinyin/rime-stroke 数据与 WowType Emoji 映射，集中清单/IPA 封装未覆盖全部来源、版本、许可证义务。
 - 证据：`Tools/build_dict.py:150-225,303-361,535-546,644-656`、`Tools/data/wowtype/tatoeba-freq.tsv:1-8`、`Shared/EmojiCatalog.swift:18-20`、`THIRD_PARTY_LICENSES.md:3-24`、`project.yml:96-109`。
 - 门槛：SBOM/数据来源清单（上游 URL、版本、修改方式、许可证与署名），CI 解包校验；未核实前不宣称清单完整。
 
 ### P2-5 诊断脱敏与日志边界
 
+> **处理状态（2026-12-20）**：`Redactor` 已加入邮箱规则并通过共享夹具（`Tests/Fixtures/redactor_cases.json`，Swift `RedactorTests` + Python `test_redactor_fixtures.py`）；`AIPrivacyShield` 已补齐 `lxt.*.*`、`lxr_*`、`lx_*`、短 `sk-ant-*` 与 `Bearer` 令牌规则（`Tests/test_privacy_shield_tokens.py` 与 Swift `AIPrivacyPayloadP0Tests`）。调用点日志/崩溃附件/诊断导出的敏感样本测试与误报/漏报率统计仍未完成。
+
 - `Redactor` 缺邮箱规则；调用点与系统日志/崩溃附件/诊断导出未做敏感样本测试；记录误报/漏报率。
 - 证据：`Shared/Redactor.swift`、`Shared/PrivacyGate.swift`、`docs/PRIVACY.md`。
 
 ### P3-1 文档与词库规模漂移
+
+> **处理状态（2026-12-20）**：`Tools/check_docs_stats.py` 从 `pinyin.sqlite` meta 与表行数校验 README 7 项词库数字与约 51 MB 声明（`Tests/test_docs_stats.py`），README 已更新为 408,728 词条 / 206,144 二元搭配；隐私能力文案已做 source-to-claim 复核（见 `docs/README_CLAIMS_EVIDENCE.md`）。剩余：README 其它非词库数字尚无统一生成/校验。
 
 - README 宣称 Rime 词条 396,225 vs 当前加载器 406,556；二元搭配 203,060 vs 数据库 meta 206,144；隐私文案与默认关闭/覆盖范围存在冲突。
 - 证据：`README.md:47,125-130`、`Tools/build_dict.py:77-121,648-656`、`Keyboard/Resources/pinyin.sqlite`、`docs/PRIVACY.md:19-32,59`。
@@ -272,7 +283,7 @@ P0 共 7 项、P1 共 12 项、P2 共 5 项、P3 共 1 项。另有输入法相�
 
 ### 阶段 0：立即遏制与生产事实核验
 
-- 进度：P0-1 的生产暴露已处理并复测通过；P0-2 同步主密钥 fail-closed、P0-3 relay E2EE、P0-4 AI 隐私出口、P0-5 语音/深链/位置、P0-6 回调一次性授权码与 Apple nonce/aud、P0-7 会话吊销/硬件挑战/WebAuthn UV 均已在源码层修复；P1-1–P1-12 与 P2-2/P2-4/P2-5/P3-1（含 `check_docs_stats.py` 统计校验）已在源码层完成（P1-12 的设备/签名证据仍需真机生成）；P2-1/P2-3 仅完成源码层改进；但 P0-2/P0-3/P0-6/P0-7 与迁移 `0002`–`0004`/`0006`、Worker 5.3.0 尚未应用到生产 D1/Worker（2026-12-20 本地验证：Swift 静态完整性 291 文件/3 target、guardrails 0 warning、Python 260 项通过 3 跳过、Node 72/72 通过；未运行 Xcode/XCTest/真机/wrangler 远端），P0-5/P0-6/P0-7/P2-1/P2-3 尚待真机/Xcode 验证；P2-1 设备性能基线仍开放。
+- 进度：P0-1 的生产暴露已处理并复测通过；P0-2 同步主密钥 fail-closed、P0-3 relay E2EE、P0-4 AI 隐私出口、P0-5 语音/深链/位置、P0-6 回调一次性授权码与 Apple nonce/aud、P0-7 会话吊销/硬件挑战/WebAuthn UV 均已在源码层修复；P1-1–P1-12 与 P2-2/P2-4/P2-5/P3-1（含 `check_docs_stats.py` 统计校验）已在源码层完成（P1-12 的设备/签名证据仍需真机生成）；P2-1/P2-3 仅完成源码层改进；但 P0-2/P0-3/P0-6/P0-7 与迁移 `0002`–`0004`/`0006`、Worker 5.3.0 尚未应用到生产 D1/Worker（2026-12-20 本地验证：Swift 静态完整性 295 文件/3 target、guardrails 0 warning、Python 274 项（271 通过、3 跳过）、Node 75/75 通过；未运行 Xcode/XCTest/真机/wrangler 远端），P0-5/P0-6/P0-7/P2-1/P2-3 尚待真机/Xcode 验证；P2-1 设备性能基线仍开放。
 - 目标：把未知生产状态与最危险的明文/未授权外发路径降到可控范围。
 - 交付：生产双入口 deployment/version/commit/route/Access/secret 清单；只读探测证据；临时禁用 relay 明文、云端语音 fallback、自动录音/视觉深链与同步回退；发布批准记录记录当前 HEAD/未提交改动/回滚方案。
 - 退出条件：双入口满足 P0 探测门槛；匿名管理/relay 被拒；无法证明的旧部分被禁用；无未审计签名发布。

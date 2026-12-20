@@ -333,6 +333,9 @@ extension KeyboardViewController {
 
     private func toggleChineseEnglish() {
         commitRawIfNeeded()
+        // 切换中英文后，候选学习撤销和旧输入撤销都不能跨语言边界继续生效。
+        lastSelectionUndo = nil
+        clearUndoBuffer()
         englishComposing = ""
         isEnglishMode.toggle()
         shiftState = .lowercase

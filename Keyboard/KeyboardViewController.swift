@@ -534,6 +534,8 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         postAppearWorkItem = nil
         cancelLiveTranslation()
         invalidateCandidateComputation(preservingCandidatePriority: true)
+        // 键盘消失也是输入边界：候选学习撤销与旧输入撤销都不能跨过该边界继续生效。
+        lastSelectionUndo = nil
         clearUndoBuffer()
         undoHideTimer?.invalidate()
         undoHideTimer = nil
@@ -807,6 +809,10 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         lastHostFieldSignature = fieldSig
         let sinceInternalEdit = now - lastInternalEditTime
         if hostFieldChanged || sinceInternalEdit >= InputStabilityGuard.internalEditEchoWindow {
+            if hostFieldChanged {
+                // 切换输入框后，候选学习撤销不能跨宿主正文边界继续生效。
+                lastSelectionUndo = nil
+            }
             let hadUndo = undoHistory.current != nil
             undoHistory.clearForExternalDocumentChange()
             undoHideTimer?.invalidate()

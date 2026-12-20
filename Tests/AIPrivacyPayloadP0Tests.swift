@@ -432,4 +432,16 @@ final class AIPrivacyPayloadP0Tests: PrivacyIsolatedTestCase {
         XCTAssertTrue(label.contains("api.deepseek.com"))
         XCTAssertFalse(label.contains("/v1"))
     }
+
+    // MARK: - 7. 出网护盾覆盖 Lingxi 会话令牌与 Bearer 头
+
+    func testShieldRedactsLingxiTokensAndBearerHeaders() {
+        let input = "Authorization: Bearer abcdef1234567890 access lxt.mock.token refresh lxr_abcdefghijkl key lx_live_abcdefghijkl short sk-ant-1234567890ab"
+        let result = AIPrivacyShield.sanitize(input, style: .placeholder)
+        for raw in ("abcdef1234567890", "lxt.mock.token", "lxr_abcdefghijkl", "lx_live_abcdefghijkl", "sk-ant-1234567890ab") {
+            XCTAssertFalse(result.sanitizedText.contains(raw), "shield leaked secret: \(raw)")
+        }
+        XCTAssertEqual(result.hits.filter { $0.category == "API 密钥" }.count, 5)
+        XCTAssertEqual(AIPrivacyShield.restore(result.sanitizedText, mapping: result.mapping), input)
+    }
 }

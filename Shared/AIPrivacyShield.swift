@@ -71,7 +71,8 @@ enum AIPrivacyShield {
 
     fileprivate static let compiledRules: [CompiledRule] = {
         let defs: [(pattern: String, tag: String, category: String, validator: ((String) -> Bool)?)] = [
-            (#"(?:sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|lx_live_[A-Za-z0-9_\-]{12,}|lxb_live_[A-Za-z0-9_\-]{12,})"#, "SECRET", "API 密钥", nil),
+            (#"(?i:Bearer)\s+[A-Za-z0-9._\-+/=]{8,}"#, "SECRET", "API 密钥", nil),
+            (#"(?:sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{20,}|ghp_[A-Za-z0-9]{20,}|lx_live_[A-Za-z0-9_\-]{12,}|lxb_live_[A-Za-z0-9_\-]{12,}|lxt\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+|lxr_[A-Za-z0-9_\-]{12,}|lx_[A-Za-z0-9_\-]{16,})"#, "SECRET", "API 密钥", nil),
             (#"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"#, "ID", "身份证号", nil),
             (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "EMAIL", "电子邮箱", nil),
             (#"(?<!\d)1[3-9]\d{9}(?!\d)"#, "PHONE", "手机号", nil),

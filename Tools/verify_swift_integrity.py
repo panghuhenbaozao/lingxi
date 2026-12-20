@@ -98,6 +98,26 @@ def _iter_swift_files(base: pathlib.Path) -> list[pathlib.Path]:
     )
 
 
+TARGET_SOURCES = {
+    "Lingxi": ["App", "Shared", "Keyboard/Engine/PinyinSyllables.swift"],
+    "LingxiKeyboard": ["Keyboard", "Shared"],
+    "LingxiTests": ["Tests", "Shared", "Keyboard/Engine"],
+}
+
+
+def _iter_target_swift_files(root: pathlib.Path, entries: list[str]) -> list[pathlib.Path]:
+    """按 project.yml 的 target sources 解析目录或单文件条目。"""
+    files: list[pathlib.Path] = []
+    for entry in entries:
+        target = root / entry
+        if target.is_file():
+            if target.suffix == ".swift":
+                files.append(target)
+        elif target.is_dir():
+            files.extend(_iter_swift_files(target))
+    return sorted(set(files))
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     swift_files = _iter_swift_files(root)
@@ -106,24 +126,19 @@ def main() -> int:
         return 1
 
     # 1. Target 顶层类型重名扫描
-    targets = {
-        "Lingxi": ["App", "Shared"],
-        "LingxiKeyboard": ["Keyboard", "Shared"],
-        "LingxiTests": ["Tests", "Shared", "Keyboard/Engine"],
-    }
+    targets = TARGET_SOURCES
     top_decl_re = re.compile(
         r"^(?:public\s+|internal\s+|final\s+)*(struct|class|enum|protocol|actor)\s+([A-Za-z_][A-Za-z0-9_]*)",
         re.M,
     )
 
-    for tname, dirs in targets.items():
+    for tname, entries in targets.items():
         seen = defaultdict(list)
-        for d in dirs:
-            for p in _iter_swift_files(root / d):
-                rel = p.relative_to(root).as_posix()
-                text = p.read_text(encoding="utf-8")
-                for kind, name in top_decl_re.findall(text):
-                    seen[name].append((kind, rel))
+        for p in _iter_target_swift_files(root, entries):
+            rel = p.relative_to(root).as_posix()
+            text = p.read_text(encoding="utf-8")
+            for kind, name in top_decl_re.findall(text):
+                seen[name].append((kind, rel))
         dups = {k: v for k, v in seen.items() if len(v) > 1}
         if dups:
             print(f"ERROR: Target {tname} has duplicate top-level symbols: {dups}", file=sys.stderr)

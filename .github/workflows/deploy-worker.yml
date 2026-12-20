@@ -37,6 +37,8 @@ on:
   pull_request:
     paths:
       - "CloudflareWorker/**"
+      - "Server/**"
+      - "docs/api/contract.json"
       - "Tests/test_backend_contract.py"
       - "Tests/test_*.mjs"
       - "Tools/e2e_backend_local.py"
@@ -52,6 +54,8 @@ on:
     branches: [main]
     paths:
       - "CloudflareWorker/**"
+      - "Server/**"
+      - "docs/api/contract.json"
       - "Tests/test_backend_contract.py"
       - "Tests/test_*.mjs"
       - "Tools/e2e_backend_local.py"
@@ -91,7 +95,7 @@ jobs:
 
       - name: 安装 wrangler（v4）
         working-directory: CloudflareWorker
-        run: npm i --no-save wrangler@4
+        run: npm i --no-save wrangler@4.147.0
 
       - name: 应用本地 D1 迁移（Miniflare 本地库）
         working-directory: CloudflareWorker
@@ -212,7 +216,7 @@ jobs:
 
       - name: 安装 wrangler（v4）
         working-directory: CloudflareWorker
-        run: npm i --no-save wrangler@4
+        run: npm i --no-save wrangler@4.147.0
 
       - name: 校验 staging 前置配置
         env:
@@ -346,7 +350,7 @@ jobs:
 
       - name: 安装 wrangler（v4）
         working-directory: CloudflareWorker
-        run: npm i --no-save wrangler@4
+        run: npm i --no-save wrangler@4.147.0
 
       # 不在 runner 上导出 D1：导出文件随 job 结束销毁，若上传为 artifact 又会把用户数据暴露在公开仓库。
       # 只记录 Time Travel 书签元数据（D1 自带 30 天时间点恢复），出事时人工执行：

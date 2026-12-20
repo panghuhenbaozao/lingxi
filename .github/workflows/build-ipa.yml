@@ -52,8 +52,13 @@ jobs:
 
       - name: Select Xcode & Install XcodeGen
         run: |
-          brew install xcodegen
-          xcodegen generate
+          # Pin XcodeGen so project generation is reproducible across runs.
+          XCODEGEN_VERSION=2.44.1
+          curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          XCODEGEN_BIN=$(find /tmp/xcodegen -type f -name xcodegen -perm -111 | head -n 1)
+          echo "$XCODEGEN_BIN"
+          "$XCODEGEN_BIN" generate
           xcodebuild -version
 
       - name: Cache DerivedData for Tests

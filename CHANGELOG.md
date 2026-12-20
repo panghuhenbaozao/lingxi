@@ -4,7 +4,13 @@
 
 ## [Unreleased]
 
+### Security
+- 2026-12-19/20 全量审计修复（源码层，尚未在 macOS/XCTest/真机验证；生产 Worker 5.3.0 与 D1 迁移 `0002`–`0004`/`0006` 尚待部署）：同步主密钥 fail-closed（`LXE2`）与 `LXS1` 恢复密钥、剪贴板接力升级 `LXRL2` 高熵通道 E2EE、AI 出网完整载荷统一脱敏与图像/音频逐次确认、Passkey/Apple 一次性授权码与会话吊销、硬件挑战防重放、Worker/Python 幂等键与持久化限流、备份演练校验与 D1 迁移守卫。
+- `AIPrivacyShield` 补全 `lxt.*.*`、`lxr_*`、`lx_*`、短 `sk-ant-*` 与 `Bearer` 令牌脱敏规则，与 `Redactor` 对齐。
+
 ### Fixed
+- 键盘撤销边界：切换宿主输入框、直接/滑动切换中英文、键盘消失（`viewWillDisappear`）时同时清除 `lastSelectionUndo` 与撤销缓冲，避免旧字段的候选学习撤销被新字段退格消费。
+- `pr-checks` 在运行 Python 单测前安装 PyYAML，避免 5 个 workflow YAML 守卫用例在 CI 中静默跳过；`deploy-worker` 的 PR/push 路径过滤补齐 `Server/**` 与 `docs/api/contract.json`，Wrangler 固定为 `4.147.0`；`build-ipa` 的 XcodeGen 固定为 `2.44.1`；`verify_swift_integrity` 的 Lingxi target 纳入 `Keyboard/Engine/PinyinSyllables.swift`。
 - 无痕隐私收口：工作台话题/旧会话保存、用量合并与迁移禁止新增持久化；显式清空与删除使用磁盘数据，不把无痕内存对话写回。
 - 云同步与跨屏接力入口增加无痕门禁；同步派生的 Token 刷新继承门禁并保留并发刷新去重。
 - 隐私测试拆分离线候选与网络入口，加入实际传输正向对照、隔离 App Group 临时目录及持久化正反测试，避免清空真实云凭证。
@@ -12,6 +18,7 @@
 - Cloudflare Access 部分/畸形配置 fail-closed；严格拒绝到期断言，保留 Access 与 ADMIN_TOKEN 双层鉴权。部署流程拒绝单边 Access 配置并修正 Bash 密钥长度检查。
 
 ### Added
+- `Tests/test_keyboard_undo_boundaries.py`、`Tests/test_privacy_shield_tokens.py`、`Tests/test_verify_swift_integrity.py` 与 `AIPrivacyPayloadP0Tests.testShieldRedactsLingxiTokensAndBearerHeaders`：在无 Xcode 环境对撤销边界、护盾令牌规则与静态完整性 target 覆盖做回归；Swift XCTest 仍待 macOS 实跑。
 - 首批任务工作区与个人理解：六类任务输入/目标/语气、结构化结论与草稿、取消/旧结果隔离、明确历史保存；用户手动维护的个人偏好/事实/项目/假设与来源/有效期/AI参考授权。首页试打与配置保持优先，助手整合入口，原有模型配置保留。
 - `Tests/AssistantIntentTests.swift` 与 `Tests/PersonalUnderstandingTests.swift`：任务规划、严格结果解析、资料有效期与持久化边界测试；本轮尚未在macOS执行。
 - 文本快捷入口：键盘 AI 面板深度分析、一次性交接与主 App 任务助手、Siri/快捷指令转交；无痕和敏感内容拒绝，失败清理暂存。模型质量对照支持 2–3 个目标盲评、五维人工评分与 JSON/CSV 导出。200 条合成输入评测集与评测器已加入，实测结果见 `docs/input_quality_report.json`。

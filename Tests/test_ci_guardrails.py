@@ -127,12 +127,23 @@ class WorkflowGuardrailTests(unittest.TestCase):
                 self.assertIsInstance(data.get("jobs"), dict)
                 self.assertTrue(data["jobs"])
 
+    def test_pr_checks_installs_pyyaml_before_python_tests(self):
+        text = _workflow_text("pr-checks.yml")
+        install = text.find("pip install --quiet pyyaml")
+        tests = text.find('python -m unittest discover -s Tests -p "test_*.py"')
+        self.assertGreaterEqual(install, 0, "PyYAML install step missing")
+        self.assertLess(install, tests, "PyYAML must be installed before Python tests so YAML guardrail tests do not skip")
+
     def test_deploy_worker_triggers_on_pull_request_and_push_main(self):
         text = _workflow_text("deploy-worker.yml")
         triggers = _trigger_block(text)
         self.assertRegex(triggers, r"(?m)^\s*pull_request:")
         self.assertRegex(triggers, r"(?m)^\s*push:\n\s+branches:\s*\[main\]")
         self.assertIn("workflow_dispatch:", triggers)
+        for section in ("pull_request", "push"):
+            block = triggers.split(section, 1)[1].split("  push:" if section == "pull_request" else "concurrency:", 1)[0]
+            self.assertIn('"Server/**"', block, f"{section} paths must include Server/**")
+            self.assertIn('"docs/api/contract.json"', block, f"{section} paths must include docs/api/contract.json")
 
     def test_deploy_worker_deploy_jobs_are_guarded_against_pull_request(self):
         text = _workflow_text("deploy-worker.yml")
