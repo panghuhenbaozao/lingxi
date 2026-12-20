@@ -67,6 +67,7 @@ final class UserLexicon {
     private var singleAbbrStmt: OpaquePointer?
     private var singleT9Stmt: OpaquePointer?
     private var predictNextStmt: OpaquePointer?
+    private var bigramBonusesStmt: OpaquePointer?
     private var pendingWords: [PendingWordKey: PendingWordDelta] = [:]
     private var pendingBigrams: [PendingBigramKey: PendingBigramDelta] = [:]
     private var pendingFlushWork: DispatchWorkItem?
@@ -121,8 +122,9 @@ final class UserLexicon {
         if let singleAbbrStmt { sqlite3_finalize(singleAbbrStmt) }
         if let singleT9Stmt { sqlite3_finalize(singleT9Stmt) }
         if let predictNextStmt { sqlite3_finalize(predictNextStmt) }
+        if let bigramBonusesStmt { sqlite3_finalize(bigramBonusesStmt) }
         if let db {
-            sqlite3_close(db)
+            sqlite3_close_v2(db)
         }
     }
 
@@ -162,6 +164,7 @@ final class UserLexicon {
         pendingFlushWork = nil
         guard !pendingWords.isEmpty || !pendingBigrams.isEmpty else { return }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
+            scheduleBatchFlushLocked()
             return
         }
 
@@ -234,6 +237,7 @@ final class UserLexicon {
             pendingBigrams.removeAll(keepingCapacity: true)
         } else {
             sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            scheduleBatchFlushLocked()
         }
     }
 
@@ -247,6 +251,14 @@ final class UserLexicon {
         }
         sqlite3_busy_timeout(handle, 150)
         self.db = handle
+        do {
+            try FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+        } catch {
+            Redactor.diagnose("设置 user_dict.sqlite 文件保护属性失败：\(error.localizedDescription)")
+        }
 
         let schema = """
         PRAGMA mmap_size = 0;
@@ -289,6 +301,15 @@ final class UserLexicon {
         sqlite3_exec(handle, "CREATE INDEX IF NOT EXISTS idx_uw_t9 ON user_words (t9_abbr, pinned DESC, freq DESC);", nil, nil, nil)
         loadNegativePenaltiesLocked(db: handle)
 
+        prepareHotStatementsLocked(db: handle)
+    }
+
+    private func prepareHotStatementsLocked(db handle: OpaquePointer) {
+        if let singleAbbrStmt { sqlite3_finalize(singleAbbrStmt); self.singleAbbrStmt = nil }
+        if let singleT9Stmt { sqlite3_finalize(singleT9Stmt); self.singleT9Stmt = nil }
+        if let predictNextStmt { sqlite3_finalize(predictNextStmt); self.predictNextStmt = nil }
+        if let bigramBonusesStmt { sqlite3_finalize(bigramBonusesStmt); self.bigramBonusesStmt = nil }
+
         // 预编译高频热路径 SQL 语句，避免每次按键都触发 SQLite 解析与查询规划
         sqlite3_prepare_v2(
             handle,
@@ -309,6 +330,13 @@ final class UserLexicon {
             "SELECT next_word FROM bigrams WHERE prev_word = ? ORDER BY freq DESC, last_used DESC LIMIT ?",
             -1,
             &predictNextStmt,
+            nil
+        )
+        sqlite3_prepare_v2(
+            handle,
+            "SELECT next_word, freq, last_used FROM bigrams WHERE prev_word = ? ORDER BY freq DESC, last_used DESC LIMIT ?",
+            -1,
+            &bigramBonusesStmt,
             nil
         )
     }
@@ -717,17 +745,10 @@ final class UserLexicon {
         let now = Date().timeIntervalSince1970
         return queue.sync {
             guard let db else { return [:] }
-            let sql = """
-            SELECT next_word, freq, last_used
-            FROM bigrams
-            WHERE prev_word = ?
-            ORDER BY last_used DESC, freq DESC
-            LIMIT ?
-            """
-            var stmt: OpaquePointer?
             var merged: [String: (freq: Int, lastUsed: TimeInterval)] = [:]
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
+            if let stmt = bigramBonusesStmt {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
                 sqlite3_bind_text(stmt, 1, prevWord, -1, Self.sqliteTransient)
                 sqlite3_bind_int(stmt, 2, Int32(limit))
                 while sqlite3_step(stmt) == SQLITE_ROW {
@@ -892,6 +913,7 @@ final class UserLexicon {
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
             defer { sqlite3_finalize(stmt) }
+            let beganTx = (sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK)
 
             for rawLine in text.components(separatedBy: .newlines) {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -923,6 +945,12 @@ final class UserLexicon {
                 sqlite3_bind_int(stmt, 8, Int32(pinned != 0 ? 1 : 0))
                 if sqlite3_step(stmt) == SQLITE_DONE {
                     count += 1
+                }
+            }
+            if beganTx {
+                if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                    sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                    count = 0
                 }
             }
             if count > 0 {
@@ -975,6 +1003,16 @@ final class UserLexicon {
                 """,
                 nil, nil, nil
             )
+            var stmt3: OpaquePointer?
+            let negCutoff = now - 30.0 * 86400.0
+            if sqlite3_prepare_v2(db, "DELETE FROM negative_corrections WHERE last_rejected < ?", -1, &stmt3, nil) == SQLITE_OK, let stmt3 {
+                sqlite3_bind_double(stmt3, 1, negCutoff)
+                sqlite3_step(stmt3)
+                sqlite3_finalize(stmt3)
+            }
+            self.penaltyLock.lock()
+            self.negativePenalties = self.negativePenalties.filter { $0.value.lastRejected >= negCutoff }
+            self.penaltyLock.unlock()
             self.bumpCacheRevision()
         }
     }
@@ -1022,6 +1060,7 @@ final class UserLexicon {
                 nil, nil, nil
             )
             loadNegativePenaltiesLocked(db: db)
+            prepareHotStatementsLocked(db: db)
             bumpCacheRevision()
         }
     }

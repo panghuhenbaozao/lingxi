@@ -95,15 +95,17 @@ enum GlideTypingDecoder {
             let keyPoly = wordKeyPolyline(for: item.pyFlat, keyMap: keyMap)
             guard keyPoly.count >= 2 else { continue }
 
-            // 快速几何走廊过滤：每个理想转折键离滑行轨迹最近距离不超过 1.45 个键宽
+            // 快速几何走廊过滤：用平方距离比较（1.45^2 = 2.1025），避免内层循环数万次 sqrt/hypot
             var corridorOK = true
             for kp in keyPoly {
-                var minD = CGFloat.infinity
+                var minD2 = CGFloat.infinity
                 for up in userPts {
-                    let d = hypot(kp.x - up.x, kp.y - up.y)
-                    if d < minD { minD = d }
+                    let dx = kp.x - up.x
+                    let dy = kp.y - up.y
+                    let d2 = dx * dx + dy * dy
+                    if d2 < minD2 { minD2 = d2 }
                 }
-                if minD > 1.45 {
+                if minD2 > 2.1025 {
                     corridorOK = false
                     break
                 }

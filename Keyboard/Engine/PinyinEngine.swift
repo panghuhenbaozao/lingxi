@@ -8,25 +8,26 @@ import SQLite3
 /// - 支持精确保护 (`protectExact`)、补全长度惩罚、儿化音、光标上文消歧、中英直出排位、4 路错拼容错与五笔 86 固定序/顶字/z 反查
 final class PinyinEngine {
     static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let invalidLP = -40.0
-    private static let wordBoundaryPenalty = 3.2
-    private static let contextBigramWeight = 0.65
-    private static let mergedPairScore = 1.5
-    private static let partialCompletionPenalty = 1.2
-    private static let fuzzyPenalty = -0.65
+    static let invalidLP = -40.0
+    static let wordBoundaryPenalty = 3.2
+    static let contextBigramWeight = 0.65
+    static let mergedPairScore = 1.5
+    static let partialCompletionPenalty = 1.2
+    static let fuzzyPenalty = -0.65
     /// 严控键盘扩展内存红线（48–60MB Jetsam）：既限制缓存桶数，也对总缓存词条数设 12,000 硬上限（~1.2MB）
     private static let maxCacheEntries = 56
     private static let maxTotalCachedRows = 12_000
-    private static let maxBigramCacheEntries = 48
+    static let maxBigramCacheEntries = 48
 
     private var db: OpaquePointer?
     private var dbURL: URL?
     private var abbrStmt: OpaquePointer?
     private var t9Stmt: OpaquePointer?
-    private var wordExactStmt: OpaquePointer?
-    private var enStmt: OpaquePointer?
-    private var enExactStmt: OpaquePointer?
-    private var sysBigramStmt: OpaquePointer?
+    var wordExactStmt: OpaquePointer?
+    var wordPrefixStmt: OpaquePointer?
+    var enStmt: OpaquePointer?
+    var enExactStmt: OpaquePointer?
+    var sysBigramStmt: OpaquePointer?
     var wubiExactStmt: OpaquePointer?
     var wubiPrefixStmt: OpaquePointer?
     var wubiReverseStmt: OpaquePointer?
@@ -63,8 +64,8 @@ final class PinyinEngine {
     private var cacheOrder: [CacheKey] = []
     private var totalCachedRows: Int = 0
 
-    private var sysBigramCache: [String: [(next: String, bonus: Double)]] = [:]
-    private var sysBigramOrder: [String] = []
+    var sysBigramCache: [String: [(next: String, bonus: Double)]] = [:]
+    var sysBigramOrder: [String] = []
     /// 递归并发锁：保护只读 SQLite 复用预处理语句与内存缓存，防止预热/打字/内存警告并发竞态
     let engineLock = NSRecursiveLock()
 
@@ -84,6 +85,7 @@ final class PinyinEngine {
         if let abbrStmt { sqlite3_finalize(abbrStmt) }
         if let t9Stmt { sqlite3_finalize(t9Stmt) }
         if let wordExactStmt { sqlite3_finalize(wordExactStmt) }
+        if let wordPrefixStmt { sqlite3_finalize(wordPrefixStmt) }
         if let enStmt { sqlite3_finalize(enStmt) }
         if let enExactStmt { sqlite3_finalize(enExactStmt) }
         if let sysBigramStmt { sqlite3_finalize(sysBigramStmt) }
@@ -122,6 +124,7 @@ final class PinyinEngine {
         sqlite3_prepare_v2(handle, "SELECT word, py, lp FROM dict WHERE abbr = ? ORDER BY lp DESC LIMIT 3000", -1, &abbrStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT word, py, lp FROM dict WHERE t9_abbr = ? ORDER BY lp DESC LIMIT 8000", -1, &t9Stmt, nil)
         sqlite3_prepare_v2(handle, "SELECT lp FROM glide_dict WHERE word = ? ORDER BY lp DESC LIMIT 1", -1, &wordExactStmt, nil)
+        sqlite3_prepare_v2(handle, "SELECT word FROM glide_dict WHERE word > ? AND word < ? AND lp > -13.0", -1, &wordPrefixStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT word FROM en_dict WHERE lower >= ? AND lower < ? ORDER BY rank DESC LIMIT ?", -1, &enStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT word FROM en_dict WHERE lower = ? LIMIT 1", -1, &enExactStmt, nil)
         sqlite3_prepare_v2(handle, "SELECT next, bonus FROM sys_bigrams WHERE prev = ? ORDER BY bonus DESC LIMIT 128", -1, &sysBigramStmt, nil)
@@ -237,10 +240,17 @@ final class PinyinEngine {
            !allComplete,
            !lower.contains("'") {
             let erRaw = String(lower.dropLast()) + "'er"
-            let erSegs = segmenter.segmentations(raw: erRaw, scheme: .quanpin)
+            let erSegs = segmenter.segmentations(raw: erRaw, scheme: .quanpin, cacheResult: false)
                 .filter { $0.allSatisfy { $0.kind == .complete } }
             if !erSegs.isEmpty {
-                let (_, erOut) = evaluateSegmentations(erSegs, isT9: false, settings: settings, contextMap: ctxMap, limit: 8)
+                let (_, erOut) = evaluateSegmentations(
+                    erSegs,
+                    isT9: false,
+                    settings: settings,
+                    contextMap: ctxMap,
+                    limit: 8,
+                    cancellationCheck: cancellationCheck
+                )
                 let erHits = erOut.filter { $0.word.hasSuffix("儿") }.map {
                     PinyinCandidate(word: $0.word, py: $0.py, lp: $0.lp, consumed: trimmed.count, isExact: true, source: $0.source)
                 }
@@ -302,7 +312,8 @@ final class PinyinEngine {
                         rawIsExact: rawIsExact,
                         rawTopLP: rawTopLP,
                         settings: settings,
-                        contextMap: ctxMap
+                        contextMap: ctxMap,
+                        cancellationCheck: cancellationCheck
                     ) {
                         let cand = PinyinCandidate(
                             word: strongFix.cand.word,
@@ -321,7 +332,13 @@ final class PinyinEngine {
                         }
                     } else if bestSeg.count == 2 {
                         // 3b. 末位邻键高频词放第 2 位（tianqu -> [天区, 天气]，保护精确首词）
-                        if let adjCand = attemptTailAdjacentFix(raw: lower, rawTopLP: rawTopLP, settings: settings, contextMap: ctxMap),
+                        if let adjCand = attemptTailAdjacentFix(
+                            raw: lower,
+                            rawTopLP: rawTopLP,
+                            settings: settings,
+                            contextMap: ctxMap,
+                            cancellationCheck: cancellationCheck
+                        ),
                            !out.prefix(2).contains(where: { $0.word == adjCand.word }) {
                             out.insert(adjCand, at: min(1, out.count))
                         }
@@ -430,160 +447,6 @@ final class PinyinEngine {
 
         guard !cancellationCheck() else { return ([], [], nil) }
         return (bestSeg, Array(out.prefix(effectiveLimit)), correctedHint)
-    }
-
-    // MARK: - 引擎 3.0：中英数混输直出 & 点击任意音节局部单字反查
-
-    /// 当拼音串中包含阿拉伯数字（如 `mingtian3dianjian`）或嵌入高频英文缩写（如 `fayigepdfgeiwo`）时，
-    /// 自动分段解码中文并无缝拼合英文/数字，免切换键盘直接输出整句。
-    private func attemptMixedChineseDigitEnglishDecode(
-        raw: String,
-        settings: LingxiSettings,
-        contextBeforeCursor: String?,
-        cancellationCheck: () -> Bool = { false }
-    ) -> (tokens: [PinyinToken], candidates: [PinyinCandidate])? {
-        guard !cancellationCheck() else { return nil }
-        let lower = raw.lowercased()
-        enum Piece { case py(String), literal(String) }
-        var pieces: [Piece] = []
-        var idx = lower.startIndex
-
-        // 1. 先按数字块切分
-        var buf = ""
-        while idx < lower.endIndex {
-            if cancellationCheck() { return nil }
-            let ch = lower[idx]
-            if ch.isNumber {
-                if !buf.isEmpty { pieces.append(.py(buf)); buf = "" }
-                var numStr = ""
-                while idx < lower.endIndex && (lower[idx].isNumber || lower[idx] == ".") {
-                    if cancellationCheck() { return nil }
-                    numStr.append(lower[idx])
-                    idx = lower.index(after: idx)
-                }
-                pieces.append(.literal(numStr))
-                continue
-            }
-            buf.append(ch)
-            idx = lower.index(after: idx)
-        }
-        if !buf.isEmpty { pieces.append(.py(buf)) }
-
-        // 2. 在无法全部切分为完整全拼音节的字母片段中，尝试识别常见内嵌英文词（如 pdf/ppt/bug/api/app/ios）
-        var refined: [Piece] = []
-        var foundMixedLiteral = pieces.contains { if case .literal = $0 { return true }; return false }
-        for piece in pieces {
-            if cancellationCheck() { return nil }
-            guard case .py(let segText) = piece, segText.count >= 3 else {
-                refined.append(piece)
-                continue
-            }
-            let rawSegs = segmenter.segmentations(raw: segText, scheme: .quanpin)
-            let isCleanCompletePinyin = rawSegs.first?.allSatisfy({ $0.kind == .complete }) ?? false
-            if isCleanCompletePinyin {
-                refined.append(piece)
-                continue
-            }
-            var splitDone = false
-            for entry in PinyinEngineTables.embeddedEnglishTokens where segText.contains(entry.lower) {
-                if cancellationCheck() { return nil }
-                if let range = segText.range(of: entry.lower) {
-                    let left = String(segText[..<range.lowerBound])
-                    let right = String(segText[range.upperBound...])
-                    let leftSeg = left.isEmpty ? [] : (segmenter.segmentations(raw: left, scheme: .quanpin).first ?? [])
-                    let rightSeg = right.isEmpty ? [] : (segmenter.segmentations(raw: right, scheme: .quanpin).first ?? [])
-                    let leftOK = left.isEmpty || (!leftSeg.isEmpty && leftSeg.allSatisfy({ $0.kind == .complete }))
-                    let rightOK = right.isEmpty || (!rightSeg.isEmpty && rightSeg.allSatisfy({ $0.kind == .complete }))
-                    if leftOK && rightOK && (!left.isEmpty || !right.isEmpty) {
-                        if !left.isEmpty { refined.append(.py(left)) }
-                        refined.append(.literal(entry.display))
-                        if !right.isEmpty { refined.append(.py(right)) }
-                        foundMixedLiteral = true
-                        splitDone = true
-                        break
-                    }
-                }
-            }
-            if !splitDone { refined.append(piece) }
-        }
-
-        guard foundMixedLiteral else { return nil }
-
-        var pieceOptions: [[String]] = []
-        var assembledTokens: [PinyinToken] = []
-        var cursorOffset = 0
-        for p in refined {
-            if cancellationCheck() { return nil }
-            switch p {
-            case .literal(let lit):
-                pieceOptions.append([lit])
-                assembledTokens.append(PinyinToken(text: lit, raw: lit, kind: .complete, end: cursorOffset + lit.count))
-                cursorOffset += lit.count
-            case .py(let pyPart):
-                let segs = segmenter.segmentations(raw: pyPart, scheme: .quanpin)
-                let (subSeg, subCands) = evaluateSegmentations(
-                    segs,
-                    isT9: false,
-                    settings: settings,
-                    contextMap: [:],
-                    limit: 5,
-                    cancellationCheck: cancellationCheck
-                )
-                if cancellationCheck() { return nil }
-                guard !subCands.isEmpty else { return nil }
-                pieceOptions.append(Array(subCands.prefix(4).map(\.word)))
-                for t in subSeg {
-                    assembledTokens.append(PinyinToken(text: t.text, raw: t.raw, kind: t.kind, end: cursorOffset + t.end))
-                }
-                cursorOffset += pyPart.count
-            }
-        }
-        let primaryJoined = pieceOptions.compactMap(\.first).joined()
-        guard !primaryJoined.isEmpty else { return nil }
-        var outCands: [PinyinCandidate] = [
-            PinyinCandidate(
-                word: primaryJoined,
-                py: "",
-                lp: 12.0,
-                consumed: raw.count,
-                isExact: true,
-                source: .dictionary
-            )
-        ]
-        var seen = Set<String>([primaryJoined])
-        // 为主中文分片补充次选组合，避免中数混输时候选栏只剩唯一孤词
-        if let varyIdx = pieceOptions.lastIndex(where: { $0.count > 1 }) {
-            for alt in pieceOptions[varyIdx].dropFirst() {
-                var parts = pieceOptions.compactMap(\.first)
-                parts[varyIdx] = alt
-                let word = parts.joined()
-                if seen.insert(word).inserted {
-                    outCands.append(PinyinCandidate(
-                        word: word,
-                        py: "",
-                        lp: 11.0 - Double(outCands.count) * 0.2,
-                        consumed: raw.count,
-                        isExact: false,
-                        source: .dictionary
-                    ))
-                }
-            }
-        }
-        return (assembledTokens, outCands)
-    }
-
-    /// 针对长句中用户点选的任意单个音节，快速返回其全部同音单字（含规范字与扩展生僻字），用于「免退格回溯改字」。
-    func candidatesForSingleToken(
-        _ token: PinyinToken,
-        isT9: Bool,
-        settings: LingxiSettings,
-        limit: Int = 360
-    ) -> [PinyinCandidate] {
-        engineLock.lock()
-        defer { engineLock.unlock() }
-        let single = lookup(tokens: [token], start: 0, end: 1, openEnd: false, isT9: isT9, settings: settings)
-            .filter { $0.word.count == 1 }
-        return Array(single.prefix(limit))
     }
 
     // MARK: - 滑行输入词候选桶检索 (供 GlideTypingDecoder 调用)
@@ -706,508 +569,7 @@ final class PinyinEngine {
         return (bestSeg, Array(out.prefix(effectiveLimit)), leftSyls)
     }
 
-    // MARK: - 英文词表精确与前缀联想 (melt_eng)
-
-    func exactEnglish(for raw: String) -> String? {
-        engineLock.lock()
-        defer { engineLock.unlock() }
-        let lower = raw.lowercased()
-        guard lower.count >= 2, lower.allSatisfy({ $0.isASCII && $0.isLetter }), let stmt = enExactStmt else {
-            return nil
-        }
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
-        lower.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
-        if sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) {
-            return String(cString: ptr)
-        }
-        return nil
-    }
-
-    func queryEnglish(prefix: String, limit: Int = 8) -> [String] {
-        engineLock.lock()
-        defer { engineLock.unlock() }
-        let lower = prefix.lowercased()
-        guard !lower.isEmpty, lower.allSatisfy({ $0.isASCII && $0.isLetter }), let stmt = enStmt else {
-            return []
-        }
-        guard let lastScalar = lower.unicodeScalars.last,
-              let nextScalar = UnicodeScalar(lastScalar.value + 1) else {
-            return []
-        }
-
-        let startsUpper = prefix.first?.isUppercase == true
-        var words: [String] = []
-        var seen = Set<String>()
-
-        func pushCandidate(_ rawWord: String) {
-            var word = rawWord
-            if startsUpper, let first = word.first, first.isLowercase {
-                word = first.uppercased() + String(word.dropFirst())
-            }
-            if word != prefix && seen.insert(word.lowercased()).inserted {
-                words.append(word)
-            }
-        }
-
-        // 1. 高频缩略词补全与常见拼写纠错（dont->don't / teh->the / recieve->receive）
-        if let corrected = PinyinEngineTables.englishAutoCorrections[lower] {
-            pushCandidate(corrected)
-        }
-
-        // 2. 标准词典前缀补全
-        let upperBound = String(lower.dropLast()) + String(nextScalar)
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
-        lower.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
-        upperBound.withCString { sqlite3_bind_text(stmt, 2, $0, -1, Self.sqliteTransient) }
-        sqlite3_bind_int(stmt, 3, Int32(limit))
-
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let ptr = sqlite3_column_text(stmt, 0) else { continue }
-            pushCandidate(String(cString: ptr))
-            if words.count >= limit { break }
-        }
-
-        // 3. 无前缀命中时的 1-Edit 极速拼写容错（相邻颠倒 emial->email / 误重按 helllo->hello / 误多按 appple->apple）
-        if words.isEmpty && lower.count >= 3 && lower.count <= 16, let exactStmt = enExactStmt {
-            let chars = Array(lower)
-            var probes: [String] = []
-            probes.reserveCapacity(chars.count * 2 + 2)
-
-            // 3a. 相邻字母颠倒（如 wrod -> word, iphnoe -> iphone）
-            for i in 0..<(chars.count - 1) where chars[i] != chars[i + 1] {
-                var swapped = chars
-                swapped.swapAt(i, i + 1)
-                probes.append(String(swapped))
-            }
-            // 3b. 连按重复字母折叠（如 helllo -> hello, goood -> good）
-            var collapsed: [Character] = []
-            var hadRun = false
-            for ch in chars {
-                if collapsed.count >= 2 && collapsed[collapsed.count - 1] == ch && collapsed[collapsed.count - 2] == ch {
-                    hadRun = true
-                    continue
-                }
-                collapsed.append(ch)
-            }
-            if hadRun {
-                probes.append(String(collapsed))
-            }
-            // 3c. 单字误多按删除（如 keybaord / thiss）
-            for i in 0..<chars.count {
-                var trimmed = chars
-                trimmed.remove(at: i)
-                probes.append(String(trimmed))
-            }
-
-            var tried = Set<String>()
-            for probe in probes where tried.insert(probe).inserted {
-                sqlite3_reset(exactStmt)
-                sqlite3_clear_bindings(exactStmt)
-                probe.withCString { sqlite3_bind_text(exactStmt, 1, $0, -1, Self.sqliteTransient) }
-                if sqlite3_step(exactStmt) == SQLITE_ROW, let ptr = sqlite3_column_text(exactStmt, 0) {
-                    pushCandidate(String(cString: ptr))
-                    if words.count >= min(3, limit) { break }
-                }
-            }
-        }
-
-        return Array(words.prefix(limit))
-    }
-
-    // MARK: - 二元上下文下一词预测 & 光标上文消歧图
-
-    func predictNext(after prevWord: String, userLearning: Bool, limit: Int = 10) -> [String] {
-        engineLock.lock()
-        defer { engineLock.unlock() }
-        guard !prevWord.isEmpty else { return [] }
-        var seen = Set<String>()
-        var out: [String] = []
-
-        if userLearning {
-            for w in userLexicon.predictNext(after: prevWord, limit: limit) where seen.insert(w).inserted {
-                out.append(w)
-            }
-        }
-        for (w, _) in sysBigrams(after: prevWord) where seen.insert(w).inserted {
-            out.append(w)
-            if out.count >= limit { break }
-        }
-        return Array(out.prefix(limit))
-    }
-
-    private func contextBonusMap(from context: String?, userLearning: Bool) -> [String: Double] {
-        guard let context, !context.isEmpty else { return [:] }
-        // 1. 端侧零延迟结构化语境消歧（支持末尾数字+量词、星期/序数、高频动宾搭配）
-        var merged = ContextualReranker.bonusMap(forContextBeforeCursor: context)
-
-        // 2. 系统 Bigram + 个人习惯 Bigram
-        let hanChars = trailingHanCharacters(from: context, maxLength: 8)
-        guard !hanChars.isEmpty else { return merged }
-        for len in stride(from: min(4, hanChars.count), through: 1, by: -1) {
-            let sub = String(hanChars[(hanChars.count - len)..<hanChars.count])
-            let scale = 1.0 + 0.15 * Double(len - 1)
-            for (nextW, bonus) in combinedBigramMap(after: sub, userLearning: userLearning) {
-                let weighted = bonus * scale
-                if weighted > (merged[nextW] ?? 0.0) {
-                    merged[nextW] = weighted
-                }
-            }
-        }
-        return merged
-    }
-
-    /// WowType `MERGED_PAIR_SCORE`：上文末尾 1~2 字与候选连起来本身是常用词（如 我+要=我要, 不+会=不会）时保底给 1.5 分。
-    private func mergedPairBonus(context: String?, word: String) -> Double {
-        guard let context, !context.isEmpty, !word.isEmpty, word.count <= 3, let stmt = wordExactStmt else {
-            return 0.0
-        }
-        let hanChars = trailingHanCharacters(from: context, maxLength: 4)
-        guard !hanChars.isEmpty else { return 0.0 }
-        for len in stride(from: min(2, hanChars.count), through: 1, by: -1) {
-            let combined = String(hanChars[(hanChars.count - len)..<hanChars.count]) + word
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            combined.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                let lp = sqlite3_column_double(stmt, 0)
-                if lp > -13.0 {
-                    return Self.mergedPairScore
-                }
-            }
-        }
-        return 0.0
-    }
-
-    private func trailingHanCharacters(from context: String, maxLength: Int) -> [Character] {
-        var trailing: [Character] = []
-        for ch in context.suffix(maxLength).reversed() {
-            guard let scalar = ch.unicodeScalars.first,
-                  (0x4E00...0x9FFF).contains(scalar.value) else { break }
-            trailing.append(ch)
-        }
-        return Array(trailing.reversed())
-    }
-
-    private func sysBigrams(after prevWord: String) -> [(next: String, bonus: Double)] {
-        if let hit = sysBigramCache[prevWord] {
-            // LRU：命中提升至队尾，避免高频前驱词按 FIFO 被误淘汰
-            if sysBigramOrder.last != prevWord { sysBigramOrder.removeAll { $0 == prevWord }; sysBigramOrder.append(prevWord) }
-            return hit
-        }
-        guard let stmt = sysBigramStmt else { return [] }
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
-        prevWord.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
-
-        var rows: [(String, Double)] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let ptr = sqlite3_column_text(stmt, 0) else { continue }
-            let bonus = sqlite3_column_double(stmt, 1)
-            rows.append((String(cString: ptr), bonus))
-        }
-        if sysBigramCache.count >= Self.maxBigramCacheEntries, let oldest = sysBigramOrder.first {
-            sysBigramOrder.removeFirst()
-            sysBigramCache.removeValue(forKey: oldest)
-        }
-        sysBigramCache[prevWord] = rows
-        sysBigramOrder.append(prevWord)
-        return rows
-    }
-
-    private func combinedBigramMap(after prevWord: String, userLearning: Bool) -> [String: Double] {
-        guard !prevWord.isEmpty else { return [:] }
-        var map: [String: Double] = [:]
-        for (nextW, bonus) in sysBigrams(after: prevWord) {
-            map[nextW] = bonus
-        }
-        if userLearning {
-            for (nextW, bonus) in userLexicon.bigramBonuses(after: prevWord) {
-                map[nextW] = max(map[nextW] ?? 0.0, bonus)
-            }
-        }
-        return map
-    }
-
-    // MARK: - 纠错与候选评估
-
-    private func evaluateTypoVariants(
-        _ variants: [String],
-        settings: LingxiSettings,
-        contextMap: [String: Double],
-        cancellationCheck: () -> Bool = { false }
-    ) -> (seg: [PinyinToken], cands: [PinyinCandidate], topLP: Double)? {
-        var bestFix: (seg: [PinyinToken], cands: [PinyinCandidate], topLP: Double)?
-        for variant in variants {
-            if cancellationCheck() { return nil }
-            let segs = segmenter.segmentations(raw: variant, scheme: .quanpin)
-            if cancellationCheck() { return nil }
-            let completeSegs = segs.filter { $0.allSatisfy { $0.kind == .complete } }
-            guard !completeSegs.isEmpty else { continue }
-            let (seg, cands) = evaluateSegmentations(
-                completeSegs,
-                isT9: false,
-                settings: settings,
-                contextMap: contextMap,
-                limit: 6,
-                cancellationCheck: cancellationCheck
-            )
-            if cancellationCheck() { return nil }
-            guard let top = cands.first, top.word.count >= 2 else { continue }
-            if bestFix.map({ top.lp > $0.topLP }) ?? true {
-                bestFix = (seg, cands, top.lp)
-            }
-        }
-        return bestFix
-    }
-
-    private func attemptTypoFix(
-        raw: String,
-        rawSeg: [PinyinToken],
-        settings: LingxiSettings,
-        contextMap: [String: Double],
-        cancellationCheck: () -> Bool = { false }
-    ) -> (seg: [PinyinToken], cands: [PinyinCandidate], topLP: Double)? {
-        let chars = Array(raw)
-        guard chars.count >= 3 else { return nil }
-        var variants: [String] = []
-        var seenVars = Set<String>()
-        func addVariant(_ v: String, into list: inout [String]) {
-            if seenVars.insert(v).inserted {
-                list.append(v)
-            }
-        }
-
-        // 1. 相邻字母换位（nihoa -> nihao）或误重击去重（niihao -> nihao）
-        for idx in 0..<(chars.count - 1) {
-            if cancellationCheck() { return nil }
-            if chars[idx] != chars[idx + 1] {
-                var sw = chars
-                sw.swapAt(idx, idx + 1)
-                addVariant(String(sw), into: &variants)
-            } else {
-                var dedup = chars
-                dedup.remove(at: idx)
-                addVariant(String(dedup), into: &variants)
-            }
-        }
-
-        // 2. 单字符多余误触删除（zhkngguo 等多按了一键的情况）
-        if chars.count >= 4 {
-            for idx in 0..<chars.count {
-                if cancellationCheck() { return nil }
-                var del = chars
-                del.remove(at: idx)
-                addVariant(String(del), into: &variants)
-            }
-        }
-
-        // 3. 疑似打错字符位置上的 QWERTY 邻键替换（zhkngguo k->o 等）
-        var suspectIndices = Set<Int>()
-        for tok in rawSeg where tok.kind == .invalid || (tok.kind == .partial && tok.raw.count == 1) {
-            let p = max(0, min(chars.count - 1, tok.end - 1))
-            suspectIndices.insert(max(0, p - 1))
-            suspectIndices.insert(p)
-            suspectIndices.insert(min(chars.count - 1, p + 1))
-        }
-        for pos in suspectIndices.sorted() {
-            if cancellationCheck() { return nil }
-            for rep in PinyinEngineTables.adjacentKeys[chars[pos]] ?? [] {
-                var sub = chars
-                sub[pos] = rep
-                addVariant(String(sub), into: &variants)
-            }
-        }
-
-        if let hit = evaluateTypoVariants(variants, settings: settings, contextMap: contextMap, cancellationCheck: cancellationCheck) {
-            return hit
-        }
-
-        // 4. 漏敲元音兜底插入（zhngguo -> zhongguo, shurfa -> shurufa）
-        var insertPositions: [Int] = []
-        var seenPos = Set<Int>()
-        for pos in suspectIndices.sorted() {
-            for idx in [pos, min(chars.count, pos + 1)] where seenPos.insert(idx).inserted {
-                insertPositions.append(idx)
-            }
-        }
-        var vowelVariants: [String] = []
-        for pos in insertPositions {
-            if cancellationCheck() { return nil }
-            for vowel in "aeiou" {
-                var ins = chars
-                ins.insert(vowel, at: pos)
-                addVariant(String(ins), into: &vowelVariants)
-            }
-        }
-        return evaluateTypoVariants(vowelVariants, settings: settings, contextMap: contextMap, cancellationCheck: cancellationCheck)
-    }
-
-    private func attemptCompleteSwapOrNasalFix(
-        raw: String,
-        bestSeg: [PinyinToken],
-        rawIsExact: Bool,
-        rawTopLP: Double,
-        settings: LingxiSettings,
-        contextMap: [String: Double]
-    ) -> (cand: PinyinCandidate, seg: [PinyinToken], promoteToFirst: Bool)? {
-        let chars = Array(raw)
-        enum VariantKind {
-            case swapOrNasalOrFuzzy
-            case adjacentInitial
-        }
-        var vars: [(text: String, kind: VariantKind)] = []
-        var seen = Set<String>([raw])
-        func add(_ v: String, kind: VariantKind) {
-            if seen.insert(v).inserted {
-                vars.append((v, kind))
-            }
-        }
-
-        // 1. 相邻字母换位（meiyuo -> meiyou）
-        for idx in 0..<(chars.count - 1) where chars[idx] != chars[idx + 1] {
-            var sw = chars
-            sw.swapAt(idx, idx + 1)
-            add(String(sw), kind: .swapOrNasalOrFuzzy)
-        }
-        // 2. 前后鼻音单 g 误敲（shengme -> shenme, penyou -> pengyou）
-        for idx in 0..<(chars.count - 1) where "aei".contains(chars[idx]) && chars[idx + 1] == "n" {
-            if idx + 2 < chars.count && chars[idx + 2] == "g" {
-                var dropG = chars
-                dropG.remove(at: idx + 2)
-                add(String(dropG), kind: .swapOrNasalOrFuzzy)
-            } else {
-                var addG = chars
-                addG.insert("g", at: idx + 2)
-                add(String(addG), kind: .swapOrNasalOrFuzzy)
-            }
-        }
-        // 3. WowType fuzzy_fallback：模糊音未开时，对硬拼输入尝试平翘舌/前后鼻音音节替换（如 yingai->应该, zidao->知道）
-        if settings.fuzzyFallbackEnabled {
-            let sylTexts = bestSeg.map(\.text)
-            for (sIdx, st) in sylTexts.enumerated() {
-                var alts: [String] = []
-                for (dg, sg) in [("zh", "z"), ("ch", "c"), ("sh", "s")] {
-                    if st.hasPrefix(dg) {
-                        alts.append(sg + String(st.dropFirst(2)))
-                    } else if st.hasPrefix(sg) {
-                        alts.append(dg + String(st.dropFirst(1)))
-                    }
-                }
-                for (finA, finB) in [("ang", "an"), ("eng", "en"), ("ing", "in")] {
-                    if st.hasSuffix(finA) {
-                        alts.append(String(st.dropLast(3)) + finB)
-                    } else if st.hasSuffix(finB) {
-                        alts.append(String(st.dropLast(2)) + finA)
-                    }
-                }
-                for alt in alts {
-                    var rep = sylTexts
-                    rep[sIdx] = alt
-                    add(rep.joined(), kind: .swapOrNasalOrFuzzy)
-                }
-            }
-        }
-        // 4. 音节首字母邻键替换（mihao -> nihao）：仅在 <=3 音节时尝试，并严格校验原句得分，绝不劫持正常双词短语（如 tashuo/quna）！
-        if bestSeg.count <= 3 {
-            var sylOffset = 0
-            for st in bestSeg.map(\.text) {
-                if let first = st.first, let reps = PinyinEngineTables.adjacentKeys[first], !reps.isEmpty {
-                    for rep in reps {
-                        var sub = chars
-                        sub[sylOffset] = rep
-                        add(String(sub), kind: .adjacentInitial)
-                    }
-                }
-                sylOffset += st.count
-            }
-        }
-
-        // 零 Beam-Search 直接整词查表（提速 ~30x，消除多音节输入每键跑几十次动态规划的卡顿！）
-        let sylCount = Double(max(2, bestSeg.count))
-        let avgPerSylLP = rawTopLP / sylCount
-        var best: (cand: PinyinCandidate, seg: [PinyinToken], promoteToFirst: Bool, score: Double)?
-
-        for item in vars {
-            let vSegs = segmenter.segmentations(raw: item.text, scheme: .quanpin).filter { $0.allSatisfy { $0.kind == .complete } }
-            guard !vSegs.isEmpty else { continue }
-            for vSeg in vSegs where vSeg.count <= maxPhraseLen {
-                let exactHits = lookup(tokens: vSeg, start: 0, end: vSeg.count, openEnd: false, isT9: false, settings: settings)
-                guard let rawTop = exactHits.first, rawTop.isExact, rawTop.word.count >= 2 else { continue }
-                let ctxBonus = (contextMap[rawTop.word] ?? 0.0) * Self.contextBigramWeight
-                let effLP = rawTop.lp + ctxBonus
-                guard effLP > -11.0 else { continue }
-
-                let adjusted = PinyinCandidate(
-                    word: rawTop.word,
-                    py: rawTop.py,
-                    lp: effLP,
-                    consumed: raw.count,
-                    isExact: false,
-                    source: rawTop.source
-                )
-
-                switch item.kind {
-                case .swapOrNasalOrFuzzy:
-                    // 原输入若已拼成自然高分短语（如「他说」「去哪」avgPerSylLP > -9.3），不强抢首位，仅对真正错拼（美哟/生么/自到）置顶
-                    let shouldPromote = (!rawIsExact && avgPerSylLP < -9.3) || (effLP > rawTopLP + 4.2)
-                    let acceptSecondary = !rawIsExact && effLP > -9.2 && avgPerSylLP < -8.4
-                    if shouldPromote || acceptSecondary {
-                        let rankScore = effLP + (shouldPromote ? 2.0 : 0.0)
-                        if best.map({ rankScore > $0.score }) ?? true {
-                            best = (adjusted, vSeg, shouldPromote, rankScore)
-                        }
-                    }
-                case .adjacentInitial:
-                    // 邻键首字母替换（如 mihao -> 你好）门槛更严：原句必须是低分生硬单字拼接（avgPerSylLP < -10.1）且目标为超高频词才置顶；
-                    // 否则仅温和放入第 2 候选位，彻底杜绝正常聊天短语被邻键词覆盖！
-                    let shouldPromote = !rawIsExact && avgPerSylLP < -10.1 && effLP > -9.5
-                    let acceptSecondary = !rawIsExact && avgPerSylLP < -9.4 && effLP > -8.8
-                    if shouldPromote || acceptSecondary {
-                        let rankScore = effLP + (shouldPromote ? 1.5 : -0.5)
-                        if best.map({ rankScore > $0.score }) ?? true {
-                            best = (adjusted, vSeg, shouldPromote, rankScore)
-                        }
-                    }
-                }
-            }
-        }
-        return best.map { ($0.cand, $0.seg, $0.promoteToFirst) }
-    }
-
-    private func attemptTailAdjacentFix(
-        raw: String,
-        rawTopLP: Double,
-        settings: LingxiSettings,
-        contextMap: [String: Double]
-    ) -> PinyinCandidate? {
-        let chars = Array(raw)
-        guard chars.count >= 3 else { return nil }
-        var best: PinyinCandidate?
-        for pos in [chars.count - 1, chars.count - 2] {
-            for rep in PinyinEngineTables.adjacentKeys[chars[pos]] ?? [] {
-                var sub = chars
-                sub[pos] = rep
-                let vSegs = segmenter.segmentations(raw: String(sub), scheme: .quanpin)
-                    .filter { $0.allSatisfy { $0.kind == .complete } }
-                for vSeg in vSegs where vSeg.count <= maxPhraseLen {
-                    let hits = lookup(tokens: vSeg, start: 0, end: vSeg.count, openEnd: false, isT9: false, settings: settings)
-                    if let top = hits.first, top.isExact, top.word.count >= 2 {
-                        let effLP = top.lp + (contextMap[top.word] ?? 0.0) * Self.contextBigramWeight
-                        if effLP > rawTopLP + 2.8 && effLP > -10.8 {
-                            if best.map({ effLP > $0.lp }) ?? true {
-                                best = PinyinCandidate(word: top.word, py: top.py, lp: effLP, consumed: raw.count, isExact: false, source: top.source)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return best
-    }
-
-    private func evaluateSegmentations(
+    func evaluateSegmentations(
         _ segs: [[PinyinToken]],
         isT9: Bool,
         settings: LingxiSettings,
@@ -1224,6 +586,10 @@ final class PinyinEngine {
         var bestSeg = segs[0]
         var bestScore = -Double.infinity
         let hasSingleSyllableSeg = segs.contains { $0.count == 1 && $0[0].kind != .invalid }
+        // 预先一次性构建上文合词集合与跨切分二元缓存，消除候选循环中高达上万次的逐词 SQLite 点查与重复查库
+        let mergedPairWords = settings.bigramPredictionEnabled ? mergedPairCandidateWords(forContext: rawContext) : Set<String>()
+        let mergedPairWeighted = Self.mergedPairScore * Self.contextBigramWeight
+        var sharedBigramCache: [String: [String: Double]] = [:]
 
         for tokens in segs {
             if cancellationCheck() { break }
@@ -1238,7 +604,15 @@ final class PinyinEngine {
                 full = Array(full.filter { $0.isExact && $0.lp > -11.8 }.prefix(20))
             }
             let sents = (n > 1)
-                ? decodeSentenceBeam(tokens: tokens, isT9: isT9, settings: settings, contextMap: contextMap, maxAlts: 2, cancellationCheck: cancellationCheck)
+                ? decodeSentenceBeam(
+                    tokens: tokens,
+                    isT9: isT9,
+                    settings: settings,
+                    contextMap: contextMap,
+                    sharedBigramCache: &sharedBigramCache,
+                    maxAlts: 2,
+                    cancellationCheck: cancellationCheck
+                )
                 : []
             if cancellationCheck() { break }
             sentences.append(contentsOf: sents)
@@ -1246,8 +620,8 @@ final class PinyinEngine {
             var fullBestExact = -Double.infinity
             for cand in full {
                 var ctxBonus = (contextMap[cand.word] ?? 0.0) * Self.contextBigramWeight
-                if settings.bigramPredictionEnabled && ctxBonus < Self.mergedPairScore && cand.isExact {
-                    ctxBonus = max(ctxBonus, mergedPairBonus(context: rawContext, word: cand.word) * Self.contextBigramWeight)
+                if settings.bigramPredictionEnabled && ctxBonus < mergedPairWeighted && cand.isExact && mergedPairWords.contains(cand.word) {
+                    ctxBonus = mergedPairWeighted
                 }
                 let adjusted = ctxBonus > 0
                     ? PinyinCandidate(word: cand.word, py: cand.py, lp: cand.lp + ctxBonus, consumed: cand.consumed, isExact: cand.isExact, source: cand.source)
@@ -1407,207 +781,16 @@ final class PinyinEngine {
         return (bestSeg, Array(output.prefix(limit)))
     }
 
-    // MARK: - Beam-Search 二元语言模型整句解码
-
-    private struct BeamState {
-        let score: Double
-        let words: [String]
-        let pys: [String]
-    }
-
-    private func decodeSentenceBeam(
-        tokens: [PinyinToken],
-        isT9: Bool,
-        settings: LingxiSettings,
-        contextMap: [String: Double],
-        maxAlts: Int = 2,
-        timeBudgetSeconds: TimeInterval = 0.080,
-        maxStateExpansions: Int = 2_000,
-        cancellationCheck: () -> Bool = { false }
-    ) -> [PinyinCandidate] {
-        let n = tokens.count
-        guard n > 0 else { return [] }
-        let beamWidth = 3
-        let spanTopK = 4
-        // 仅当末尾音节未打完（partial）时允许开放前缀补全，避免 zhongdi 被「重点」压过「种地」
-        let allowTailExt = tokens.last?.kind == .partial
-        // 常规 1~12 音节句子严格执行确定性完整 Beam-Search（不受调试构建或偶发 I/O 抖动影响）；
-        // 仅对超长连续输入（>12 音节）启用安全时间与扩展数熔断，防止极端长串卡顿。
-        let enforceSafetyFuse = n > 12
-        let deadline = CFAbsoluteTimeGetCurrent() + timeBudgetSeconds
-        var expansionCount = 0
-        var timedOut = false
-        var localBigramCache: [String: [String: Double]] = [:]
-
-        var states: [[BeamState]] = Array(repeating: [], count: n + 1)
-        states[0] = [BeamState(score: 0.0, words: [], pys: [])]
-
-        for j in 1...n {
-            if cancellationCheck() { return [] }
-            if enforceSafetyFuse && (CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions) {
-                timedOut = true
-                break
-            }
-
-            var pool: [BeamState] = []
-            let lower = max(0, j - maxPhraseLen)
-
-            for i in lower..<j {
-                if cancellationCheck() { return [] }
-                guard !states[i].isEmpty else { continue }
-                if enforceSafetyFuse && (CFAbsoluteTimeGetCurrent() >= deadline || expansionCount >= maxStateExpansions) {
-                    timedOut = true
-                    break
-                }
-                let spanCands = lookup(tokens: tokens, start: i, end: j, openEnd: (j == n && allowTailExt), isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
-                let choices: [(word: String, py: String, baseScore: Double)]
-                if !spanCands.isEmpty {
-                    choices = spanCands.prefix(spanTopK).map { ($0.word, $0.py, $0.lp - Self.wordBoundaryPenalty) }
-                } else if j - i == 1 && tokens[i].kind == .invalid {
-                    choices = [(tokens[i].raw, "", Self.invalidLP)]
-                } else {
-                    continue
-                }
-
-                for prevState in states[i] {
-                    if cancellationCheck() { return [] }
-                    let prevWord = prevState.words.last ?? ""
-                    let bgMap: [String: Double]
-                    if settings.bigramPredictionEnabled && !prevWord.isEmpty {
-                        if let cachedBg = localBigramCache[prevWord] {
-                            bgMap = cachedBg
-                        } else {
-                            let computed = combinedBigramMap(after: prevWord, userLearning: settings.userLearningEnabled)
-                            localBigramCache[prevWord] = computed
-                            bgMap = computed
-                        }
-                    } else {
-                        bgMap = [:]
-                    }
-
-                    for choice in choices {
-                        if cancellationCheck() { return [] }
-                        let bgBonus = bgMap[choice.word] ?? 0.0
-                        let ctxBonus = (i == 0) ? ((contextMap[choice.word] ?? 0.0) * Self.contextBigramWeight) : 0.0
-                        let nextScore = prevState.score + choice.baseScore + bgBonus + ctxBonus
-                        var nextWords = prevState.words
-                        nextWords.append(choice.word)
-                        var nextPys = prevState.pys
-                        if !choice.py.isEmpty { nextPys.append(choice.py) }
-                        pool.append(BeamState(score: nextScore, words: nextWords, pys: nextPys))
-                        expansionCount += 1
-                    }
-                }
-            }
-
-            if timedOut { break }
-
-            pool.sort { $0.score > $1.score }
-            var kept: [BeamState] = []
-            var seenLast = Set<String>()
-            for st in pool {
-                if let last = st.words.last, seenLast.insert(last).inserted {
-                    kept.append(st)
-                    if kept.count >= beamWidth { break }
-                }
-            }
-            states[j] = kept
-        }
-
-        let consumed = tokens.last?.end ?? 0
-        if timedOut || states[n].isEmpty {
-            let fallback = greedyCompleteTail(
-                from: states,
-                tokens: tokens,
-                allowTailExt: allowTailExt,
-                isT9: isT9,
-                settings: settings,
-                consumed: consumed
-            )
-            if states[n].isEmpty {
-                return [fallback]
-            }
-        }
-
-        return states[n].prefix(maxAlts).map { st in
-            PinyinCandidate(
-                word: st.words.joined(),
-                py: st.pys.joined(separator: "'"),
-                lp: st.score,
-                consumed: consumed,
-                isExact: false,
-                source: .dictionary
-            )
-        }
-    }
-
-    /// Beam Search 超 8ms 时间预算或达到最大状态扩展数时，从已解出最远前缀出发执行最长匹配贪心兜底。
-    private func greedyCompleteTail(
-        from states: [[BeamState]],
-        tokens: [PinyinToken],
-        allowTailExt: Bool,
-        isT9: Bool,
-        settings: LingxiSettings,
-        consumed: Int
-    ) -> PinyinCandidate {
-        let n = tokens.count
-        var anchor = 0
-        for idx in stride(from: n, through: 0, by: -1) where !states[idx].isEmpty {
-            anchor = idx
-            break
-        }
-        var words = states[anchor].first?.words ?? []
-        var pys = states[anchor].first?.pys ?? []
-        var totalScore = states[anchor].first?.score ?? 0.0
-
-        var pos = anchor
-        while pos < n {
-            let upper = min(n, pos + maxPhraseLen)
-            var matched = false
-            for end in stride(from: upper, through: pos + 1, by: -1) {
-                let cands = lookup(
-                    tokens: tokens,
-                    start: pos,
-                    end: end,
-                    openEnd: (end == n && allowTailExt),
-                    isT9: isT9,
-                    settings: settings
-                )
-                if let top = cands.first {
-                    words.append(top.word)
-                    if !top.py.isEmpty { pys.append(top.py) }
-                    totalScore += (top.lp - Self.wordBoundaryPenalty)
-                    pos = end
-                    matched = true
-                    break
-                }
-            }
-            if !matched {
-                words.append(tokens[pos].raw)
-                totalScore += Self.invalidLP
-                pos += 1
-            }
-        }
-
-        return PinyinCandidate(
-            word: words.joined(),
-            py: pys.joined(separator: "'"),
-            lp: totalScore,
-            consumed: consumed,
-            isExact: false,
-            source: .dictionary
-        )
-    }
-
     // MARK: - 片段查询
 
-    private func lookup(
+    func lookup(
         tokens: [PinyinToken],
         start: Int,
         end: Int,
         openEnd: Bool,
         isT9: Bool,
         settings: LingxiSettings,
+        maxResults: Int? = nil,
         cancellationCheck: () -> Bool = { false }
     ) -> [PinyinCandidate] {
         let span = Array(tokens[start..<end])
@@ -1617,6 +800,7 @@ final class PinyinEngine {
 
         let fuzzyMask = isT9 ? 0 : fuzzyBitmask(settings.fuzzy)
         let learnThreshold = settings.userLearningEnabled ? max(1, settings.autoLearnThreshold) : 0
+        let revision = userLexicon.cacheRevision
         let key = CacheKey(
             isT9: isT9,
             tokens: span.map(\.text),
@@ -1625,7 +809,7 @@ final class PinyinEngine {
             openEnd: openEnd,
             fuzzyMask: fuzzyMask,
             learnThreshold: learnThreshold,
-            revision: userLexicon.cacheRevision
+            revision: revision
         )
 
         let cachedRows: [CachedRow]
@@ -1633,6 +817,21 @@ final class PinyinEngine {
             // LRU：命中提升至队尾，避免高频音节桶按 FIFO 被误淘汰
             if cacheOrder.last != key { cacheOrder.removeAll { $0 == key }; cacheOrder.append(key) }
             cachedRows = hit
+        } else if !openEnd,
+                  let openKey = Optional(CacheKey(
+                      isT9: isT9,
+                      tokens: key.tokens,
+                      kinds: key.kinds,
+                      locked: key.locked,
+                      openEnd: true,
+                      fuzzyMask: fuzzyMask,
+                      learnThreshold: learnThreshold,
+                      revision: revision
+                  )),
+                  let openHit = cache[openKey] {
+            // 复用已缓存的 openEnd=true 超集桶并过滤 exact 行，避免同一片段重复全桶扫描 SQLite
+            if cacheOrder.last != openKey { cacheOrder.removeAll { $0 == openKey }; cacheOrder.append(openKey) }
+            cachedRows = openHit.filter(\.exact)
         } else {
             cachedRows = fetchRows(span: span, openEnd: openEnd, isT9: isT9, settings: settings, cancellationCheck: cancellationCheck)
             if cancellationCheck() { return [] }
@@ -1640,7 +839,8 @@ final class PinyinEngine {
         }
 
         let consumed = span.last?.end ?? 0
-        return cachedRows.map {
+        let rowsSlice = maxResults.map { cachedRows.prefix($0) } ?? cachedRows[...]
+        return rowsSlice.map {
             PinyinCandidate(
                 word: $0.word,
                 py: $0.py,
@@ -1696,7 +896,7 @@ final class PinyinEngine {
         var extendedRows: [CachedRow] = []
         var bestByWord: [String: CachedRow] = [:]
 
-        func consider(word: String, py: String, baseLP: Double, isUser: Bool) {
+        func matchSpan(py: String) -> (exact: Bool, usedFuzzy: Bool, compPenalty: Double)? {
             var allExact = true
             var usedFuzzy = false
             var compPenalty = 0.0
@@ -1713,14 +913,14 @@ final class PinyinEngine {
                 while segEnd < endIdx && py[segEnd] != "'" {
                     segEnd = py.index(after: segEnd)
                 }
-                guard idx < span.count else { return }
+                guard idx < span.count else { return nil }
                 let tok = span[idx]
                 let syl = py[segStart..<segEnd]
                 let allowPrefix = openEnd && idx == span.count - 1
                 let match = isT9
                     ? matchT9Token(tok, syllable: syl, allowPrefix: allowPrefix)
                     : match26Token(tok, syllable: syl, allowPrefix: allowPrefix, fuzzy: settings.fuzzy)
-                guard match.matched else { return }
+                guard match.matched else { return nil }
                 allExact = allExact && match.exact
                 usedFuzzy = usedFuzzy || match.usedFuzzy
                 // WowType 补全长度惩罚：多字母残缺音节（如 weish 中的 sh）按缺失字母数扣分，让「为啥」胜过「卫生」
@@ -1730,9 +930,13 @@ final class PinyinEngine {
                 idx += 1
                 segStart = segEnd
             }
-            guard idx == span.count else { return }
-            let finalLP = baseLP + (usedFuzzy ? Self.fuzzyPenalty : 0.0) - compPenalty
-            let row = CachedRow(word: word, py: py, lp: finalLP, exact: allExact, isUser: isUser)
+            guard idx == span.count else { return nil }
+            return (allExact, usedFuzzy, compPenalty)
+        }
+
+        func recordMatched(word: String, py: String, baseLP: Double, isUser: Bool, match: (exact: Bool, usedFuzzy: Bool, compPenalty: Double)) {
+            let finalLP = baseLP + (match.usedFuzzy ? Self.fuzzyPenalty : 0.0) - match.compPenalty
+            let row = CachedRow(word: word, py: py, lp: finalLP, exact: match.exact, isUser: isUser)
             if let existing = bestByWord[word] {
                 // 致命缺陷修复：精确音节匹配 (exact == true) 必须永远优先于开放前缀补全 (exact == false)！
                 // 此前仅比较 existing.lp >= row.lp，导致「这」(zhei -6.064) 在 openEnd=true 时先把「这」锁死为 exact=false，
@@ -1748,13 +952,19 @@ final class PinyinEngine {
             bestByWord[word] = row
         }
 
+        func consider(word: String, py: String, baseLP: Double, isUser: Bool) {
+            guard let matched = matchSpan(py: py) else { return }
+            recordMatched(word: word, py: py, baseLP: baseLP, isUser: isUser, match: matched)
+        }
+
         var userBoostByKey: [String: Double] = [:]
         let applyNegativeImmunity = settings.userLearningEnabled && userLexicon.hasNegativePenalties
         if settings.userLearningEnabled {
             for u in userLexicon.lookup(abbrList: abbrs, isT9: isT9, minFrequency: settings.autoLearnThreshold) {
                 userBoostByKey["\(u.word)|\(u.py)"] = u.boost
+                guard let matched = matchSpan(py: u.py) else { continue }
                 let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: u.word, py: u.py) : 0.0
-                consider(word: u.word, py: u.py, baseLP: -10.5 + u.boost - penalty, isUser: true)
+                recordMatched(word: u.word, py: u.py, baseLP: -10.5 + u.boost - penalty, isUser: true, match: matched)
             }
         }
 
@@ -1769,14 +979,16 @@ final class PinyinEngine {
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     scannedRows += 1
                     if scannedRows & 127 == 0 && cancellationCheck() { sqlite3_reset(stmt); return [] }
-                    guard let wPtr = sqlite3_column_text(stmt, 0),
-                          let pPtr = sqlite3_column_text(stmt, 1) else { continue }
-                    let word = String(cString: wPtr)
+                    guard let pPtr = sqlite3_column_text(stmt, 1) else { continue }
                     let py = String(cString: pPtr)
+                    // 先按音节匹配过滤再分配 word 字符串与查罚分锁，避免大桶（如 T9 '99' 7,689 行）>95% 未命中行白费开销
+                    guard let matched = matchSpan(py: py) else { continue }
+                    guard let wPtr = sqlite3_column_text(stmt, 0) else { continue }
+                    let word = String(cString: wPtr)
                     let lp = sqlite3_column_double(stmt, 2)
                     let boost = userBoostByKey.isEmpty ? 0.0 : (userBoostByKey["\(word)|\(py)"] ?? 0.0)
                     let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: word, py: py) : 0.0
-                    consider(word: word, py: py, baseLP: lp + boost - penalty, isUser: boost > 0)
+                    recordMatched(word: word, py: py, baseLP: lp + boost - penalty, isUser: boost > 0, match: matched)
                 }
             }
         }
@@ -1784,9 +996,10 @@ final class PinyinEngine {
         // 合并轻量补充词包：现代口语热词 + 四字成语 + Unicode BMP 全量扩展生僻单字（如 幵/龘/人名古籍字）
         for abbr in abbrs {
             for item in SupplementLexicon.shared.phrases(forAbbr: abbr, isT9: isT9, nearDatabaseURL: dbURL) {
+                guard let matched = matchSpan(py: item.py) else { continue }
                 let boost = userBoostByKey.isEmpty ? 0.0 : (userBoostByKey["\(item.word)|\(item.py)"] ?? 0.0)
                 let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: item.word, py: item.py) : 0.0
-                consider(word: item.word, py: item.py, baseLP: item.lp + boost - penalty, isUser: boost > 0)
+                recordMatched(word: item.word, py: item.py, baseLP: item.lp + boost - penalty, isUser: boost > 0, match: matched)
             }
         }
         if span.count == 1 {
@@ -1798,7 +1011,8 @@ final class PinyinEngine {
                 for ch in rareStr {
                     let w = String(ch)
                     let boost = userBoostByKey.isEmpty ? 0.0 : (userBoostByKey["\(w)|\(syl)"] ?? 0.0)
-                    let baseLP = (boost > 0) ? (-10.5 + boost) : (-22.0 - Double(idx) * 0.008)
+                    let penalty = applyNegativeImmunity ? userLexicon.rejectionPenalty(word: w, py: syl) : 0.0
+                    let baseLP = (boost > 0) ? (-10.5 + boost - penalty) : (-22.0 - Double(idx) * 0.008 - penalty)
                     consider(word: w, py: syl, baseLP: baseLP, isUser: boost > 0)
                     idx += 1
                 }
@@ -1837,163 +1051,5 @@ final class PinyinEngine {
         exactRows.sort { $0.lp > $1.lp }
         extendedRows.sort { $0.lp > $1.lp }
         return exactRows + extendedRows
-    }
-
-    // MARK: - 音节匹配
-
-    private static func t9DigitByte(for ascii: UInt8) -> UInt8? {
-        switch ascii {
-        case 97...99, 65...67: return 50   // a-c -> '2'
-        case 100...102, 68...70: return 51 // d-f -> '3'
-        case 103...105, 71...73: return 52 // g-i -> '4'
-        case 106...108, 74...76: return 53 // j-l -> '5'
-        case 109...111, 77...79: return 54 // m-o -> '6'
-        case 112...115, 80...83: return 55 // p-s -> '7'
-        case 116...118, 84...86: return 56 // t-v -> '8'
-        case 119...122, 87...90: return 57 // w-z -> '9'
-        default: return nil
-        }
-    }
-
-    private func matchT9Token(_ token: PinyinToken, syllable: Substring, allowPrefix: Bool) -> (matched: Bool, exact: Bool, usedFuzzy: Bool) {
-        if token.kind == .invalid { return (false, false, false) }
-        if let locked = token.lockedSyllable {
-            let ok = (syllable == locked[...])
-            return (ok, ok, false)
-        }
-        var sylIt = syllable.utf8.makeIterator()
-        var tokIt = token.text.utf8.makeIterator()
-        while let tc = tokIt.next() {
-            var matchedNext = false
-            while let sc = sylIt.next() {
-                guard let digit = Self.t9DigitByte(for: sc) else { continue }
-                if digit != tc { return (false, false, false) }
-                matchedNext = true
-                break
-            }
-            if !matchedNext { return (false, false, false) }
-        }
-        var hasRemainingDigits = false
-        while let sc = sylIt.next() {
-            if Self.t9DigitByte(for: sc) != nil {
-                hasRemainingDigits = true
-                break
-            }
-        }
-        if !hasRemainingDigits { return (true, true, false) }
-        if token.kind == .partial || allowPrefix {
-            return (true, token.kind == .partial, false)
-        }
-        return (false, false, false)
-    }
-
-    private func match26Token(
-        _ token: PinyinToken,
-        syllable: Substring,
-        allowPrefix: Bool,
-        fuzzy: FuzzyPinyinOptions
-    ) -> (matched: Bool, exact: Bool, usedFuzzy: Bool) {
-        if token.kind == .invalid { return (false, false, false) }
-        let tokSlice = token.text[...]
-        if syllable == tokSlice { return (true, true, false) }
-        if (token.kind == .partial || allowPrefix) && syllable.hasPrefix(tokSlice) {
-            return (true, token.kind == .partial, false)
-        }
-        guard fuzzy.isAnyEnabled else { return (false, false, false) }
-
-        let normToken = normalizeFuzzy(token.text, options: fuzzy)
-        let normSyl = normalizeFuzzy(String(syllable), options: fuzzy)
-        if normSyl == normToken { return (true, true, true) }
-        if (token.kind == .partial || allowPrefix) && normSyl.hasPrefix(normToken) {
-            return (true, token.kind == .partial, true)
-        }
-        return (false, false, false)
-    }
-
-    private func normalizeFuzzy(_ s: String, options: FuzzyPinyinOptions) -> String {
-        var r = s
-        if options.zhZ && r.hasPrefix("zh") { r = "z" + String(r.dropFirst(2)) }
-        else if options.chC && r.hasPrefix("ch") { r = "c" + String(r.dropFirst(2)) }
-        else if options.shS && r.hasPrefix("sh") { r = "s" + String(r.dropFirst(2)) }
-        else if options.nl && r.hasPrefix("n") { r = "l" + String(r.dropFirst(1)) }
-        else if options.rl && r.hasPrefix("r") { r = "l" + String(r.dropFirst(1)) }
-        else if options.huangWang && r == "huang" { r = "wang" }
-        else if options.fh && r.hasPrefix("f") { r = "h" + String(r.dropFirst(1)) }
-
-        if options.ianIang && r.hasSuffix("iang") { r = String(r.dropLast(1)) }
-        else if options.uanUang && r.hasSuffix("uang") { r = String(r.dropLast(1)) }
-        else if options.anAng && r.hasSuffix("ang") { r = String(r.dropLast(1)) }
-        else if options.anAi && r.hasSuffix("ai") { r = String(r.dropLast(1)) + "n" }
-        else if options.unIong && r.hasSuffix("iong") { r = String(r.dropLast(4)) + "un" }
-        else if options.unIong && r == "yong" { r = "yun" }
-        else if options.unOng && r.hasSuffix("un") &&
-                    !r.hasPrefix("j") && !r.hasPrefix("q") && !r.hasPrefix("x") && !r.hasPrefix("y") {
-            r = String(r.dropLast(2)) + "ong"
-        }
-
-        if options.engOng && !r.hasSuffix("iong") && r != "yong" && r.hasSuffix("ong") {
-            r = String(r.dropLast(3)) + "eng"
-        }
-        if options.enEng && r.hasSuffix("eng") { r = String(r.dropLast(1)) }
-        if options.inIng && r.hasSuffix("ing") { r = String(r.dropLast(1)) }
-        return r
-    }
-
-    private func expandedAbbrs(for span: [PinyinToken], fuzzy: FuzzyPinyinOptions) -> [String] {
-        var abbrs = [""]
-        for token in span {
-            guard let ch = token.text.first else { return [] }
-            var choices: [Character] = [ch]
-            if fuzzy.nl {
-                if ch == "n" { choices.append("l") }
-                else if ch == "l" { choices.append("n") }
-            }
-            if fuzzy.rl {
-                if ch == "r" { choices.append("l") }
-                else if ch == "l" && !choices.contains("r") { choices.append("r") }
-            }
-            if fuzzy.fh {
-                if ch == "f" { choices.append("h") }
-                else if ch == "h" { choices.append("f") }
-            }
-            if fuzzy.huangWang {
-                if "huang".hasPrefix(token.text) && !choices.contains("w") {
-                    choices.append("w")
-                } else if "wang".hasPrefix(token.text) && !choices.contains("h") {
-                    choices.append("h")
-                }
-            }
-            var next: [String] = []
-            for prefix in abbrs {
-                for c in choices {
-                    next.append(prefix + String(c))
-                    if next.count >= 12 { break }
-                }
-                if next.count >= 12 { break }
-            }
-            abbrs = next
-        }
-        return abbrs
-    }
-
-    private func fuzzyBitmask(_ f: FuzzyPinyinOptions) -> Int {
-        var m = 0
-        if f.zhZ { m |= 1 << 0 }
-        if f.chC { m |= 1 << 1 }
-        if f.shS { m |= 1 << 2 }
-        if f.nl { m |= 1 << 3 }
-        if f.rl { m |= 1 << 4 }
-        if f.fh { m |= 1 << 5 }
-        if f.anAng { m |= 1 << 6 }
-        if f.enEng { m |= 1 << 7 }
-        if f.inIng { m |= 1 << 8 }
-        if f.ianIang { m |= 1 << 9 }
-        if f.uanUang { m |= 1 << 10 }
-        if f.unOng { m |= 1 << 11 }
-        if f.anAi { m |= 1 << 12 }
-        if f.huangWang { m |= 1 << 13 }
-        if f.unIong { m |= 1 << 14 }
-        if f.engOng { m |= 1 << 15 }
-        return m
     }
 }

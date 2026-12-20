@@ -279,12 +279,16 @@ final class PinyinSegmenter {
         segCacheLock.unlock()
     }
 
-    func segmentations(raw: String, scheme: InputScheme) -> [[PinyinToken]] {
+    func segmentations(raw: String, scheme: InputScheme, cacheResult: Bool = true) -> [[PinyinToken]] {
         let lower = raw.lowercased()
         guard !lower.isEmpty else { return [] }
         let cacheKey = "\(scheme.rawValue)|\(lower)"
         segCacheLock.lock()
         if let cached = segCache[cacheKey] {
+            if segCacheOrder.last != cacheKey {
+                segCacheOrder.removeAll { $0 == cacheKey }
+                segCacheOrder.append(cacheKey)
+            }
             segCacheLock.unlock()
             return cached
         }
@@ -297,16 +301,18 @@ final class PinyinSegmenter {
             result = segmentQuanpin(lower)
         }
 
-        segCacheLock.lock()
-        if segCache[cacheKey] == nil {
-            segCache[cacheKey] = result
-            segCacheOrder.append(cacheKey)
-            if segCacheOrder.count > Self.maxSegCacheEntries, let evicted = segCacheOrder.first {
-                segCacheOrder.removeFirst()
-                segCache.removeValue(forKey: evicted)
+        if cacheResult {
+            segCacheLock.lock()
+            if segCache[cacheKey] == nil {
+                segCache[cacheKey] = result
+                segCacheOrder.append(cacheKey)
+                if segCacheOrder.count > Self.maxSegCacheEntries, let evicted = segCacheOrder.first {
+                    segCacheOrder.removeFirst()
+                    segCache.removeValue(forKey: evicted)
+                }
             }
+            segCacheLock.unlock()
         }
-        segCacheLock.unlock()
         return result
     }
 
@@ -324,6 +330,10 @@ final class PinyinSegmenter {
         let cacheKey = lockedPrefixes.isEmpty ? clean : "\(clean)|\(lockedPrefixes.joined(separator: ","))"
         segCacheLock.lock()
         if let cached = t9Cache[cacheKey] {
+            if t9CacheOrder.last != cacheKey {
+                t9CacheOrder.removeAll { $0 == cacheKey }
+                t9CacheOrder.append(cacheKey)
+            }
             segCacheLock.unlock()
             return cached
         }
