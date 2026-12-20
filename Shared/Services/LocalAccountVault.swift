@@ -35,14 +35,34 @@ enum LocalAccountVault {
         return AppGroup.readJSON([Record].self, from: fileName) ?? []
     }
 
+    private static let lockFileName = "lingxi_local_account_vault.lock"
+
     private static func saveAll(_ list: [Record]) {
-        guard let data = try? JSONEncoder().encode(list) else { return }
-        if usesKeychain, CloudCredentialStore.saveLocalAccountVaultBlob(data) {
-            // 钥匙串写入成功：删除旧版受保护文件副本，避免两份记录不一致。
-            try? FileManager.default.removeItem(at: AppGroup.fileURL(fileName))
-            return
+        let perform = {
+            guard let data = try? JSONEncoder().encode(list) else {
+                Redactor.diagnose("编码本机离线账号库失败")
+                return
+            }
+            if usesKeychain, CloudCredentialStore.saveLocalAccountVaultBlob(data) {
+                // 钥匙串写入成功：删除旧版受保护文件副本，避免两份记录不一致。
+                let url = AppGroup.fileURL(fileName)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    do {
+                        try FileManager.default.removeItem(at: url)
+                    } catch {
+                        Redactor.diagnose("清理旧版本机账号文件副本失败：\(error.localizedDescription)")
+                    }
+                }
+                return
+            }
+            _ = AppGroup.writeJSON(list, to: fileName, protected: true)
         }
-        _ = AppGroup.writeJSON(list, to: fileName, protected: true)
+        do {
+            try AppGroup.withCrossProcessLock(lockFileName, perform)
+        } catch {
+            Redactor.diagnose("锁定本机账号库失败：\(error.localizedDescription)")
+            perform()
+        }
     }
 
     private static func randomSalt() -> String {
@@ -120,12 +140,16 @@ enum LocalAccountVault {
         let e2ee = randomSalt()
         let cleanName = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackName = cleanEmail.components(separatedBy: "@").first ?? "灵犀用户"
+        let passwordHash = pbkdf2Hash(password: password, salt: salt)
+        guard !passwordHash.isEmpty else {
+            throw CloudBackendError.badRequest("密码摘要派生失败，请重试")
+        }
         let rec = Record(
             userID: "local-" + UUID().uuidString.lowercased(),
             email: cleanEmail,
             username: cleanName.isEmpty ? fallbackName : cleanName,
             passwordSalt: salt,
-            passwordHash: pbkdf2Hash(password: password, salt: salt),
+            passwordHash: passwordHash,
             e2eeSalt: e2ee,
             createdAt: Date(),
             hashAlgorithm: pbkdf2Algorithm
@@ -178,10 +202,25 @@ enum LocalAccountVault {
 
     /// 清空整个本机加密账号库（Keychain 与受保护文件回退均清理）。
     static func removeAll() {
-        if usesKeychain {
-            _ = CloudCredentialStore.saveLocalAccountVaultBlob(nil)
+        let perform = {
+            if usesKeychain {
+                _ = CloudCredentialStore.saveLocalAccountVaultBlob(nil)
+            }
+            let url = AppGroup.fileURL(fileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    Redactor.diagnose("清理本机离线账号文件失败：\(error.localizedDescription)")
+                }
+            }
         }
-        try? FileManager.default.removeItem(at: AppGroup.fileURL(fileName))
+        do {
+            try AppGroup.withCrossProcessLock(lockFileName, perform)
+        } catch {
+            Redactor.diagnose("锁定本机账号库清空失败：\(error.localizedDescription)")
+            perform()
+        }
     }
 
     static func upsertQuick(username: String, email: String) -> Record {

@@ -18,6 +18,19 @@ enum DynamicTemplateEngine {
         ("{{随机问候}}", "时段问候"),
     ]
 
+    private static let formatterLock = NSLock()
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "yyyy-MM-dd"; return f
+    }()
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "HH:mm"; return f
+    }()
+    private static let ymFormatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "yyyy年MM月"; return f
+    }()
+    private static let gregorianCalendar = Calendar(identifier: .gregorian)
+    private static let weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
+
     static func containsVariables(_ text: String) -> Bool {
         text.contains("{{") && text.contains("}}")
     }
@@ -26,70 +39,94 @@ enum DynamicTemplateEngine {
         _ template: String,
         clipboard: String? = nil,
         selectedText: String? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        allowClipboard: Bool = true,
+        allowGeo: Bool = true
     ) -> String {
         guard containsVariables(template) else { return template }
-        let cal = Calendar(identifier: .gregorian)
-        let dateFmt = DateFormatter()
-        dateFmt.locale = Locale(identifier: "zh_CN")
+        var output = template
 
-        dateFmt.dateFormat = "yyyy-MM-dd"
-        let dateStr = dateFmt.string(from: now)
-
-        dateFmt.dateFormat = "HH:mm"
-        let timeStr = dateFmt.string(from: now)
-
-        dateFmt.dateFormat = "yyyy年MM月"
-        let ymStr = dateFmt.string(from: now)
-
-        let weekdays = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
-        let wdIdx = max(0, min(6, cal.component(.weekday, from: now) - 1))
-        let weekdayStr = weekdays[wdIdx]
-
-        let hour = cal.component(.hour, from: now)
-        let greeting: String
-        switch hour {
-        case 5..<11: greeting = "早上好"
-        case 11..<14: greeting = "中午好"
-        case 14..<18: greeting = "下午好"
-        case 18..<23: greeting = "晚上好"
-        default: greeting = "夜深了注意休息"
+        if output.contains("{{日期}}") || output.contains("{{时间}}") || output.contains("{{年月}}") {
+            formatterLock.lock()
+            let dateStr = dateFormatter.string(from: now)
+            let timeStr = timeFormatter.string(from: now)
+            let ymStr = ymFormatter.string(from: now)
+            formatterLock.unlock()
+            output = output
+                .replacingOccurrences(of: "{{日期}}", with: dateStr)
+                .replacingOccurrences(of: "{{时间}}", with: timeStr)
+                .replacingOccurrences(of: "{{年月}}", with: ymStr)
         }
 
-        let clip = (clipboard ?? ClipboardStore.items().first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let sel = (selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let geo = GeoLocationContext.load()
+        if output.contains("{{星期}}") || output.contains("{{随机问候}}") {
+            let wdIdx = max(0, min(6, gregorianCalendar.component(.weekday, from: now) - 1))
+            let hour = gregorianCalendar.component(.hour, from: now)
+            let greeting: String
+            switch hour {
+            case 5..<11: greeting = "早上好"
+            case 11..<14: greeting = "中午好"
+            case 14..<18: greeting = "下午好"
+            case 18..<23: greeting = "晚上好"
+            default: greeting = "夜深了注意休息"
+            }
+            output = output
+                .replacingOccurrences(of: "{{星期}}", with: weekdays[wdIdx])
+                .replacingOccurrences(of: "{{随机问候}}", with: greeting)
+        }
 
-        return template
-            .replacingOccurrences(of: "{{日期}}", with: dateStr)
-            .replacingOccurrences(of: "{{时间}}", with: timeStr)
-            .replacingOccurrences(of: "{{星期}}", with: weekdayStr)
-            .replacingOccurrences(of: "{{年月}}", with: ymStr)
-            .replacingOccurrences(of: "{{当前城市}}", with: geo.shortCityName)
-            .replacingOccurrences(of: "{{当前区县}}", with: geo.district.isEmpty ? geo.shortCityName : geo.district)
-            .replacingOccurrences(of: "{{当前街道}}", with: geo.street)
-            .replacingOccurrences(of: "{{当前位置}}", with: geo.fullDisplayAddress)
-            .replacingOccurrences(of: "{{剪贴板}}", with: clip)
-            .replacingOccurrences(of: "{{选中文字}}", with: sel)
-            .replacingOccurrences(of: "{{随机问候}}", with: greeting)
+        if output.contains("{{剪贴板}}") {
+            let clipText: String
+            if let explicit = clipboard {
+                clipText = explicit
+            } else if allowClipboard,
+                      PrivacyGate.allows(.readClipboardHistory, in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled)),
+                      let candidate = ClipboardStore.items().first?.text,
+                      !ClipboardClassifier.isSensitiveContent(candidate) {
+                clipText = candidate
+            } else {
+                clipText = ""
+            }
+            output = output.replacingOccurrences(of: "{{剪贴板}}", with: clipText.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        if output.contains("{{选中文字}}") {
+            let sel = (selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            output = output.replacingOccurrences(of: "{{选中文字}}", with: sel)
+        }
+
+        if output.contains("{{当前") {
+            let geo = allowGeo ? GeoLocationContext.load() : GeoLocationContext()
+            output = output
+                .replacingOccurrences(of: "{{当前城市}}", with: geo.shortCityName)
+                .replacingOccurrences(of: "{{当前区县}}", with: geo.district.isEmpty ? geo.shortCityName : geo.district)
+                .replacingOccurrences(of: "{{当前街道}}", with: geo.street)
+                .replacingOccurrences(of: "{{当前位置}}", with: geo.fullDisplayAddress)
+        }
+
+        return output
     }
 }
 
 // MARK: - 2. 一键排版微整形工具箱（盘古空格 / 去多余空行 / 编号清单 / 财务大写金额）
 
 enum TextFormatterToolbox {
-    /// 中文与英文/数字之间自动插入标准盘古空格。
-    static func addPanguSpaces(_ text: String) -> String {
-        var out = text
-        let patterns: [(String, String)] = [
+    private static let panguRegexes: [(NSRegularExpression, String)] = {
+        let defs: [(String, String)] = [
             ("([\\p{Han}])([A-Za-z0-9@#\\$%\\^&\\*\\(])", "$1 $2"),
             ("([A-Za-z0-9!\\)\\?%])([\\p{Han}])", "$1 $2"),
         ]
-        for (pat, rep) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pat) {
-                let range = NSRange(out.startIndex..<out.endIndex, in: out)
-                out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: rep)
-            }
+        return defs.compactMap { pat, rep in
+            guard let rx = try? NSRegularExpression(pattern: pat) else { return nil }
+            return (rx, rep)
+        }
+    }()
+
+    /// 中文与英文/数字之间自动插入标准盘古空格。
+    static func addPanguSpaces(_ text: String) -> String {
+        var out = text
+        for (regex, rep) in panguRegexes {
+            let range = NSRange(out.startIndex..<out.endIndex, in: out)
+            out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: rep)
         }
         return out
     }

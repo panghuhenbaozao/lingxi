@@ -179,9 +179,12 @@ extension AIClient {
                     addedOnThisPage += 1
                 }
 
-                // 自动翻页（兼容 next_page_token / nextPageToken / next_cursor / has_more+last_id / next URL）
+                // 自动翻页（严守同源校验，防止恶意中转通过 next URL 跨源窃取 API Key 与自定义请求头）
                 if let explicitNext = page.nextURL, !explicitNext.isEmpty, seenCursors.insert(explicitNext).inserted {
-                    if let resolved = URL(string: explicitNext, relativeTo: url)?.absoluteURL {
+                    if let resolved = URL(string: explicitNext, relativeTo: url)?.absoluteURL,
+                       resolved.scheme?.lowercased() == url.scheme?.lowercased(),
+                       resolved.host?.lowercased() == url.host?.lowercased(),
+                       resolved.port == url.port {
                         nextRequestURL = resolved
                         continue
                     }

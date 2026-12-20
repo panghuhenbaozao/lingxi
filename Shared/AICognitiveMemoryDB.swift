@@ -347,6 +347,7 @@ final class AICognitiveMemoryDB {
     private var cachedPromptBlock: String = ""
     private var cachedPromptBlockAt: CFAbsoluteTime = 0
     private var cachedPromptDataVersion: Int64 = -1
+    private var cachedPromptLimit: Int = -1
 
     init(url: URL) {
         self.dbURL = url
@@ -571,6 +572,7 @@ final class AICognitiveMemoryDB {
     private func invalidatePromptCacheUnsafe() {
         cachedPromptBlockAt = 0
         cachedPromptDataVersion = -1
+        cachedPromptLimit = -1
     }
 
     private func promptDataVersionUnsafe() -> Int64 {
@@ -1192,7 +1194,7 @@ final class AICognitiveMemoryDB {
         defer { lock.unlock() }
         let now = CFAbsoluteTimeGetCurrent()
         let dataVersion = promptDataVersionUnsafe()
-        if now - cachedPromptBlockAt < 5.0, dataVersion == cachedPromptDataVersion {
+        if now - cachedPromptBlockAt < 5.0, dataVersion == cachedPromptDataVersion, cachedPromptLimit == limit {
             return cachedPromptBlock
         }
         let digest = (getMeta("persona_digest") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1213,6 +1215,7 @@ final class AICognitiveMemoryDB {
         cachedPromptBlock = block
         cachedPromptBlockAt = now
         cachedPromptDataVersion = dataVersion
+        cachedPromptLimit = limit
         return block
     }
 
@@ -1272,7 +1275,35 @@ final class AICognitiveMemoryDB {
         }
         openAndMigrateIfNeeded()
         guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return }
+        if upsertVaultNoteUnsafe(
+            db: db,
+            note: note,
+            cleanTitle: cleanTitle,
+            cleanSlug: cleanSlug,
+            tagsCSV: tagsCSV,
+            nowTs: nowTs,
+            extraLinks: extraLinks,
+            replaceSummary: replaceSummary,
+            requiredMemoryID: requiredMemoryID
+        ), sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
+            invalidatePromptCacheUnsafe()
+        } else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+        }
+    }
 
+    private func upsertVaultNoteUnsafe(
+        db: OpaquePointer,
+        note: ObsidianVaultNote,
+        cleanTitle: String,
+        cleanSlug: String,
+        tagsCSV: String,
+        nowTs: Int,
+        extraLinks: [(toTitle: String, relation: String)],
+        replaceSummary: Bool,
+        requiredMemoryID: String?
+    ) -> Bool {
         let sql = """
         INSERT INTO vault_notes (
             id, slug, title, folder, summary, body_markdown, tags_csv,
@@ -1315,18 +1346,19 @@ final class AICognitiveMemoryDB {
                 sqlite3_bind_null(stmt, 16)
             }
             sqlite3_bind_int(stmt, 17, replaceSummary ? 1 : 0)
-            guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) > 0 else { return }
+            guard sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) > 0 else { return false }
         } else {
-            return
+            return false
         }
 
         // 重建此笔记的出链边（自动解析正文中的 [[wikilink]] + 显式关联边）
         var delStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM vault_links WHERE from_slug = ?;", -1, &delStmt, nil) == SQLITE_OK, let delStmt {
-            defer { sqlite3_finalize(delStmt) }
-            sqlite3_bind_text(delStmt, 1, cleanSlug, -1, Self.sqliteTransient)
-            sqlite3_step(delStmt)
+        guard sqlite3_prepare_v2(db, "DELETE FROM vault_links WHERE from_slug = ?;", -1, &delStmt, nil) == SQLITE_OK, let delStmt else {
+            return false
         }
+        defer { sqlite3_finalize(delStmt) }
+        sqlite3_bind_text(delStmt, 1, cleanSlug, -1, Self.sqliteTransient)
+        guard sqlite3_step(delStmt) == SQLITE_DONE else { return false }
 
         var edgeMap: [String: (relation: String, weight: Double)] = [:]
         for rawTarget in ObsidianMemoryVaultEngine.parseWikilinks(in: note.bodyMarkdown) {
@@ -1342,21 +1374,25 @@ final class AICognitiveMemoryDB {
                 edgeMap[tSlug] = (rel.isEmpty ? "related" : rel, 1.15)
             }
         }
+        guard !edgeMap.isEmpty else { return true }
         let linkSQL = "INSERT OR REPLACE INTO vault_links (from_slug, to_slug, relation, weight, updated_at) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM vault_notes WHERE slug = ?);"
-        for (toSlug, info) in edgeMap {
-            var lStmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, linkSQL, -1, &lStmt, nil) == SQLITE_OK, let lStmt {
-                defer { sqlite3_finalize(lStmt) }
-                sqlite3_bind_text(lStmt, 1, cleanSlug, -1, Self.sqliteTransient)
-                sqlite3_bind_text(lStmt, 2, toSlug, -1, Self.sqliteTransient)
-                sqlite3_bind_text(lStmt, 3, info.relation, -1, Self.sqliteTransient)
-                sqlite3_bind_double(lStmt, 4, info.weight)
-                sqlite3_bind_int64(lStmt, 5, Int64(nowTs))
-                sqlite3_bind_text(lStmt, 6, cleanSlug, -1, Self.sqliteTransient)
-                sqlite3_step(lStmt)
-            }
+        var lStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, linkSQL, -1, &lStmt, nil) == SQLITE_OK, let lStmt else {
+            return false
         }
-        invalidatePromptCacheUnsafe()
+        defer { sqlite3_finalize(lStmt) }
+        for (toSlug, info) in edgeMap {
+            sqlite3_reset(lStmt)
+            sqlite3_clear_bindings(lStmt)
+            sqlite3_bind_text(lStmt, 1, cleanSlug, -1, Self.sqliteTransient)
+            sqlite3_bind_text(lStmt, 2, toSlug, -1, Self.sqliteTransient)
+            sqlite3_bind_text(lStmt, 3, info.relation, -1, Self.sqliteTransient)
+            sqlite3_bind_double(lStmt, 4, info.weight)
+            sqlite3_bind_int64(lStmt, 5, Int64(nowTs))
+            sqlite3_bind_text(lStmt, 6, cleanSlug, -1, Self.sqliteTransient)
+            guard sqlite3_step(lStmt) == SQLITE_DONE else { return false }
+        }
+        return true
     }
 
     func fetchVaultNotes(folder: VaultNoteFolder? = nil, query: String = "", limit: Int = 120) -> [ObsidianVaultNote] {
@@ -1453,19 +1489,48 @@ final class AICognitiveMemoryDB {
         return out
     }
 
-    func fetchOutlinks(forSlug slug: String) -> [VaultLinkEdge] {
+    private func fetchVaultLinks(isOutlink: Bool, slug: String, limit: Int = 200) -> [VaultLinkEdge] {
         let key = Self.normalizeSlug(slug)
-        return fetchAllVaultLinks(limit: 400).filter { $0.fromSlug == key }
+        guard !key.isEmpty else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        openAndMigrateIfNeeded()
+        guard let db else { return [] }
+        let sql = isOutlink
+            ? "SELECT from_slug, to_slug, relation, weight, updated_at FROM vault_links WHERE from_slug = ? ORDER BY weight DESC, updated_at DESC LIMIT ?;"
+            : "SELECT from_slug, to_slug, relation, weight, updated_at FROM vault_links WHERE to_slug = ? ORDER BY weight DESC, updated_at DESC LIMIT ?;"
+        var out: [VaultLinkEdge] = []
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, key, -1, Self.sqliteTransient)
+            sqlite3_bind_int(stmt, 2, Int32(limit))
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(VaultLinkEdge(
+                    fromSlug: colString(stmt, 0),
+                    toSlug: colString(stmt, 1),
+                    relation: colString(stmt, 2),
+                    weight: sqlite3_column_double(stmt, 3),
+                    updatedAt: Int(sqlite3_column_int64(stmt, 4))
+                ))
+            }
+        }
+        return out
+    }
+
+    func fetchOutlinks(forSlug slug: String) -> [VaultLinkEdge] {
+        fetchVaultLinks(isOutlink: true, slug: slug)
     }
 
     func fetchBacklinks(forSlug slug: String) -> [VaultLinkEdge] {
-        let key = Self.normalizeSlug(slug)
-        return fetchAllVaultLinks(limit: 400).filter { $0.toSlug == key }
+        fetchVaultLinks(isOutlink: false, slug: slug)
     }
 
     /// A-MEM / Ebbinghaus 记忆强化：每次被 Graph-RAG 召回命中后提升回忆次数与稳定度
-    func reinforceVaultNotes(slugs: [String], boost: Double = 0.03) {
-        guard !slugs.isEmpty else { return }
+    func reinforceVaultNotes(slugs: [String], boost: Double = 0.03, isIncognito: Bool? = nil) {
+        guard !slugs.isEmpty, allowsCognitiveWrite(isIncognito: isIncognito) else { return }
+        let normalized = slugs.map(Self.normalizeSlug).filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return }
         lock.lock()
         defer {
             lock.unlock()
@@ -1475,17 +1540,29 @@ final class AICognitiveMemoryDB {
         guard let db else { return }
         let nowTs = Int(Date().timeIntervalSince1970)
         let sql = "UPDATE vault_notes SET recall_count = recall_count + 1, strength = MIN(1.0, strength + ?), last_recalled_at = ? WHERE slug = ?;"
-        for raw in slugs {
-            let key = Self.normalizeSlug(raw)
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
-                sqlite3_bind_double(stmt, 1, boost)
-                sqlite3_bind_int64(stmt, 2, Int64(nowTs))
-                sqlite3_bind_text(stmt, 3, key, -1, Self.sqliteTransient)
-                sqlite3_step(stmt)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        var ok = true
+        for key in normalized {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_double(stmt, 1, boost)
+            sqlite3_bind_int64(stmt, 2, Int64(nowTs))
+            sqlite3_bind_text(stmt, 3, key, -1, Self.sqliteTransient)
+            if sqlite3_step(stmt) != SQLITE_DONE {
+                ok = false
+                break
             }
         }
+        if ok, sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
+            return
+        }
+        sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
     }
 
     func togglePinVaultNote(slug: String) {
@@ -1508,6 +1585,7 @@ final class AICognitiveMemoryDB {
 
     func deleteVaultNote(slug: String) {
         let key = Self.normalizeSlug(slug)
+        guard !key.isEmpty else { return }
         var didDeleteNote = false
         lock.lock()
         defer {
@@ -1519,6 +1597,8 @@ final class AICognitiveMemoryDB {
         }
         openAndMigrateIfNeeded()
         guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return }
+        var ok = true
         for (index, sql) in [
             "DELETE FROM vault_notes WHERE slug = ?;",
             "DELETE FROM vault_links WHERE from_slug = ? OR to_slug = ?;"
@@ -1531,42 +1611,140 @@ final class AICognitiveMemoryDB {
                     sqlite3_bind_text(stmt, 2, key, -1, Self.sqliteTransient)
                 }
                 let result = sqlite3_step(stmt)
-                if index == 0, result == SQLITE_DONE, sqlite3_changes(db) > 0 {
+                if result != SQLITE_DONE {
+                    ok = false
+                    break
+                }
+                if index == 0, sqlite3_changes(db) > 0 {
                     didDeleteNote = true
                 }
+            } else {
+                ok = false
+                break
             }
         }
-        invalidatePromptCacheUnsafe()
+        if ok, sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
+            invalidatePromptCacheUnsafe()
+        } else {
+            didDeleteNote = false
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+        }
     }
 
     /// 合并两条重复原子笔记并无损重定向全部反向链接
     @discardableResult
-    func mergeVaultNotes(keepSlug: String, dropSlug: String, mergedBody: String, mergedSummary: String? = nil) -> Bool {
+    func mergeVaultNotes(keepSlug: String, dropSlug: String, mergedBody: String, mergedSummary: String? = nil, isIncognito: Bool? = nil) -> Bool {
+        guard allowsCognitiveWrite(isIncognito: isIncognito) else { return false }
         let keepKey = Self.normalizeSlug(keepSlug)
         let dropKey = Self.normalizeSlug(dropSlug)
-        guard !keepKey.isEmpty, !dropKey.isEmpty, keepKey != dropKey,
-              var keepNote = fetchVaultNote(slug: keepKey) else { return false }
-        keepNote.bodyMarkdown = mergedBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let s = mergedSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            keepNote.summary = s
-        }
-        keepNote.strength = min(1.0, keepNote.strength + 0.08)
-        upsertVaultNote(keepNote)
+        guard !keepKey.isEmpty, !dropKey.isEmpty, keepKey != dropKey else { return false }
 
+        var didCommit = false
         lock.lock()
-        defer { lock.unlock() }
-        openAndMigrateIfNeeded()
-        if let db {
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, "UPDATE OR IGNORE vault_links SET to_slug = ? WHERE to_slug = ? AND from_slug != ?;", -1, &stmt, nil) == SQLITE_OK, let stmt {
-                defer { sqlite3_finalize(stmt) }
-                sqlite3_bind_text(stmt, 1, keepKey, -1, Self.sqliteTransient)
-                sqlite3_bind_text(stmt, 2, dropKey, -1, Self.sqliteTransient)
-                sqlite3_bind_text(stmt, 3, keepKey, -1, Self.sqliteTransient)
-                sqlite3_step(stmt)
+        defer {
+            lock.unlock()
+            if didCommit {
+                AmbientContextRecallEngine.invalidateCache()
+                AppGroupNotifications.post(AppGroupNotifications.cognitiveMemoryChanged)
             }
         }
-        deleteVaultNote(slug: dropKey)
+        openAndMigrateIfNeeded()
+        guard let db else { return false }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return false }
+
+        var keepNote: ObsidianVaultNote?
+        var fetchStmt: OpaquePointer?
+        let fetchSQL = """
+        SELECT id, slug, title, folder, summary, body_markdown, tags_csv, strength, recall_count, source, is_pinned, created_at, updated_at, last_recalled_at
+        FROM vault_notes WHERE slug = ? LIMIT 1;
+        """
+        if sqlite3_prepare_v2(db, fetchSQL, -1, &fetchStmt, nil) == SQLITE_OK, let fetchStmt {
+            defer { sqlite3_finalize(fetchStmt) }
+            sqlite3_bind_text(fetchStmt, 1, keepKey, -1, Self.sqliteTransient)
+            if sqlite3_step(fetchStmt) == SQLITE_ROW {
+                keepNote = readVaultNoteRow(fetchStmt)
+            }
+        }
+        guard var updatedKeep = keepNote else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return false
+        }
+
+        updatedKeep.bodyMarkdown = mergedBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let s = mergedSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            updatedKeep.summary = s
+        }
+        updatedKeep.strength = min(1.0, updatedKeep.strength + 0.08)
+
+        let cleanTitle = updatedKeep.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inlineTags = ObsidianMemoryVaultEngine.parseHashtags(in: updatedKeep.bodyMarkdown)
+        var mergedTags: [String] = []
+        var seenTags = Set<String>()
+        for t in (updatedKeep.tags + inlineTags) {
+            let cleaned = t.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+            if !cleaned.isEmpty, seenTags.insert(cleaned).inserted {
+                mergedTags.append(cleaned)
+            }
+        }
+        let tagsCSV = mergedTags.prefix(10).joined(separator: ",")
+        let nowTs = Int(Date().timeIntervalSince1970)
+
+        guard !cleanTitle.isEmpty,
+              upsertVaultNoteUnsafe(
+                  db: db,
+                  note: updatedKeep,
+                  cleanTitle: cleanTitle,
+                  cleanSlug: keepKey,
+                  tagsCSV: tagsCSV,
+                  nowTs: nowTs,
+                  extraLinks: [],
+                  replaceSummary: false,
+                  requiredMemoryID: nil
+              ) else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return false
+        }
+
+        var redirectStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "UPDATE OR IGNORE vault_links SET to_slug = ? WHERE to_slug = ? AND from_slug != ?;", -1, &redirectStmt, nil) == SQLITE_OK, let redirectStmt else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return false
+        }
+        defer { sqlite3_finalize(redirectStmt) }
+        sqlite3_bind_text(redirectStmt, 1, keepKey, -1, Self.sqliteTransient)
+        sqlite3_bind_text(redirectStmt, 2, dropKey, -1, Self.sqliteTransient)
+        sqlite3_bind_text(redirectStmt, 3, keepKey, -1, Self.sqliteTransient)
+        guard sqlite3_step(redirectStmt) == SQLITE_DONE else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return false
+        }
+
+        for sql in [
+            "DELETE FROM vault_notes WHERE slug = ?;",
+            "DELETE FROM vault_links WHERE from_slug = ? OR to_slug = ?;"
+        ] {
+            var delStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &delStmt, nil) == SQLITE_OK, let delStmt else {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                return false
+            }
+            defer { sqlite3_finalize(delStmt) }
+            sqlite3_bind_text(delStmt, 1, dropKey, -1, Self.sqliteTransient)
+            if sql.contains("OR") {
+                sqlite3_bind_text(delStmt, 2, dropKey, -1, Self.sqliteTransient)
+            }
+            guard sqlite3_step(delStmt) == SQLITE_DONE else {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                return false
+            }
+        }
+
+        guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return false
+        }
+        didCommit = true
+        invalidatePromptCacheUnsafe()
         return true
     }
 

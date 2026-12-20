@@ -127,7 +127,7 @@ enum LingxiBackup {
 
         // 32 字节随机盐（SymmetricKey 生成走系统安全随机源）
         let salt = Data(SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
-        let key = deriveKey(password: password, salt: salt)
+        let key = try deriveKey(password: password, salt: salt)
         // 内层与外层统一 iso8601 日期策略，保证 encrypt/decrypt 严格对称
         let payloadEncoder = JSONEncoder()
         payloadEncoder.dateEncodingStrategy = .iso8601
@@ -160,7 +160,7 @@ enum LingxiBackup {
               (10_000...2_000_000).contains(file.kdfRounds), file.salt.count == 32,
               file.payload.count >= 28 else { throw BackupError.invalidFormat }
 
-        let key = deriveKey(password: password, salt: file.salt, rounds: file.kdfRounds)
+        let key = try deriveKey(password: password, salt: file.salt, rounds: file.kdfRounds)
         guard let box = try? AES.GCM.SealedBox(combined: file.payload),
               let plain = try? AES.GCM.open(box, using: key) else {
             throw BackupError.wrongPasswordOrCorrupted
@@ -184,16 +184,17 @@ enum LingxiBackup {
         return file
     }
 
-    /// PBKDF2-HMAC-SHA256 派生 256 位密钥
-    private static func deriveKey(password: String, salt: Data, rounds: Int = kdfRounds) -> SymmetricKey {
-        var derived = [UInt8](repeating: 0, count: Int(kCCKeySizeAES256))
+    /// PBKDF2-HMAC-SHA256 派生 256 位密钥（校验 CommonCrypto 返回码，绝不静默返回全零密钥）
+    private static func deriveKey(password: String, salt: Data, rounds: Int = kdfRounds) throws -> SymmetricKey {
+        let pwdBytes = Data(password.utf8)
         let saltBytes = Array(salt)
-        password.withCString { pwd in
+        var derived = [UInt8](repeating: 0, count: Int(kCCKeySizeAES256))
+        let status: CCCryptorStatus = pwdBytes.withUnsafeBytes { pwdBuf in
             saltBytes.withUnsafeBufferPointer { saltBuf in
-                _ = CCKeyDerivationPBKDF(
+                CCKeyDerivationPBKDF(
                     CCPBKDFAlgorithm(kCCPBKDF2),
-                    pwd,
-                    Int(strlen(pwd)),
+                    pwdBuf.baseAddress?.assumingMemoryBound(to: Int8.self),
+                    pwdBytes.count,
                     saltBuf.baseAddress,
                     saltBytes.count,
                     CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
@@ -202,6 +203,9 @@ enum LingxiBackup {
                     derived.count
                 )
             }
+        }
+        guard status == kCCSuccess else {
+            throw BackupError.invalidFormat
         }
         return SymmetricKey(data: derived)
     }

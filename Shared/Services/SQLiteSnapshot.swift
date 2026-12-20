@@ -29,8 +29,12 @@ enum SQLiteSnapshot {
         try copy(from: database, to: opened)
         // 源库处于 WAL 模式时，backup 会带入 WAL 头文件标记；切换为 DELETE 日志模式并在读取字节前关闭句柄，
         // 确保导出的单文件快照完全自包含，无需外部 -shm/-wal 即可被只读/读写打开校验。
-        sqlite3_exec(opened, "PRAGMA journal_mode=DELETE;", nil, nil, nil)
-        sqlite3_close_v2(opened)
+        guard sqlite3_exec(opened, "PRAGMA journal_mode=DELETE;", nil, nil, nil) == SQLITE_OK else {
+            throw SnapshotError.copyFailed
+        }
+        guard sqlite3_close_v2(opened) == SQLITE_OK else {
+            throw SnapshotError.copyFailed
+        }
         closed = true
         return try Data(contentsOf: url)
     }

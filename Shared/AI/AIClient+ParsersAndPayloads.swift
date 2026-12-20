@@ -342,8 +342,13 @@ extension AIClient {
         if !includePersonalContext || isIncognito {
             return MergedSystemPayload(text: base + outputRule, personalContextIncluded: false)
         }
-        var result = DynamicTemplateEngine.containsVariables(base) ? DynamicTemplateEngine.render(base) : base
-        var didAppendPersonalContext = false
+        let settingsSnapshot = LingxiSettings.load()
+        let geoAllowed = settingsSnapshot.aiGeoContextEnabled
+        let templateHasSensitiveVar = base.contains("{{剪贴板}}") || base.contains("{{当前")
+        var result = DynamicTemplateEngine.containsVariables(base)
+            ? DynamicTemplateEngine.render(base, allowClipboard: true, allowGeo: geoAllowed)
+            : base
+        var didAppendPersonalContext = templateHasSensitiveVar && result != base
         let sceneRule = config.activeScenePersona.systemRule
         if !sceneRule.isEmpty {
             result += "\n【当前沟通对象与场景】\(sceneRule)"

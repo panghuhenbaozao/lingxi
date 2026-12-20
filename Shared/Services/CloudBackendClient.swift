@@ -342,9 +342,21 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
     private let refreshLock = NSLock()
     private var inFlightRefreshTask: Task<AuthSession?, Error>?
     private var inFlightRefreshRequiresSyncPrivacy = false
+    private let routeLock = NSLock()
+    private var _lastActiveRouteDescription: String = "国内直连 (lingxi-ime.pages.dev)"
     private static let maxPushBatchSize = 150
     private static let maxAnalyticsBatchSize = 80
-    public private(set) var lastActiveRouteDescription: String = "国内直连 (lingxi-ime.pages.dev)"
+    public var lastActiveRouteDescription: String {
+        routeLock.lock()
+        defer { routeLock.unlock() }
+        return _lastActiveRouteDescription
+    }
+
+    private func setLastActiveRouteDescription(_ value: String) {
+        routeLock.lock()
+        _lastActiveRouteDescription = value
+        routeLock.unlock()
+    }
 
     public init(timeout: TimeInterval = 10) {
         let cfg = URLSessionConfiguration.ephemeral
@@ -772,7 +784,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         return inFlightRefreshRequiresSyncPrivacy
     }
 
-    private func acquireOrCreateRefreshTask(originatedFromSync: Bool) -> Task<AuthSession?, Error> {
+    private func acquireOrCreateRefreshTask(originatedFromSync: Bool, force: Bool = false) -> Task<AuthSession?, Error> {
         refreshLock.lock()
         defer { refreshLock.unlock() }
         if originatedFromSync { inFlightRefreshRequiresSyncPrivacy = true }
@@ -782,10 +794,12 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         let created = Task<AuthSession?, Error> { [weak self] in
             guard let self else { return nil }
             defer { self.clearInFlightRefreshTask() }
-            guard let latest = self.currentSession else { return nil }
-            guard latest.needsRefresh else { return latest }
+            guard let latest = self.currentSession,
+                  !latest.refreshToken.isEmpty,
+                  !latest.refreshToken.hasPrefix("lx_local_") else { return nil }
+            guard force || latest.needsRefresh else { return latest }
             let payload: [String: Any] = ["refreshToken": latest.refreshToken]
-            let dict = try await self.requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, originatedFromSync: originatedFromSync)
+            let dict = try await self.requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, allowRetryOn401: false, originatedFromSync: originatedFromSync)
             if self.refreshRequiresSyncPrivacy { try self.enforceSyncPrivacy() }
             return try self.persistAuthResponse(dict)
         }
@@ -1792,6 +1806,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             // 服务端按请求体哈希识别 Idempotency-Key 重放时不会误报冲突。
             rawBodyData = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         }
+        let sentAccessToken = currentSession?.accessToken
         var headers = buildAuthHeaders(rawBodyData: rawBodyData, requireAuth: requireAuth)
         if let effectiveIdempotencyKey {
             headers["Idempotency-Key"] = effectiveIdempotencyKey
@@ -1829,7 +1844,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             let (code, data) = try await tryURLSession(base: baseURL)
             statusCode = code
             responseData = data
-            lastActiveRouteDescription = isDefaultCloud ? "国内直连 HTTPS (lingxi-ime.pages.dev)" : baseURL
+            setLastActiveRouteDescription(isDefaultCloud ? "国内直连 HTTPS (lingxi-ime.pages.dev)" : baseURL)
         } catch {
             lastNetError = error
             // P1-5：非幂等请求只有在可证明请求体尚未发出时才允许换通道重试，避免重复副作用。
@@ -1854,7 +1869,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 )
                 statusCode = res.statusCode
                 responseData = res.data
-                lastActiveRouteDescription = "国内 IPv4 优选直连 (\(res.matchedIP))"
+                setLastActiveRouteDescription("国内 IPv4 优选直连 (\(res.matchedIP))")
             } catch {
                 lastNetError = error
                 if !isIdempotentMethod && !CloudIdempotency.isGuaranteedPreSendFailure(error) {
@@ -1870,7 +1885,7 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
                 let (code, data) = try await tryURLSession(base: CloudBackendConfig.fallbackCloudServerURL)
                 statusCode = code
                 responseData = data
-                lastActiveRouteDescription = "备用边缘节点 (workers.dev)"
+                setLastActiveRouteDescription("备用边缘节点 (workers.dev)")
             } catch {
                 lastNetError = error
             }
@@ -1881,10 +1896,16 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
             throw CloudBackendError.networkFailure("无法连接云端服务器（已尝试国内直连与 5 组 IPv4 优选节点）：\(detail)")
         }
 
-        let jsonObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let parsedJSON: [String: Any]? = data.isEmpty
+            ? [:]
+            : (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         if (200...299).contains(httpCode) {
+            guard let jsonObj = parsedJSON else {
+                throw CloudBackendError.serverError("服务端返回非 JSON 响应（HTTP \(httpCode)）")
+            }
             return jsonObj
         }
+        let jsonObj = parsedJSON ?? [:]
 
         // P1-5：非幂等请求只有在可证明请求体尚未发出时才允许换通道重试，避免重复副作用。
         // - 列出路由携带 Idempotency-Key（服务端可安全去重），允许在任意 401 刷新后重放同一键的请求；
@@ -1896,11 +1917,17 @@ public final class CloudBackendClient: AuthService, SyncService, InsightService 
         if httpCode == 401, requireAuth, allowRetryOn401, !skipRefresh, canAttemptRefreshOn401,
            let session = currentSession, !session.refreshToken.isEmpty, !session.refreshToken.hasPrefix("lx_local_") {
             if requiresSyncPrivacy { try enforceSyncPrivacy() }
-            let payload: [String: Any] = ["refreshToken": session.refreshToken]
-            if let refreshedDict = try? await requestJSON(method: "POST", path: "/api/v1/auth/refresh", body: payload, requireAuth: false, allowRetryOn401: false, originatedFromSync: requiresSyncPrivacy),
-               !refreshedDict.isEmpty {
+            let didRefresh: Bool
+            if let sentAccessToken, !sentAccessToken.isEmpty, session.accessToken != sentAccessToken {
+                // 并发请求已完成续期，直接复用新令牌，避免重复触发 refresh 轮换失效。
+                didRefresh = true
+            } else {
+                let refreshTask = acquireOrCreateRefreshTask(originatedFromSync: requiresSyncPrivacy, force: true)
+                let refreshed = try? await refreshTask.value
+                didRefresh = (refreshed != nil)
+            }
+            if didRefresh {
                 if requiresSyncPrivacy { try enforceSyncPrivacy() }
-                _ = try persistAuthResponse(refreshedDict)
                 if mayAutoReplayOn401 {
                     return try await requestJSON(
                         method: method,

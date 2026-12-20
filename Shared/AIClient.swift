@@ -1786,10 +1786,8 @@ final class AIClient {
                             yield(item)
                         }
                     }
-                } else if evType == "error",
-                          let err = obj["error"] as? [String: Any],
-                          let msg = err["message"] as? String {
-                    throw AIClientError.httpError(http.statusCode, msg)
+                } else if let embedded = Self.extractEmbeddedStreamError(from: obj) {
+                    throw AIClientError.httpError(embedded.code, embedded.message)
                 }
             } else if !sawSSE && rawNonSSE.count < 65536 {
                 rawNonSSE += line
@@ -1800,6 +1798,9 @@ final class AIClient {
         if !sawSSE && !rawNonSSE.isEmpty,
            let data = rawNonSSE.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let embedded = Self.extractEmbeddedStreamError(from: obj) {
+                throw AIClientError.httpError(embedded.code, embedded.message)
+            }
             if let usage = Self.parseAnthropicUsage(from: obj) {
                 onUsage?(usage)
             }
@@ -1831,7 +1832,8 @@ final class AIClient {
             data.append(byte)
             if data.count > 4096 { break }
         }
-        return String(data: data, encoding: .utf8) ?? ""
+        // 使用有容错 UTF-8 解码，避免中文错误报文在 4096 字节处截断多字节序列时整段退化为空串
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func extractErrorMessage(_ body: String) -> String {

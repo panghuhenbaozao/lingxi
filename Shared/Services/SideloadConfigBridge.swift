@@ -421,7 +421,10 @@ public enum SideloadConfigBridge {
             var imageReady = true
             if let data = payload.backgroundImageData {
                 do {
-                    try data.write(to: AppGroup.fileURL(ThemeCustomization.customBackgroundImageName), options: [.atomic])
+                    try data.write(
+                        to: AppGroup.fileURL(ThemeCustomization.customBackgroundImageName),
+                        options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                    )
                     incomingTheme.customBackgroundFileName = ThemeCustomization.customBackgroundImageName
                 } catch {
                     imageReady = false
@@ -432,16 +435,6 @@ public enum SideloadConfigBridge {
             }
             if imageReady && incomingTheme.save() { importedParts.append("外观") }
             else if imageReady { failedParts.append("外观") }
-        }
-        if let incomingSettings {
-            if incomingSettings.save() { importedParts.append("设置") } else { failedParts.append("设置") }
-            // App 清除过统计或用量：键盘也删掉清除时刻之前的数据，之后带回的才是新数据
-            if let cutoff = incomingSettings.typingStatsClearedBefore {
-                TypingStatsStore.shared.clear(before: cutoff)
-            }
-            if let cutoff = incomingSettings.aiUsageClearedBefore {
-                AIUsageLedgerStore.clear(before: cutoff)
-            }
         }
         if let incomingCards {
             var merged = PersonalFillCardStore.load()
@@ -473,6 +466,7 @@ public enum SideloadConfigBridge {
             if QuickPhraseStore.save(merged) { importedParts.append("常用语(\(incomingPhrases.count))") }
             else { failedParts.append("常用语") }
         }
+        // 先于 incomingSettings（可能包含 incognitoModeEnabled = true）导入读音与笔记，避免中途落盘无痕开关导致后续写入全部被门禁拒绝
         if let incomingPronunciations, !incomingPronunciations.isEmpty {
             let lexicon = UserLexicon()
             let saved = incomingPronunciations.map { lexicon.savePersonalPronunciation(word: $0.word, py: $0.pinyin) }
@@ -495,6 +489,20 @@ public enum SideloadConfigBridge {
             )
             if notesSaved { importedParts.append("记忆库(\(incomingNotes.count))") }
             else { failedParts.append("记忆库") }
+        }
+        if let incomingSettings {
+            if incomingSettings.save() {
+                importedParts.append("设置")
+                // 仅在设置成功保存后同步执行清除时间点，避免部分失败后不可逆清库
+                if let cutoff = incomingSettings.typingStatsClearedBefore {
+                    TypingStatsStore.shared.clear(before: cutoff)
+                }
+                if let cutoff = incomingSettings.aiUsageClearedBefore {
+                    AIUsageLedgerStore.clear(before: cutoff)
+                }
+            } else {
+                failedParts.append("设置")
+            }
         }
 
         guard !importedParts.isEmpty else {

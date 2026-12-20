@@ -119,23 +119,21 @@ public enum CloudCredentialStore {
     }
 
     public static func saveSession(_ session: AuthSession?) {
-        if let session, let data = try? JSONEncoder().encode(session) {
-            if writeKeychain(account: "auth_session", data: data) {
-                var secrets = loadFallback()
-                secrets.session = nil
-                persistFallbackOrCleanup(secrets)
-                return
-            }
-            // 仅在无签名测试环境 Keychain 不可用时回退受保护文件
-            var secrets = loadFallback()
-            secrets.session = session
-            _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
-        } else {
+        guard let session else {
             deleteKeychain(account: "auth_session")
-            var secrets = loadFallback()
-            secrets.session = nil
-            persistFallbackOrCleanup(secrets)
+            mutateFallbackLocked { $0.session = nil }
+            return
         }
+        guard let data = try? JSONEncoder().encode(session) else {
+            Redactor.diagnose("编码 Cloud AuthSession 失败，保留既有会话凭证")
+            return
+        }
+        if writeKeychain(account: "auth_session", data: data) {
+            mutateFallbackLocked { $0.session = nil }
+            return
+        }
+        // 仅在无签名测试环境 Keychain 不可用时回退受保护文件
+        mutateFallbackLocked { $0.session = session }
     }
 
     public static func loadSession() -> AuthSession? {
@@ -236,26 +234,24 @@ public enum CloudCredentialStore {
     /// 待完成的 Apple 通行密钥登录上下文（state + PKCE verifier + deviceID）：仅本机暂存，
     /// 成功后立即清除；用于校验 `lingxi://auth-callback` 的 state 并在兑换授权码时提交 codeVerifier。
     public static func savePendingPasskeyAuth(_ pending: AuthHardening.PendingPasskeyAuth?) {
-        if let pending, let data = try? JSONEncoder().encode(pending) {
-            if writeKeychain(account: "pending_passkey_auth", data: data) {
-                var secrets = loadFallback()
-                if secrets.pendingPasskeyAuth != nil {
-                    secrets.pendingPasskeyAuth = nil
-                    persistFallbackOrCleanup(secrets)
-                }
-                return
-            }
-            var secrets = loadFallback()
-            secrets.pendingPasskeyAuth = pending
-            _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
-        } else {
+        guard let pending else {
             deleteKeychain(account: "pending_passkey_auth")
-            var secrets = loadFallback()
-            if secrets.pendingPasskeyAuth != nil {
-                secrets.pendingPasskeyAuth = nil
-                persistFallbackOrCleanup(secrets)
+            mutateFallbackLocked {
+                if $0.pendingPasskeyAuth != nil { $0.pendingPasskeyAuth = nil }
             }
+            return
         }
+        guard let data = try? JSONEncoder().encode(pending) else {
+            Redactor.diagnose("编码 pending_passkey_auth 失败，保留既有凭据")
+            return
+        }
+        if writeKeychain(account: "pending_passkey_auth", data: data) {
+            mutateFallbackLocked {
+                if $0.pendingPasskeyAuth != nil { $0.pendingPasskeyAuth = nil }
+            }
+            return
+        }
+        mutateFallbackLocked { $0.pendingPasskeyAuth = pending }
     }
 
     public static func loadPendingPasskeyAuth() -> AuthHardening.PendingPasskeyAuth? {
@@ -337,9 +333,32 @@ public enum CloudCredentialStore {
         AppGroup.readJSON(FallbackSecrets.self, from: fallbackFileName) ?? FallbackSecrets()
     }
 
+    private static let fallbackLockFileName = "lingxi_cloud_credentials.lock"
+
+    private static func mutateFallbackLocked(_ update: (inout FallbackSecrets) -> Void) {
+        let apply = {
+            var secrets = loadFallback()
+            update(&secrets)
+            persistFallbackOrCleanup(secrets)
+        }
+        do {
+            try AppGroup.withCrossProcessLock(fallbackLockFileName, apply)
+        } catch {
+            Redactor.diagnose("跨进程锁定凭证回退文件失败：\(error.localizedDescription)")
+            apply()
+        }
+    }
+
     private static func persistFallbackOrCleanup(_ secrets: FallbackSecrets) {
         if secrets.session == nil && secrets.apiKey == nil && secrets.e2eeMasterSecretB64 == nil && secrets.hardwareKeyB64 == nil && secrets.pendingPasskeyAuth == nil {
-            try? FileManager.default.removeItem(at: AppGroup.fileURL(fallbackFileName))
+            let url = AppGroup.fileURL(fallbackFileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    Redactor.diagnose("清理云凭证回退文件失败：\(error.localizedDescription)")
+                }
+            }
         } else {
             _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
         }
@@ -347,15 +366,31 @@ public enum CloudCredentialStore {
 
     @discardableResult
     private static func writeKeychain(account: String, data: Data) -> Bool {
-        deleteKeychain(account: account)
-        let query: [String: Any] = [
+        // 先尝试原子更新，仅在不存在时插入，避免先删后插中途失败导致密钥永久丢失
+        let matchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account
+        ]
+        let updateAttrs: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: serviceName,
+                kSecAttrAccount as String: account,
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
     }
 
     private static func readKeychain(account: String) -> Data? {

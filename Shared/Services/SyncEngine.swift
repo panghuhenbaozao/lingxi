@@ -115,6 +115,7 @@ public final class SnapshotSyncSource: SyncDataSource {
                         try FileManager.default.removeItem(at: url)
                     } catch {
                         Redactor.diagnose("清理同步快照文件失败：\(error.localizedDescription)")
+                        continue
                     }
                 }
             } else {
@@ -128,7 +129,7 @@ public final class SnapshotSyncSource: SyncDataSource {
                     continue
                 }
                 do {
-                    try change.ciphertext.write(to: url, options: [.atomic])
+                    try change.ciphertext.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 } catch {
                     continue // 写盘失败不计数（不误报已应用）
                 }

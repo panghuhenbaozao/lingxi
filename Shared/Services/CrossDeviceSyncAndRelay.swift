@@ -615,8 +615,10 @@ public final class ClipboardRelayService {
         let streamSession = self.sseSession
         return Task {
             while !Task.isCancelled && ClipboardRelayCrypto.isValidChannelSecret(secret) {
-                // 每次重连重新裁决；无痕拒绝应终止任务，而非进入网络失败重试。
+                // 每次重连重新裁决；无痕拒绝或用户关闭自动接力应立即终止任务，避免空转重连。
                 do { try Self.enforceRelayPrivacy() } catch { return }
+                let preflightCfg = ClipboardRelayConfig.load()
+                guard preflightCfg.autoRelayEnabled, preflightCfg.channelSecret == secret else { return }
                 let baseURL = CloudBackendConfig.load().normalizedBaseURL
                 guard let url = URL(string: baseURL + "/api/v1/relay/stream") else {
                     break
@@ -630,6 +632,7 @@ public final class ClipboardRelayService {
                     let (bytes, resp) = try await streamSession.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         let codeStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        if codeStatus == 401 || codeStatus == 403 { return }
                         let waitSec: UInt64 = codeStatus == 429 ? 15 : 5
                         try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
                         continue
@@ -884,11 +887,21 @@ public final class LANSyncService: SyncService {
 
     /// 启动局域网 NWListener 监听对端连接，并广播 Bonjour (_lingxi-sync._tcp) 服务实现双机双向 LWW 加密互导
     public func startListening() throws {
+        guard PrivacyGate.enforce(
+            .syncToCloud,
+            in: PrivacyContext(
+                isFullAccess: true,
+                isIncognito: LingxiSettings.load().incognitoModeEnabled,
+                isCloudSyncEnabled: true
+            )
+        ) else { return }
         stopListening()
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         let listenerPairCode = pairCode
         let listener = try NWListener(using: .tcp, on: nwPort)
-        listener.service = NWListener.Service(name: "Lingxi-\(listenerPairCode)", type: "_lingxi-sync._tcp")
+        // 严禁把配对密钥明文广播到 Bonjour mDNS 名称中；仅广播非敏感设备短标识
+        let deviceTag = String(SyncInfra.deviceIdentity().deviceID.prefix(6))
+        listener.service = NWListener.Service(name: "Lingxi-\(deviceTag)", type: "_lingxi-sync._tcp")
         listener.newConnectionHandler = { [weak self] conn in
             let inboundQueue = DispatchQueue(label: "com.lingxi.lan.inbound.\(UUID().uuidString)")
             let inboundTimeout = DispatchWorkItem {
@@ -897,8 +910,8 @@ public final class LANSyncService: SyncService {
             inboundQueue.asyncAfter(deadline: .now() + 15, execute: inboundTimeout)
             conn.start(queue: inboundQueue)
             Self.receiveFramed(conn) { data in
-                inboundTimeout.cancel()
                 guard let self, let data, let incoming = try? self.decodeEncryptedFrame(data, pairCode: listenerPairCode) else {
+                    inboundTimeout.cancel()
                     conn.cancel()
                     return
                 }
@@ -920,9 +933,11 @@ public final class LANSyncService: SyncService {
 
                 if let replyFrame = try? self.encodeEncryptedFrame(outcome.merged, pairCode: listenerPairCode) {
                     conn.send(content: Self.wrapFramed(replyFrame), completion: .contentProcessed { _ in
+                        inboundTimeout.cancel()
                         conn.cancel()
                     })
                 } else {
+                    inboundTimeout.cancel()
                     conn.cancel()
                 }
             }
@@ -1564,15 +1579,8 @@ public final class EngineHealthAndSustainabilityService {
         }
         lexicon.checkpointForBackup()
 
-        // 压缩同步账本中的陈旧墓碑
-        let ledgerStore = SyncLedgerStore()
-        var ledger = ledgerStore.load()
-        let beforeLedger = ledger.records.count
-        ledger.records = ledger.records.filter { !$0.value.tombstone }
-        let cleanedTombstones = beforeLedger - ledger.records.count
-        if cleanedTombstones > 0 {
-            ledgerStore.save(ledger)
-        }
+        // LWW 同步协议禁止单方面丢弃本地墓碑（否则远端旧记录会在下次 pull 时“诈尸复活”）
+        let cleanedTombstones = 0
 
         // 清理超过 20 条之外的未置顶旧剪贴板记录
         let clips = ClipboardStore.items()

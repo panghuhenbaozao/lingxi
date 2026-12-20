@@ -133,14 +133,27 @@ enum AppGroup {
         case unavailable
     }
 
-    private static let crossProcessLockGuard = NSLock()
+    private static let lockRegistryGuard = NSLock()
+    private static var perFileLocks: [String: NSLock] = [:]
+
+    private static func inProcessLock(for lockFileName: String) -> NSLock {
+        lockRegistryGuard.lock()
+        defer { lockRegistryGuard.unlock() }
+        if let existing = perFileLocks[lockFileName] {
+            return existing
+        }
+        let created = NSLock()
+        perFileLocks[lockFileName] = created
+        return created
+    }
 
     /// 跨进程独占文件锁（Darwin flock）：主 App、键盘扩展与 App Intents 对同一共享文件的读改写必须串行化。
-    /// 锁文件独立于数据文件（数据文件采用原子替换写入，锁 inode 不会随重命名变化）。
+    /// 按锁文件名独立分锁，避免不同文件锁互相阻塞或嵌套加锁死锁。
     /// 加锁失败抛出 `LockError.unavailable`，由调用方按 fail-closed 处理。
     static func withCrossProcessLock<T>(_ lockFileName: String, _ body: () throws -> T) throws -> T {
-        crossProcessLockGuard.lock()
-        defer { crossProcessLockGuard.unlock() }
+        let localLock = inProcessLock(for: lockFileName)
+        localLock.lock()
+        defer { localLock.unlock() }
         #if canImport(Darwin)
         let url = fileURL(lockFileName)
         let fd = url.path.withCString { open($0, O_CREAT | O_RDWR, 0o600) }
@@ -157,23 +170,27 @@ enum AppGroup {
         #endif
     }
 
-    /// L1 安全要求：App Group 文件统一启用 completeUntilFirstUserAuthentication 硬件加密保护级。
+    /// L1 安全要求：App Group 文件统一原子启用 completeUntilFirstUserAuthentication 硬件加密保护级。
     @discardableResult
     static func writeJSON<T: Encodable>(_ value: T, to fileName: String, protected: Bool = true) -> Bool {
         let url = fileURL(fileName)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(value) else { return false }
+        let data: Data
         do {
-            try data.write(to: url, options: [.atomic])
-            if protected {
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                    ofItemAtPath: url.path
-                )
-            }
+            data = try encoder.encode(value)
+        } catch {
+            Redactor.diagnose("编码共享 JSON(\(fileName)) 失败：\(error.localizedDescription)")
+            return false
+        }
+        do {
+            let options: Data.WritingOptions = protected
+                ? [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                : [.atomic]
+            try data.write(to: url, options: options)
             return true
         } catch {
+            Redactor.diagnose("写入共享 JSON(\(fileName)) 失败：\(error.localizedDescription)")
             return false
         }
     }

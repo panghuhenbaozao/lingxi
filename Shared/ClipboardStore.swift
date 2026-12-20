@@ -124,10 +124,8 @@ enum ClipboardClassifier {
             return true
         }
 
-        // 4. 显式密码键值对（排除含"验证码"的正常短信）
-        let lower = trimmed.lowercased()
-        let isOTP = cueKeywords.contains { lower.contains($0) }
-        if !isOTP, let passwordRegex, passwordRegex.firstMatch(in: trimmed, range: trimmedRange) != nil {
+        // 4. 显式密码键值对（不再因文本中顺带出现 code/pin/口令 而绕过显式密码拦截）
+        if let passwordRegex, passwordRegex.firstMatch(in: trimmed, range: trimmedRange) != nil {
             return true
         }
 
