@@ -36,7 +36,7 @@ final class QuickSettingsSheetView: UIView {
         let isObservingGeometry: Bool
         let recentDecisions: [AutopilotDecisionRecord]
         let dbPausedGeometryKeys: Set<String>
-        let statsSummary: TypingStatsSummary
+        let statsSummary: TypingStatsStore.Summary
 
         static func load() -> DiagnosticsSnapshot {
             let touchSamples = TouchOffsetCalibrator.shared.currentProfile().perKey.values

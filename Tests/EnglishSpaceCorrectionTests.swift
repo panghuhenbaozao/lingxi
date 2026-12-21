@@ -73,7 +73,7 @@ final class EnglishSpaceCorrectionTests: XCTestCase {
             restoreTarget: .aiDraft,
             hostDocumentIdentifier: nil
         ))
-        XCTAssertEqual(history.popValid(documentBeforeInput: nil, now: 1001)?.restoreTarget, .aiDraft,
+        XCTAssertEqual(history.popValid(documentBeforeInput: nil, now: 1001)?.restoreTarget, KeyboardUndoRestoreTarget.aiDraft,
                        "状态机层保留目标上下文，由控制器比较当前缓冲区类型")
 
         history.record(KeyboardUndoEntry(
