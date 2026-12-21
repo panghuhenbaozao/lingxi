@@ -134,7 +134,7 @@ final class AIRequestUsageTests: XCTestCase {
         let cfg = configured(budget: 100, serviceBudget: 10)
         var snapshot = AIUsageSnapshot()
         // deepseek-chat：$0.27/M 输入 + $1.10/M 输出；1M 输出约 $1.10 ≈ ¥7.975，超过服务预算 ¥10 的 80%
-        snapshot.append(entry(id: "s1", completionTokens: 1_100_000, promptTokens: 0), calendar: calendar)
+        snapshot.append(entry(id: "s1", promptTokens: 0, completionTokens: 1_100_000), calendar: calendar)
         XCTAssertEqual(
             AIUsageBudget.warning(usage: snapshot, config: cfg, serviceID: "a", now: now(), calendar: calendar),
             "该服务本月已用预算 80%+"
@@ -143,8 +143,8 @@ final class AIRequestUsageTests: XCTestCase {
 
         var over = AIUsageSnapshot()
         // 输出 1100 万 token 的单笔约 ¥87.7，超过服务预算；再追加一笔后总价超出总预算 ¥100
-        over.append(entry(id: "o1", completionTokens: 11_000_000, promptTokens: 0), calendar: calendar)
-        over.append(entry(id: "o2", completionTokens: 2_000_000, promptTokens: 0), calendar: calendar)
+        over.append(entry(id: "o1", promptTokens: 0, completionTokens: 11_000_000), calendar: calendar)
+        over.append(entry(id: "o2", promptTokens: 0, completionTokens: 2_000_000), calendar: calendar)
         XCTAssertEqual(
             AIUsageBudget.warning(usage: over, config: cfg, serviceID: "a", now: now(), calendar: calendar),
             "该服务本月已超预算"
@@ -160,7 +160,7 @@ final class AIRequestUsageTests: XCTestCase {
 
         let cfg = configured(budget: 1, serviceBudget: 0)
         var snapshot = AIUsageSnapshot()
-        snapshot.append(entry(id: "big", outputChars: 1000, completionTokens: 1_000_000, promptTokens: 0), calendar: calendar)
+        snapshot.append(entry(id: "big", promptTokens: 0, completionTokens: 1_000_000), calendar: calendar)
         let note = summary.note(config: cfg, serviceID: "a", now: now(), usage: snapshot)
         XCTAssertTrue(note.contains("⚠️ 本月已超预算"), note)
     }

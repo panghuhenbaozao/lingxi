@@ -724,7 +724,7 @@ extension KeyboardViewController {
             let shouldComputeAsync = CandidateQueryPolicy.shouldComputeT9Async(
                 digitCount: rawComposing.filter(\.isNumber).count,
                 forceSynchronous: forceSynchronous,
-                hasService: candidateService != nil && engine != nil,
+                hasService: candidateService != nil,
                 allowsAsyncComputation: KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext)
             )
             if shouldComputeAsync {
@@ -820,7 +820,7 @@ extension KeyboardViewController {
             if !isVTool, CandidateQueryPolicy.shouldComputePinyinAsync(
                 length: rawComposing.count,
                 forceSynchronous: forceSynchronous,
-                hasService: candidateService != nil && engine != nil,
+                hasService: candidateService != nil,
                 allowsAsyncComputation: KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext)
             ) {
                 let expectedGen = candidateGeneration
