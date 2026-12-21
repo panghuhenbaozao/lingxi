@@ -522,6 +522,10 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
     var ttftMs: Int? = nil
     var totalMs: Int? = nil
     var createdAt: Date = Date()
+    /// 用户中途停止/失败留下的半截回答：展示时必须标注未完成，不得当作成品或写入最近历史。
+    var isIncomplete: Bool = false
+    /// 本次回答的参考费用与 Token 用量（纯数值摘要），例如「本次约 ¥0.0023 · 812 tok」；旧记录为空。
+    var usageNote: String = ""
 
     init(
         id: String = UUID().uuidString,
@@ -534,7 +538,9 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
         ttftMs: Int? = nil,
         totalMs: Int? = nil,
         createdAt: Date = Date(),
-        serviceName: String = ""
+        serviceName: String = "",
+        isIncomplete: Bool = false,
+        usageNote: String = ""
     ) {
         self.id = id
         self.role = role
@@ -547,6 +553,8 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
         self.totalMs = totalMs
         self.createdAt = createdAt
         self.serviceName = serviceName
+        self.isIncomplete = isIncomplete
+        self.usageNote = usageNote
     }
 
     init(from decoder: Decoder) throws {
@@ -562,6 +570,8 @@ struct AIChatTurn: Codable, Identifiable, Equatable {
         ttftMs = try c.decodeIfPresent(Int.self, forKey: .ttftMs)
         totalMs = try c.decodeIfPresent(Int.self, forKey: .totalMs)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        isIncomplete = try c.decodeIfPresent(Bool.self, forKey: .isIncomplete) ?? false
+        usageNote = try c.decodeIfPresent(String.self, forKey: .usageNote) ?? ""
     }
 }
 

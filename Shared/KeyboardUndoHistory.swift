@@ -54,6 +54,14 @@ enum KeyboardUndoOperation: Equatable {
     case restoreComposing
 }
 
+/// `.restoreComposing` 撤销记录必须回到同一类缓冲区，避免跨草稿/翻译/拼音上下文误写。
+enum KeyboardUndoRestoreTarget: Equatable {
+    case aiDraft
+    case panelSearch
+    case translateSource
+    case pinyin
+}
+
 struct KeyboardUndoEntry: Equatable {
     let operation: KeyboardUndoOperation
     let originalText: String
@@ -63,6 +71,10 @@ struct KeyboardUndoEntry: Equatable {
     let selectionUndo: SelectionUndoRecord?
     /// 操作发生后的宿主光标前文本快照。撤销时必须仍然完全一致，否则说明用户或宿主已改动正文，拒绝执行。
     let documentBeforeAfterEdit: String?
+    /// 非空时，撤销前要求当前缓冲区类型与记录时一致（仅新写入的记录携带；旧记录为 nil 保持兼容）。
+    let restoreTarget: KeyboardUndoRestoreTarget?
+    /// 非空时，撤销前要求宿主仍在同一个输入框（documentIdentifier 一致）。
+    let hostDocumentIdentifier: UUID?
 
     init(
         operation: KeyboardUndoOperation,
@@ -71,7 +83,9 @@ struct KeyboardUndoEntry: Equatable {
         title: String,
         createdAt: TimeInterval,
         selectionUndo: SelectionUndoRecord? = nil,
-        documentBeforeAfterEdit: String? = nil
+        documentBeforeAfterEdit: String? = nil,
+        restoreTarget: KeyboardUndoRestoreTarget? = nil,
+        hostDocumentIdentifier: UUID? = nil
     ) {
         self.operation = operation
         self.originalText = originalText
@@ -80,6 +94,8 @@ struct KeyboardUndoEntry: Equatable {
         self.createdAt = createdAt
         self.selectionUndo = selectionUndo
         self.documentBeforeAfterEdit = documentBeforeAfterEdit
+        self.restoreTarget = restoreTarget
+        self.hostDocumentIdentifier = hostDocumentIdentifier
     }
 }
 

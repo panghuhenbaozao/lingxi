@@ -21,6 +21,30 @@ enum CandidateQueryPolicy {
     static func shouldPublishAsyncResult(requestedExpanded: Bool, currentExpanded: Bool) -> Bool {
         requestedExpanded == currentExpanded
     }
+
+    /// 26 键拼音：短串同步直出零延迟，长串（≥ 8）走 CandidateService 异步。
+    static let pinyinAsyncMinimumLength = 8
+
+    /// T9 九宫格：1 键起就交给后台 CandidateService，避免在主线程同步扫描 t9_abbr 大桶（'99' 桶 7,689 行）。
+    static let t9AsyncMinimumDigits = 1
+
+    static func shouldComputeT9Async(
+        digitCount: Int,
+        forceSynchronous: Bool,
+        hasService: Bool,
+        allowsAsyncComputation: Bool
+    ) -> Bool {
+        !forceSynchronous && hasService && allowsAsyncComputation && digitCount >= t9AsyncMinimumDigits
+    }
+
+    static func shouldComputePinyinAsync(
+        length: Int,
+        forceSynchronous: Bool,
+        hasService: Bool,
+        allowsAsyncComputation: Bool
+    ) -> Bool {
+        !forceSynchronous && hasService && allowsAsyncComputation && length >= pinyinAsyncMinimumLength
+    }
 }
 
 /// Candidate ordering survives presentation-only requeries, but is generation-scoped

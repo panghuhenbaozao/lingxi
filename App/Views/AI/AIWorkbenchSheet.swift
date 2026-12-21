@@ -49,6 +49,7 @@ struct AIWorkbenchSheet: View {
     @State private var strategistInput = "领导说周六临时加班，但我家里约好了聚餐，帮我委婉回复。"
     @State private var strategistResult: NegotiationStrategistResult?
     @State private var strategistError: String?
+    @State private var strategistUsageNote = ""
 
     // MARK: Tab 2 - 跨渠道 PK
     @State private var pkInput = "领导说周六临时加班，但我家里约好了聚餐，帮我委婉回复。"
@@ -69,6 +70,10 @@ struct AIWorkbenchSheet: View {
     @State private var msB: Int?
     @State private var failedA = false
     @State private var failedB = false
+    @State private var stoppedA = false
+    @State private var stoppedB = false
+    @State private var usageNoteA = ""
+    @State private var usageNoteB = ""
 
     private let client = AIClient(timeout: 55)
 
@@ -774,6 +779,13 @@ struct AIWorkbenchSheet: View {
                             }
                         }
 
+                        if !turn.usageNote.isEmpty {
+                            Label(turn.usageNote, systemImage: "yensign.circle")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .lineLimit(2)
+                        }
+
                         if !turn.thought.isEmpty {
                             Button {
                                 if isThoughtOpen {
@@ -800,18 +812,25 @@ struct AIWorkbenchSheet: View {
                             }
                         }
 
+                        if turn.isIncomplete {
+                            Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(Design.Palette.warning))
+                        }
                         LXMarkdownMessageView(text: turn.content, font: .body)
 
                         HStack(spacing: 8) {
                             Button {
                                 UIPasteboard.general.string = turn.content
-                                feedback = "已复制回答"
-                                appState.recordAcceptedAIInteractionAndMaybeLearn(
-                                    featureTag: "workbench_chat",
-                                    scene: "workbench",
-                                    outcome: "accepted_copy",
-                                    deltaNote: "采纳 \(turn.content.count) 字：\(String(turn.content.prefix(48)))"
-                                )
+                                feedback = turn.isIncomplete ? "已复制未完成片段" : "已复制回答"
+                                if !turn.isIncomplete {
+                                    appState.recordAcceptedAIInteractionAndMaybeLearn(
+                                        featureTag: "workbench_chat",
+                                        scene: "workbench",
+                                        outcome: "accepted_copy",
+                                        deltaNote: "采纳 \(turn.content.count) 字：\(String(turn.content.prefix(48)))"
+                                    )
+                                }
                             } label: {
                                 Label("复制", systemImage: "doc.on.doc")
                             }
@@ -949,6 +968,7 @@ struct AIWorkbenchSheet: View {
         let requestRoute = activeSkillRoute ?? activeThreadRoute
         let featureTag = chatFeatureTag
         let trace = AIRouteTrace()
+        let ledgerCollector = AIUsageCollector()
         let visionResolution = AITaskRouter.resolve(config: cfg, task: .vision, preferDeep: false, override: requestRoute)
         let runGen = beginActiveRun()
         streamingAnswer = ""
@@ -982,7 +1002,8 @@ struct AIWorkbenchSheet: View {
                             thinkingOverride: cfg.thinkingMode,
                             routeOverride: requestRoute,
                             confirmUnredactedImage: unredactedImageConfirmed,
-                            onRoute: { trace.record($0) }
+                            onRoute: { trace.record($0) },
+                            onLedger: { ledgerCollector.record($0) }
                         ) {
                             if Task.isCancelled { break }
                             if firstMs == nil { firstMs = Int(Date().timeIntervalSince(start) * 1000) }
@@ -1013,7 +1034,8 @@ struct AIWorkbenchSheet: View {
                             preferDeep: skill.preferDeep,
                             allowMarkdown: true,
                             routeOverride: requestRoute,
-                            onRoute: { trace.record($0) }
+                            onRoute: { trace.record($0) },
+                            onLedger: { ledgerCollector.record($0) }
                         ) {
                             if Task.isCancelled { break }
                             if firstMs == nil { firstMs = Int(Date().timeIntervalSince(start) * 1000) }
@@ -1038,7 +1060,8 @@ struct AIWorkbenchSheet: View {
                         preferDeep: skill.preferDeep,
                         allowMarkdown: true,
                             routeOverride: requestRoute,
-                            onRoute: { trace.record($0) }
+                            onRoute: { trace.record($0) },
+                            onLedger: { ledgerCollector.record($0) }
                     ) {
                         if Task.isCancelled { break }
                         if firstMs == nil {
@@ -1062,8 +1085,13 @@ struct AIWorkbenchSheet: View {
                 let total = Int(Date().timeIntervalSince(start) * 1000)
                 let chosenModel = trace.report?.model ?? usedModelName
                 let usedService = trace.report?.serviceName ?? cfg.activeServiceName
+                let usageNote = ledgerCollector.combinedSummary()?.persistedLine ?? ""
+                let stopped = Task.isCancelled
+                let status = AIStreamResultStatus.final(isCancelled: stopped, hasOutput: !finalAns.isEmpty)
                 await MainActor.run {
-                    if !finalAns.isEmpty {
+                    // 已被新一轮请求取代：丢弃旧任务的迟到输出，避免污染当前会话。
+                    guard self.activeRunGeneration == runGen else { return }
+                    if !finalAns.isEmpty && status.allowsHistoryRecord {
                         let assistantTurn = AIChatTurn(
                             role: "assistant",
                             content: finalAns,
@@ -1072,10 +1100,28 @@ struct AIWorkbenchSheet: View {
                             skillTitle: pendingImage != nil ? "带图对话" : skill.title,
                             ttftMs: firstMs ?? total,
                             totalMs: total,
-                            serviceName: usedService
+                            serviceName: usedService,
+                            usageNote: usageNote
                         )
                         self.appendTurn(assistantTurn, toThreadID: targetThreadID)
                         AIRecentHistoryStore.record(title: skill.title, output: finalAns, prompt: text)
+                    } else if status == .stopped && !finalAns.isEmpty {
+                        // 用户中途停止：保留半截内容供参考，但显式标记未完成且不写入最近历史。
+                        let partialTurn = AIChatTurn(
+                            role: "assistant",
+                            content: finalAns,
+                            thought: finalThought,
+                            model: chosenModel,
+                            skillTitle: pendingImage != nil ? "带图对话" : skill.title,
+                            ttftMs: firstMs ?? total,
+                            totalMs: total,
+                            serviceName: usedService,
+                            isIncomplete: true,
+                            usageNote: usageNote
+                        )
+                        self.appendTurn(partialTurn, toThreadID: targetThreadID)
+                    } else if status == .failed && !stopped {
+                        self.chatError = "模型未返回正文，请重试或切换模型。"
                     }
                     self.streamingAnswer = ""
                     self.streamingThought = ""
@@ -1083,13 +1129,38 @@ struct AIWorkbenchSheet: View {
                     self.appState.refreshAfterAIRequest()
                 }
             } catch {
+                // 只有任务真被取消（Task.checkCancellation 抛出 CancellationError）或 Task.isCancelled 才按「已停止」保留半截；
+                // 普通网络中断（含未取消任务时的 URLError）仍按失败报错，不伪装成用户主动停止。
+                let cancelled = Task.isCancelled || error is CancellationError
+                let partialAns = AITextSanitizer.cleanPreservingMarkdown(accAns, streaming: false)
+                let partialThought = AITextSanitizer.clean(accThought, streaming: false)
+                let elapsed = Int(Date().timeIntervalSince(start) * 1000)
                 await MainActor.run {
+                    guard self.activeRunGeneration == runGen else { return }
+                    if cancelled {
+                        // 取消时底层流可能抛 CancellationError / URLError.cancelled：已流出的半截正文同样标记未完成保留，不写历史。
+                        if !partialAns.isEmpty {
+                            let partialTurn = AIChatTurn(
+                                role: "assistant",
+                                content: partialAns,
+                                thought: partialThought,
+                                model: trace.report?.model ?? usedModelName,
+                                skillTitle: pendingImage != nil ? "带图对话" : skill.title,
+                                ttftMs: firstMs ?? elapsed,
+                                totalMs: elapsed,
+                                serviceName: trace.report?.serviceName ?? cfg.activeServiceName,
+                                isIncomplete: true,
+                                usageNote: ledgerCollector.combinedSummary()?.persistedLine ?? ""
+                            )
+                            self.appendTurn(partialTurn, toThreadID: targetThreadID)
+                        }
+                    } else {
+                        self.chatError = AIErrorPresenter.format(error)
+                    }
                     self.streamingAnswer = ""
                     self.streamingThought = ""
                     self.endActiveRun(runGen)
-                    if !Task.isCancelled {
-                        self.chatError = AIErrorPresenter.format(error)
-                    }
+                    self.appState.refreshAfterAIRequest()
                 }
             }
         }
@@ -1209,6 +1280,12 @@ struct AIWorkbenchSheet: View {
                 }
 
                 if let result = strategistResult {
+                    if !strategistUsageNote.isEmpty {
+                        Label(strategistUsageNote, systemImage: "yensign.circle")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Color(Design.Palette.stone))
+                            .lineLimit(2)
+                    }
                     if !result.subtext.isEmpty {
                         LXCard {
                             VStack(alignment: .leading, spacing: 6) {
@@ -1285,17 +1362,27 @@ struct AIWorkbenchSheet: View {
         let msg = strategistInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty else { return }
         strategistError = nil
+        strategistUsageNote = ""
         let runGen = beginActiveRun()
         let cfg = appState.aiConfig
+        let ledgerCollector = AIUsageCollector()
         activeTask = Task {
             do {
-                let res = try await AIAutoInsightService.runNegotiationStrategist(message: msg, config: cfg, client: client)
+                try Task.checkCancellation()
+                let res = try await AIAutoInsightService.runNegotiationStrategist(
+                    message: msg,
+                    config: cfg,
+                    client: client,
+                    onLedger: { ledgerCollector.record($0) }
+                )
                 if Task.isCancelled {
                     await MainActor.run { self.endActiveRun(runGen) }
                     return
                 }
                 await MainActor.run {
                     self.strategistResult = res
+                    self.strategistUsageNote = ledgerCollector.combinedSummary()?.note(config: appState.aiConfig, serviceID: cfg.activeProfileID) ?? ""
+
                     let summaryText = res.options.map { "\($0.tag)：\($0.reply)" }.joined(separator: "\n")
                     AIRecentHistoryStore.record(title: "博弈军师", output: summaryText, prompt: msg)
                     self.endActiveRun(runGen)
@@ -1424,7 +1511,9 @@ struct AIWorkbenchSheet: View {
                     showThought: $showThoughtA,
                     output: outA,
                     failed: failedA,
-                    faster: fasterA
+                    stopped: stoppedA,
+                    faster: fasterA,
+                    usageNote: usageNoteA
                 )
                 pkResultCard(
                     badge: "B",
@@ -1436,7 +1525,9 @@ struct AIWorkbenchSheet: View {
                     showThought: $showThoughtB,
                     output: outB,
                     failed: failedB,
-                    faster: fasterB
+                    stopped: stoppedB,
+                    faster: fasterB,
+                    usageNote: usageNoteB
                 )
             }
             .lxReadableWidth()
@@ -1514,11 +1605,14 @@ struct AIWorkbenchSheet: View {
         showThought: Binding<Bool>,
         output: String,
         failed: Bool,
-        faster: Bool
+        stopped: Bool,
+        faster: Bool,
+        usageNote: String
     ) -> some View {
         let placeholder = isRunning ? "生成中…" : "等待运行"
+        let incomplete = stopped && !output.isEmpty
         let speed: Double? = {
-            guard !failed, let m = totalMs, m > 0, !output.isEmpty else { return nil }
+            guard !failed, !incomplete, let m = totalMs, m > 0, !output.isEmpty else { return nil }
             return Double(output.count) / (Double(m) / 1000.0)
         }()
         return LXCard {
@@ -1550,6 +1644,13 @@ struct AIWorkbenchSheet: View {
                     }
                 }
 
+                if !usageNote.isEmpty {
+                    Label(usageNote, systemImage: "yensign.circle")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .lineLimit(2)
+                }
+
                 if !thought.isEmpty {
                     DisclosureGroup(isExpanded: showThought) {
                         Text(thought)
@@ -1563,7 +1664,17 @@ struct AIWorkbenchSheet: View {
                     }
                 }
 
-                Text(output.isEmpty ? placeholder : output)
+                if incomplete {
+                    Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.warning))
+                } else if stopped && output.isEmpty && !isRunning {
+                    Text("⏹ 已停止生成，该侧未返回内容。")
+                        .font(.caption)
+                        .foregroundStyle(Color(Design.Palette.stone))
+                }
+
+                Text(output.isEmpty ? (stopped && !isRunning ? "" : placeholder) : output)
                     .font(.subheadline)
                     .foregroundStyle(output.isEmpty ? Color(Design.Palette.muted) : (failed ? Color(Design.Palette.error) : Color(Design.Palette.ink)))
                     .lineSpacing(3)
@@ -1575,12 +1686,15 @@ struct AIWorkbenchSheet: View {
                     HStack(spacing: 8) {
                         Button {
                             UIPasteboard.general.string = output
-                            feedback = "已复制模型 \(badge) 的回答"
+                            feedback = incomplete ? "已复制未完成片段" : "已复制模型 \(badge) 的回答"
                         } label: {
-                            Label("复制", systemImage: "doc.on.doc")
+                            Label(incomplete ? "复制片段" : "复制", systemImage: "doc.on.doc")
                         }
-                        .buttonStyle(LXCapsuleButtonStyle(prominent: false))
+                        .buttonStyle(LXCapsuleButtonStyle(prominent: incomplete ? true : false))
+                    }
 
+                    if !incomplete {
+                        HStack(spacing: 8) {
                         Menu {
                             Button("设为主模型") {
                                 applyWinningModel(model, profileID: badge == "A" ? profileAID : profileBID, slot: .primary)
@@ -1597,6 +1711,7 @@ struct AIWorkbenchSheet: View {
                         .buttonStyle(LXCapsuleButtonStyle(prominent: true))
 
                         Spacer()
+                        }
                     }
                 }
             }
@@ -1644,7 +1759,10 @@ struct AIWorkbenchSheet: View {
         ttftA = nil; ttftB = nil
         msA = nil; msB = nil
         failedA = false; failedB = false
+        stoppedA = false; stoppedB = false
+        usageNoteA = ""; usageNoteB = ""
         defer { endActiveRun(runGen) }
+        let ledgerCollector = AIUsageCollector()
 
         let cfgA = buildPKConfig(profileID: profileAID, model: modelA)
         let cfgB = buildPKConfig(profileID: profileBID, model: modelB)
@@ -1657,7 +1775,7 @@ struct AIWorkbenchSheet: View {
             var ansAcc = ""
             var thAcc = ""
             do {
-                for try await ev in client.streamEvents(prompt: promptText, systemInstruction: sys, config: cfgA, featureTag: "arena_a") {
+                for try await ev in client.streamEvents(prompt: promptText, systemInstruction: sys, config: cfgA, featureTag: "arena_a", onLedger: { ledgerCollector.record($0) }) {
                     if Task.isCancelled { break }
                     if first == nil {
                         let f = Int(Date().timeIntervalSince(s) * 1000)
@@ -1679,13 +1797,23 @@ struct AIWorkbenchSheet: View {
                 let cleanFinal = AITextSanitizer.clean(ansAcc, streaming: false)
                 let stopped = Task.isCancelled
                 await MainActor.run {
-                    if !stopped {
+                    if stopped {
+                        stoppedA = true
+                        outA = cleanFinal
+                    } else {
                         outA = cleanFinal
                         msA = total
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                let cancelled = Task.isCancelled || error is CancellationError
+                if cancelled {
+                    let partial = AITextSanitizer.clean(ansAcc, streaming: false)
+                    await MainActor.run {
+                        stoppedA = true
+                        outA = partial
+                    }
+                } else {
                     await MainActor.run {
                         failedA = true
                         outA = AIErrorPresenter.format(error)
@@ -1700,7 +1828,7 @@ struct AIWorkbenchSheet: View {
             var ansAcc = ""
             var thAcc = ""
             do {
-                for try await ev in client.streamEvents(prompt: promptText, systemInstruction: sys, config: cfgB, featureTag: "arena_b") {
+                for try await ev in client.streamEvents(prompt: promptText, systemInstruction: sys, config: cfgB, featureTag: "arena_b", onLedger: { ledgerCollector.record($0) }) {
                     if Task.isCancelled { break }
                     if first == nil {
                         let f = Int(Date().timeIntervalSince(s) * 1000)
@@ -1722,13 +1850,23 @@ struct AIWorkbenchSheet: View {
                 let cleanFinal = AITextSanitizer.clean(ansAcc, streaming: false)
                 let stopped = Task.isCancelled
                 await MainActor.run {
-                    if !stopped {
+                    if stopped {
+                        stoppedB = true
+                        outB = cleanFinal
+                    } else {
                         outB = cleanFinal
                         msB = total
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                let cancelled = Task.isCancelled || error is CancellationError
+                if cancelled {
+                    let partial = AITextSanitizer.clean(ansAcc, streaming: false)
+                    await MainActor.run {
+                        stoppedB = true
+                        outB = partial
+                    }
+                } else {
                     await MainActor.run {
                         failedB = true
                         outB = AIErrorPresenter.format(error)
@@ -1738,6 +1876,15 @@ struct AIWorkbenchSheet: View {
         }()
 
         _ = await (taskA, taskB)
+        let entries = ledgerCollector.entries
+        let entriesA = entries.filter { $0.feature == "arena_a" }
+        let entriesB = entries.filter { $0.feature == "arena_b" }
+        let noteA = AIRequestCostSummary.combined(entriesA.map { AIRequestCostSummary.make(entry: $0) })
+        let noteB = AIRequestCostSummary.combined(entriesB.map { AIRequestCostSummary.make(entry: $0) })
+        await MainActor.run {
+            if let noteA { usageNoteA = noteA.note(config: appState.aiConfig, serviceID: entriesA.last?.serviceID) }
+            if let noteB { usageNoteB = noteB.note(config: appState.aiConfig, serviceID: entriesB.last?.serviceID) }
+        }
         appState.refreshAfterAIRequest()
     }
 
@@ -1785,165 +1932,5 @@ struct AIWorkbenchSheet: View {
         }
         .padding(12)
         .background(Color(Design.Palette.error).opacity(0.08), in: RoundedRectangle(cornerRadius: Design.Radius.cardSmall, style: .continuous))
-    }
-}
-
-/// 工作台多话题会话管理 Sheet（切换、新建、置顶、删除、导出 Markdown）
-struct AIWorkbenchThreadsSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Binding var threads: [AIWorkbenchThread]
-    @Binding var activeThreadID: String
-    let onNewThread: () -> Void
-    let onNotify: (String) -> Void
-    @State private var sheetToast: String?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Button {
-                        onNewThread()
-                        dismiss()
-                    } label: {
-                        Label("开启新话题对话", systemImage: "plus.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color(Design.Palette.accent))
-                    }
-                }
-
-                Section("全部话题 · \(threads.count)") {
-                    let orderedThreads = threads.sorted { lhs, rhs in
-                        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-                        return lhs.updatedAt > rhs.updatedAt
-                    }
-                    ForEach(orderedThreads) { th in
-                        let isCurrent = th.id == activeThreadID
-                        Button {
-                            activeThreadID = th.id
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: th.isPinned ? "pin.fill" : "bubble.left.and.bubble.right")
-                                    .font(.subheadline)
-                                    .foregroundStyle(isCurrent ? Color(Design.Palette.accent) : Color(Design.Palette.stone))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(th.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(Color(Design.Palette.ink))
-                                            .lineLimit(1)
-                                        if isCurrent {
-                                            LXTag(text: "当前", tint: Color(Design.Palette.accent), filled: true)
-                                        }
-                                    }
-                                    Text("\(th.turns.count) 条消息 · \(th.updatedAt.formatted(.relative(presentation: .named)))")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color(Design.Palette.stone))
-                                }
-                                Spacer()
-                            }
-                            .padding(.vertical, 3)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if threads.count > 1 {
-                                Button(role: .destructive) {
-                                    guard AIWorkbenchThreadsStore.deleteThread(id: th.id) else {
-                                        sheetToast = "删除失败，请重试"
-                                        return
-                                    }
-                                    threads.removeAll { $0.id == th.id }
-                                    if activeThreadID == th.id, let first = threads.first {
-                                        activeThreadID = first.id
-                                    }
-                                    sheetToast = "已删除话题"
-                                    onNotify("已删除话题")
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                            Button {
-                                if let idx = threads.firstIndex(where: { $0.id == th.id }) {
-                                    threads[idx].isPinned.toggle()
-                                    let pinned = threads[idx].isPinned
-                                    AIWorkbenchThreadsStore.save(threads)
-                                    sheetToast = pinned ? "已置顶话题" : "已取消置顶"
-                                }
-                            } label: {
-                                Label(th.isPinned ? "取消置顶" : "置顶", systemImage: th.isPinned ? "pin.slash" : "pin")
-                            }
-                            .tint(Color(Design.Palette.accent))
-                        }
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("对话话题列表")
-            .navigationBarTitleDisplayMode(.inline)
-            .lxToast($sheetToast)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                        .fontWeight(.semibold)
-                }
-            }
-        }
-    }
-}
-
-/// System Prompt 透视镜：透明展示当前请求发给大模型的完整系统提示词与隐私护盾状态
-struct SystemPromptInspectorSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let skillTitle: String
-    let mergedPrompt: String
-    let config: AIConfig
-    @State private var toast: String?
-
-    private var activeCardsCount: Int {
-        config.contextCards.filter { $0.matches(scene: config.activeScenePersona) }.count
-    }
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    LXFlowLayout(spacing: 8, lineSpacing: 6) {
-                        LXTag(text: "技能: \(skillTitle)", tint: Color(Design.Palette.accent), filled: true)
-                        LXTag(text: "对象: \(config.activeScenePersona.shortTitle)")
-                        LXTag(text: "命中知识卡: \(activeCardsCount) 张")
-                        LXTag(text: config.privacyShieldEnabled ? "文字脱敏: 已开启（不含图片/音频）" : "文字脱敏: 未开", tint: config.privacyShieldEnabled ? Color(Design.Palette.success) : Color(Design.Palette.slate), filled: config.privacyShieldEnabled)
-                        LXTag(text: "共 \(mergedPrompt.count) 字")
-                    }
-
-                    LXCard {
-                        Text(mergedPrompt)
-                            .font(.footnote.monospaced())
-                            .foregroundStyle(Color(Design.Palette.ink))
-                            .lineSpacing(3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                }
-                .lxReadableWidth()
-                .padding(16)
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("System Prompt 透视镜")
-            .navigationBarTitleDisplayMode(.inline)
-            .lxToast($toast)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("复制") {
-                        UIPasteboard.general.string = mergedPrompt
-                        toast = "已复制完整 System Prompt"
-                    }
-                }
-            }
-        }
     }
 }

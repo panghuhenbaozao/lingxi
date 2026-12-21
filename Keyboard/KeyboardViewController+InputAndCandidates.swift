@@ -169,8 +169,16 @@ extension KeyboardViewController {
             }
             return
         }
+        // 英文空格确认纠错（默认关闭）：把明显拼错的英文整词改为词典正确拼写，可一键撤销。
+        // 先像普通空格一样结束当前英文词（清空 englishComposing 与联想候选），避免纠错后继续打字把旧前缀接回去。
+        let pendingEnglishWord = englishComposing
         englishComposing = ""
         currentCandidates = []
+        if isEnglishMode, !pendingEnglishWord.isEmpty,
+           applyEnglishSpaceCorrectionIfNeeded(typed: pendingEnglishWord) {
+            lastSpaceTapTime = CACurrentMediaTime()
+            return
+        }
 
         if aiPromptDraft != nil && !isPrivateInputContext {
             clearUndoBuffer()
@@ -436,11 +444,11 @@ extension KeyboardViewController {
         }
 
         if let draft = aiPromptDraft, !draft.isEmpty {
-            // AI 草稿与翻译源文本都只在键盘内部，从未写入宿主正文，必须按草稿类型记录。
+            // AI 草稿、面板搜索词与翻译源文本都只在键盘内部，从未写入宿主正文，必须按草稿类型记录。
             if privateContext {
                 clearUndoBuffer()
             } else {
-                setUndoBuffer(text: draft, wasComposing: true, title: "恢复 AI 草稿")
+                setUndoBuffer(text: draft, wasComposing: true, title: panelSearchTarget != nil ? "恢复搜索词" : "恢复 AI 草稿")
             }
             aiPromptDraft = ""
             refreshToolbar()
@@ -545,7 +553,12 @@ extension KeyboardViewController {
 
     func ensureCandidatesFreshBeforeCommit() {
         guard candidateComputeTask != nil, !rawComposing.isEmpty else { return }
+        // 提交前同步重算：先把待发布任务摘掉但不取消，让它在后台把当前输入扫进引擎 LRU 缓存；
+        // 主线程的同步查询会在 engineLock 上等它完成后直接命中缓存，避免「先取消后台扫描、主线程再重扫一遍」。
+        let pending = candidateComputeTask
+        candidateComputeTask = nil
         recomputeCandidates(allowWubiAutoCommit: false, forceSynchronous: true)
+        pending?.cancel()
     }
 
     func invalidateEngineAndCandidateCaches() {
@@ -565,6 +578,71 @@ extension KeyboardViewController {
             to: candidateGeneration,
             preserving: preservingCandidatePriority
         )
+    }
+
+    /// 把一次异步候选查询提交给 CandidateService，并带着代际/宿主/输入快照校验发布结果。
+    /// T9 短输入与 26 键长输入共用同一套发布守卫，避免两处复制粘贴出现漂移。
+    private func launchAsyncCandidates(
+        request req: CandidateRequest,
+        expectedGen: UInt64,
+        rawSnap: String,
+        lockedSnap: [String],
+        expectedHostFieldGen: UInt64,
+        hostFieldSnap: KeyboardHostFieldSnapshot,
+        requestedExpanded: Bool,
+        isT9: Bool
+    ) {
+        guard let service = candidateService, let engine = self.engine else { return }
+        // 后台 actor 捕获 service/engine 强引用是必要的：控制器被释放时仍让扫描跑完并入 LRU 缓存，下一次键盘唤起直接命中。
+        candidateComputeTask = Task { [weak self] in
+            let res = await service.compute(req, generation: expectedGen)
+            await MainActor.run { [weak self] in
+                guard let self,
+                      !Task.isCancelled,
+                      self.canPublishAsyncCandidates(
+                          expectedGeneration: expectedGen,
+                          expectedHostFieldGeneration: expectedHostFieldGen,
+                          expectedHostField: hostFieldSnap
+                      ),
+                      self.rawComposing == rawSnap,
+                      self.isUsingT9Layout == isT9,
+                      self.lockedT9Syllables == lockedSnap,
+                      self.settings.inputScheme == req.scheme,
+                      CandidateQueryPolicy.shouldPublishAsyncResult(
+                          requestedExpanded: requestedExpanded,
+                          currentExpanded: self.isCandidatesExpanded
+                      ) else {
+                    return
+                }
+                self.candidateComputeTask = nil
+                guard let res else { return }
+                if isT9 {
+                    self.currentTokens = res.tokens
+                    self.t9LeftSyllables = res.leftSyllables
+                    self.currentCorrectedHint = nil
+                    let asyncMerged = self.mergeT9EmojiExtras(into: res.candidates, raw: rawSnap, settings: req.settings)
+                    self.applyCandidateResult(
+                        self.candidatePriorityState.applying(to: asyncMerged, generation: expectedGen),
+                        settings: req.settings
+                    )
+                } else {
+                    self.currentTokens = res.tokens
+                    self.currentCorrectedHint = res.correctedHint
+                    let asyncMerged = self.mergePinyinExtras(
+                        base: res.candidates,
+                        raw: rawSnap,
+                        isVTool: false,
+                        settings: req.settings,
+                        engine: engine
+                    )
+                    let publishedCandidates = self.candidatePriorityState.applying(
+                        to: asyncMerged,
+                        generation: expectedGen
+                    )
+                    self.applyCandidateResult(publishedCandidates, settings: req.settings)
+                }
+            }
+        }
     }
 
     func recomputeCandidates(
@@ -640,8 +718,16 @@ extension KeyboardViewController {
                 }
             }
         } else if isUsingT9Layout {
-            if !forceSynchronous, rawComposing.count >= 8, let service = candidateService,
-               KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext) {
+            // T9 短输入治理：以前只有 >= 8 键才异步，2~3 键就会在主线程同步扫完整 t9_abbr 桶（'99' 桶 7,689 行）。
+            // 现在只要有候选服务、非密码/无痕上下文、非强制同步，就从 1 键起全部走 CandidateService 后台线程；
+            // 缓存命中时 actor 内直接返回（不走 SQLite），首次查询也不阻塞按键帧。
+            let shouldComputeAsync = CandidateQueryPolicy.shouldComputeT9Async(
+                digitCount: rawComposing.filter(\.isNumber).count,
+                forceSynchronous: forceSynchronous,
+                hasService: candidateService != nil && engine != nil,
+                allowsAsyncComputation: KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext)
+            )
+            if shouldComputeAsync {
                 let expectedGen = candidateGeneration
                 let rawSnap = rawComposing
                 let settingsSnap = settings
@@ -658,38 +744,21 @@ extension KeyboardViewController {
                     settings: settingsSnap,
                     limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded)
                 )
-                candidateComputeTask = Task { [weak self] in
-                    let res = await service.compute(req, generation: expectedGen)
-                    await MainActor.run { [weak self] in
-                        guard let self,
-                              !Task.isCancelled,
-                              self.canPublishAsyncCandidates(
-                                  expectedGeneration: expectedGen,
-                                  expectedHostFieldGeneration: expectedHostFieldGen,
-                                  expectedHostField: hostFieldSnap
-                              ),
-                              self.rawComposing == rawSnap,
-                              self.isUsingT9Layout,
-                              self.lockedT9Syllables == lockedSnap,
-                              self.settings.inputScheme == settingsSnap.inputScheme,
-                              CandidateQueryPolicy.shouldPublishAsyncResult(
-                                  requestedExpanded: requestedExpanded,
-                                  currentExpanded: self.isCandidatesExpanded
-                              ) else {
-                            return
-                        }
-                        self.candidateComputeTask = nil
-                        guard let res else { return }
-                        self.currentTokens = res.tokens
-                        self.t9LeftSyllables = res.leftSyllables
-                        self.currentCorrectedHint = nil
-                        let asyncMerged = self.mergeT9EmojiExtras(into: res.candidates, raw: rawSnap, settings: settingsSnap)
-                        self.applyCandidateResult(
-                            self.candidatePriorityState.applying(to: asyncMerged, generation: expectedGen),
-                            settings: settingsSnap
-                        )
-                    }
-                }
+                // 先清掉上一位数字或空闲联想留下的旧候选，避免把上一串数字的词当成当前候选误点；
+                // 组词条仍显示 rawComposing，异步结果通常在一帧内发布并整表替换。
+                currentCandidates = []
+                currentTokens = []
+                t9LeftSyllables = []
+                launchAsyncCandidates(
+                    request: req,
+                    expectedGen: expectedGen,
+                    rawSnap: rawSnap,
+                    lockedSnap: lockedSnap,
+                    expectedHostFieldGen: expectedHostFieldGen,
+                    hostFieldSnap: hostFieldSnap,
+                    requestedExpanded: requestedExpanded,
+                    isT9: true
+                )
                 syncInlineMarkedTextIfEnabled()
                 refreshToolbar()
                 return
@@ -748,8 +817,12 @@ extension KeyboardViewController {
             }
         } else {
             let isVTool = SmartCandidateHelper.isVToolQuery(rawComposing, scheme: settings.inputScheme)
-            if !isVTool, !forceSynchronous, rawComposing.count >= 8, let service = candidateService,
-               KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext) {
+            if !isVTool, CandidateQueryPolicy.shouldComputePinyinAsync(
+                length: rawComposing.count,
+                forceSynchronous: forceSynchronous,
+                hasService: candidateService != nil && engine != nil,
+                allowsAsyncComputation: KeyboardInputPrivacyPolicy.allowsAsyncCandidateComputation(isPrivateInputContext: isPrivateInputContext)
+            ) {
                 let expectedGen = candidateGeneration
                 let rawSnap = rawComposing
                 let settingsSnap = settings
@@ -765,43 +838,16 @@ extension KeyboardViewController {
                     settings: settingsSnap,
                     limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded)
                 )
-                candidateComputeTask = Task { [weak self] in
-                    let res = await service.compute(req, generation: expectedGen)
-                    await MainActor.run { [weak self] in
-                        guard let self,
-                              !Task.isCancelled,
-                              self.canPublishAsyncCandidates(
-                                  expectedGeneration: expectedGen,
-                                  expectedHostFieldGeneration: expectedHostFieldGen,
-                                  expectedHostField: hostFieldSnap
-                              ),
-                              self.rawComposing == rawSnap,
-                              !self.isUsingT9Layout,
-                              self.settings.inputScheme == settingsSnap.inputScheme,
-                              CandidateQueryPolicy.shouldPublishAsyncResult(
-                                  requestedExpanded: requestedExpanded,
-                                  currentExpanded: self.isCandidatesExpanded
-                              ) else {
-                            return
-                        }
-                        self.candidateComputeTask = nil
-                        guard let res else { return }
-                        self.currentTokens = res.tokens
-                        self.currentCorrectedHint = res.correctedHint
-                        let asyncMerged = self.mergePinyinExtras(
-                            base: res.candidates,
-                            raw: rawSnap,
-                            isVTool: false,
-                            settings: settingsSnap,
-                            engine: engine
-                        )
-                        let publishedCandidates = self.candidatePriorityState.applying(
-                            to: asyncMerged,
-                            generation: expectedGen
-                        )
-                        self.applyCandidateResult(publishedCandidates, settings: settingsSnap)
-                    }
-                }
+                launchAsyncCandidates(
+                    request: req,
+                    expectedGen: expectedGen,
+                    rawSnap: rawSnap,
+                    lockedSnap: [],
+                    expectedHostFieldGen: expectedHostFieldGen,
+                    hostFieldSnap: hostFieldSnap,
+                    requestedExpanded: requestedExpanded,
+                    isT9: false
+                )
                 syncInlineMarkedTextIfEnabled()
                 refreshToolbar()
                 return
@@ -968,11 +1014,14 @@ extension KeyboardViewController {
             let glidePriority = candidatePriorityState.generation == candidateGeneration
                 ? candidatePriorityState.candidates
                 : []
+            let pending = candidateComputeTask
+            candidateComputeTask = nil
             recomputeCandidates(
                 allowWubiAutoCommit: false,
                 forceSynchronous: true,
                 preserveCandidatePriority: true
             )
+            pending?.cancel()
             let selectableCandidates = currentCandidates + glidePriority
             guard let refreshedCandidate = CandidateSelection.resolve(tappedCandidate, in: selectableCandidates) else {
                 refreshUI()

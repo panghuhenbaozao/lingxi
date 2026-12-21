@@ -370,6 +370,10 @@ struct AIHistoryAndUsageView: View {
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Color(Design.Palette.accent))
                     }
+                    Text("· " + AIRequestCostSummary.make(entry: entry).costBadge)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .lineLimit(1)
                 }
             }
             Spacer(minLength: 8)

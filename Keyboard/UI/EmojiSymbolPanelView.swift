@@ -102,6 +102,8 @@ final class EmojiSymbolPanelView: UIView {
     var onBackspace: (() -> Void)?
     var onSpace: (() -> Void)?
     var onClose: (() -> Void)?
+    /// 请求进入键盘内搜索（复用字母键盘 + 实时输入坞作为关键词输入框，不抢占宿主 FirstResponder）。
+    var onRequestSearch: ((String) -> Void)?
 
     private let topScroll = LingxiScrollView()
     private let categoryStack = UIStackView()
@@ -109,10 +111,12 @@ final class EmojiSymbolPanelView: UIView {
     private let subgroupStack = UIStackView()
     private let gridScroll = LingxiScrollView()
     private let gridContainer = UIView()
+    private let emptyHintLabel = UILabel()
     private let bottomBar = UIStackView()
     private let backButton = ActionClosureButton(type: .system)
     private let spaceButton = ActionClosureButton(type: .system)
     private let deleteButton = ActionClosureButton(type: .system)
+    private let searchButton = ActionClosureButton(type: .system)
 
     private var categoryButtons: [UIButton] = []
     private var subgroupButtons: [UIButton] = []
@@ -120,6 +124,7 @@ final class EmojiSymbolPanelView: UIView {
     private var currentCategory: Category = .emoji
     private var currentSubgroup: EmojiSubgroup = .all
     private var currentItems: [String] = []
+    private var searchQuery: String = ""
     private var packQuickTokens: [String] = []
     private var theme: ResolvedTheme?
     private var repeatTimer: Timer?
@@ -244,6 +249,11 @@ final class EmojiSymbolPanelView: UIView {
         gridScroll.showsVerticalScrollIndicator = true
         addSubview(gridScroll)
         gridScroll.addSubview(gridContainer)
+        emptyHintLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyHintLabel.textAlignment = .center
+        emptyHintLabel.numberOfLines = 0
+        emptyHintLabel.isHidden = true
+        gridContainer.addSubview(emptyHintLabel)
 
         bottomBar.axis = .horizontal
         bottomBar.distribution = .fill
@@ -279,8 +289,24 @@ final class EmojiSymbolPanelView: UIView {
         lp.minimumPressDuration = 0.30
         deleteButton.addGestureRecognizer(lp)
 
+        searchButton.setTitle("🔍", for: .normal)
+        searchButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        searchButton.layer.cornerRadius = 9
+        searchButton.layer.cornerCurve = .continuous
+        searchButton.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        searchButton.accessibilityLabel = "搜索表情、颜文字和符号"
+        searchButton.actionHandler = { [weak self] in
+            guard let self else { return }
+            if self.searchQuery.isEmpty {
+                self.onRequestSearch?("")
+            } else {
+                self.applySearchQuery("")
+            }
+        }
+
         bottomBar.addArrangedSubview(backButton)
         bottomBar.addArrangedSubview(spaceButton)
+        bottomBar.addArrangedSubview(searchButton)
         bottomBar.addArrangedSubview(deleteButton)
     }
 
@@ -299,7 +325,22 @@ final class EmojiSymbolPanelView: UIView {
         spaceButton.setTitleColor(theme.keyText, for: .normal)
         deleteButton.backgroundColor = theme.specialKeyFill
         deleteButton.tintColor = theme.keyText
+        searchButton.backgroundColor = searchQuery.isEmpty ? theme.specialKeyFill : theme.accentFill
+        searchButton.tintColor = searchQuery.isEmpty ? theme.keyText : theme.accentText
 
+        refreshCategoryStyles()
+        reloadItems()
+    }
+
+    /// 控制器（键盘内搜索）实时回写关键词：命中表情 / 颜文字 / 符号后直接铺入网格。
+    func applySearchQuery(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != searchQuery else { return }
+        searchQuery = trimmed
+        if let theme {
+            searchButton.backgroundColor = searchQuery.isEmpty ? theme.specialKeyFill : theme.accentFill
+            searchButton.tintColor = searchQuery.isEmpty ? theme.keyText : theme.accentText
+        }
         refreshCategoryStyles()
         reloadItems()
     }
@@ -307,11 +348,11 @@ final class EmojiSymbolPanelView: UIView {
     private func refreshCategoryStyles() {
         guard let theme else { return }
         for (idx, btn) in categoryButtons.enumerated() {
-            let active = (idx == currentCategory.rawValue)
+            let active = (idx == currentCategory.rawValue) && searchQuery.isEmpty
             btn.backgroundColor = active ? theme.accentFill : theme.specialKeyFill
             btn.setTitleColor(active ? theme.accentText : theme.keyText, for: .normal)
         }
-        subgroupScroll.isHidden = (currentCategory != .emoji)
+        subgroupScroll.isHidden = (currentCategory != .emoji) || !searchQuery.isEmpty
         for (idx, btn) in subgroupButtons.enumerated() {
             let active = (idx == currentSubgroup.rawValue)
             btn.backgroundColor = active ? theme.accentFill.withAlphaComponent(0.18) : .clear
@@ -344,6 +385,23 @@ final class EmojiSymbolPanelView: UIView {
         }
     }
 
+    /// 搜索命中的表情 / 颜文字 / 符号：EmojiCatalog 关键词（拼音/简拼/英文/中文名）+ 本地符号表字面包含。
+    private func searchItems() -> [String] {
+        var results = PanelSearchFilter.emojiSymbols(query: searchQuery, limit: 120)
+        var seen = Set(results)
+        let lower = searchQuery.lowercased()
+        let extras = Self.curatedKaomojis + Self.chineseAndCommonPunctuations + Self.mathAndNumberSymbols
+        for symbol in extras where (symbol.contains(searchQuery) || symbol.lowercased().contains(lower)) && seen.insert(symbol).inserted {
+            results.append(symbol)
+        }
+        return results
+    }
+
+    /// 搜索态使用统一紧凑网格（避免宽单元格与长颜文字互相挤压）。
+    private var usesWideCells: Bool {
+        searchQuery.isEmpty && currentCategory.isWideCell
+    }
+
     private func ensureCell(at idx: Int) -> UIButton {
         while cellPool.count <= idx {
             let btn = UIButton(type: .custom)
@@ -364,9 +422,9 @@ final class EmojiSymbolPanelView: UIView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        currentItems = items(for: currentCategory)
-        let isWide = currentCategory.isWideCell
-        let isEmojiCat = (currentCategory == .emoji || currentCategory == .recent)
+        currentItems = searchQuery.isEmpty ? items(for: currentCategory) : searchItems()
+        let isWide = usesWideCells
+        let isEmojiCat = (currentCategory == .emoji || currentCategory == .recent || !searchQuery.isEmpty)
         let font: UIFont = isWide
             ? .systemFont(ofSize: 13.5, weight: .medium)
             : (isEmojiCat ? .systemFont(ofSize: 24) : .systemFont(ofSize: 18, weight: .medium))
@@ -384,11 +442,17 @@ final class EmojiSymbolPanelView: UIView {
                 btn.setTitleColor(theme.keyText, for: .normal)
                 btn.backgroundColor = isEmojiCat ? theme.keyFill.withAlphaComponent(0.55) : theme.keyFill
             }
-            btn.titleLabel?.font = font
+            // 搜索命中可能混排 emoji、单字符符号与多字符颜文字：长颜文字降字号避免裁切。
+            if !searchQuery.isEmpty, item.count > 2 {
+                btn.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
+            } else {
+                btn.titleLabel?.font = font
+            }
         }
         for idx in currentItems.count..<cellPool.count {
             cellPool[idx].isHidden = true
         }
+        emptyHintLabel.isHidden = !( !searchQuery.isEmpty && currentItems.isEmpty )
         gridScroll.setContentOffset(.zero, animated: false)
         setNeedsLayout()
     }
@@ -412,7 +476,7 @@ final class EmojiSymbolPanelView: UIView {
         categoryStack.frame = CGRect(x: pad, y: 2, width: catSize.width, height: topH - 4)
         topScroll.contentSize = CGSize(width: max(bounds.width, catSize.width + pad * 2), height: topH)
 
-        let showSubgroup = (currentCategory == .emoji)
+        let showSubgroup = (currentCategory == .emoji) && searchQuery.isEmpty
         subgroupScroll.isHidden = !showSubgroup
         let subH: CGFloat = showSubgroup ? 26 : 0
         if showSubgroup {
@@ -428,11 +492,12 @@ final class EmojiSymbolPanelView: UIView {
         let gridH = max(48, bottomBar.frame.minY - gridY - 6)
         gridScroll.frame = CGRect(x: 0, y: gridY, width: bounds.width, height: gridH)
 
-        let cols: Int = currentCategory.isWideCell ? (bounds.width > 500 ? 5 : 3) : (bounds.width > 500 ? 11 : 8)
+        let wideLayout = usesWideCells
+        let cols: Int = wideLayout ? (bounds.width > 500 ? 5 : 3) : (bounds.width > 500 ? 11 : 8)
         let gap: CGFloat = 6
         let usableW = max(120, bounds.width - pad * 2)
         let cellW = floor((usableW - gap * CGFloat(cols - 1)) / CGFloat(cols))
-        let cellH: CGFloat = currentCategory.isWideCell ? 38 : 40
+        let cellH: CGFloat = wideLayout ? 38 : 40
 
         for idx in 0..<min(currentItems.count, cellPool.count) {
             let r = idx / cols
@@ -448,11 +513,25 @@ final class EmojiSymbolPanelView: UIView {
         let totalH = max(gridH, CGFloat(rows) * (cellH + gap) + 8)
         gridContainer.frame = CGRect(x: 0, y: 0, width: bounds.width, height: totalH)
         gridScroll.contentSize = CGSize(width: bounds.width, height: totalH)
+
+        emptyHintLabel.text = "没有找到「\(searchQuery)」相关表情或符号\n换个关键词试试，如：开心、掀桌、箭头、jiantou、smile"
+        emptyHintLabel.textColor = theme?.keyHintText ?? .secondaryLabel
+        emptyHintLabel.isHidden = !(!searchQuery.isEmpty && currentItems.isEmpty)
+        if !emptyHintLabel.isHidden {
+            emptyHintLabel.frame = CGRect(x: pad, y: 28, width: max(120, bounds.width - pad * 2), height: 64)
+        }
     }
 
     @objc private func handleCategoryTap(_ sender: UIButton) {
         guard let cat = Category(rawValue: sender.tag), cat != currentCategory else { return }
         currentCategory = cat
+        if !searchQuery.isEmpty {
+            searchQuery = ""
+            if let theme {
+                searchButton.backgroundColor = theme.specialKeyFill
+                searchButton.tintColor = theme.keyText
+            }
+        }
         refreshCategoryStyles()
         reloadItems()
     }
@@ -467,7 +546,8 @@ final class EmojiSymbolPanelView: UIView {
     @objc private func handleItemTap(_ sender: UIButton) {
         guard currentItems.indices.contains(sender.tag) else { return }
         let text = currentItems[sender.tag]
-        if (currentCategory == .emoji || currentCategory == .recent), !LingxiSettings.load().incognitoModeEnabled {
+        let isSearchEmoji = !searchQuery.isEmpty && text.unicodeScalars.contains { $0.properties.isEmojiPresentation }
+        if (currentCategory == .emoji || currentCategory == .recent || isSearchEmoji), !LingxiSettings.load().incognitoModeEnabled {
             RecentEmojiStore.record(text)
         }
         onInsertText?(text)

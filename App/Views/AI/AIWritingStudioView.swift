@@ -265,6 +265,8 @@ struct AIWritingStudioView: View {
     @State private var digestModeID = "full"
     @State private var digestOutput = ""
     @State private var isDigesting = false
+    @State private var digestIncomplete = false
+    @State private var digestUsageNote: String?
     @State private var digestError: String?
     @State private var digestTask: Task<Void, Never>?
 
@@ -458,6 +460,17 @@ struct AIWritingStudioView: View {
             if !digestOutput.isEmpty {
                 LXCard {
                     VStack(alignment: .leading, spacing: 10) {
+                        if digestIncomplete {
+                            Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(Design.Palette.warning))
+                        }
+                        if let note = digestUsageNote, !isDigesting, !note.isEmpty {
+                            Label(note, systemImage: "yensign.circle")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .lineLimit(2)
+                        }
                         Text(digestOutput)
                             .font(.body)
                             .foregroundStyle(Color(Design.Palette.ink))
@@ -465,7 +478,7 @@ struct AIWritingStudioView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
 
-                        if !isDigesting {
+                        if !isDigesting && !digestIncomplete {
                             HStack(spacing: 8) {
                                 Button {
                                     UIPasteboard.general.string = digestOutput
@@ -503,7 +516,11 @@ struct AIWritingStudioView: View {
         let cfg = appState.aiConfig
         digestError = nil
         digestOutput = ""
+        digestIncomplete = false
+        digestUsageNote = nil
         isDigesting = true
+
+        let ledgerCollector = AIUsageCollector()
 
         digestTask = Task {
             var acc = ""
@@ -519,7 +536,8 @@ struct AIWritingStudioView: View {
                     systemInstruction: selected.instruction,
                     config: cfg,
                     featureTag: "long_text_digest",
-                    preferDeep: true
+                    preferDeep: true,
+                    onLedger: { ledgerCollector.record($0) }
                 ) {
                     if Task.isCancelled { break }
                     acc += d
@@ -527,14 +545,28 @@ struct AIWritingStudioView: View {
                     await MainActor.run { digestOutput = snap }
                 }
                 let finalTxt = AITextSanitizer.clean(acc, streaming: false)
+                let stopped = Task.isCancelled
+                let usageNote = ledgerCollector.combinedSummary()?.note(config: cfg, serviceID: ledgerCollector.entries.last?.serviceID)
                 await MainActor.run {
                     digestOutput = finalTxt
-                    if !finalTxt.isEmpty {
+                    digestUsageNote = usageNote
+                    if stopped {
+                        if !finalTxt.isEmpty { digestIncomplete = true }
+                    } else if !finalTxt.isEmpty {
                         AIRecentHistoryStore.record(title: "长文拆解 · \(selected.title)", output: finalTxt, prompt: String(src.prefix(60)))
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                let cancelled = Task.isCancelled || error is CancellationError
+                if cancelled {
+                    let partial = AITextSanitizer.clean(acc, streaming: false)
+                    await MainActor.run {
+                        if !partial.isEmpty {
+                            digestOutput = partial
+                            digestIncomplete = true
+                        }
+                    }
+                } else {
                     await MainActor.run { digestError = AIErrorPresenter.format(error) }
                 }
             }
@@ -553,6 +585,8 @@ struct WritingTemplateRunnerSheet: View {
     @State private var values: [String: String] = [:]
     @State private var extraTone = ""
     @State private var output = ""
+    @State private var outputIncomplete = false
+    @State private var outputUsageNote: String?
     @State private var isRunning = false
     @State private var errorMsg: String?
     @State private var activeTask: Task<Void, Never>?
@@ -646,6 +680,17 @@ struct WritingTemplateRunnerSheet: View {
                     if !output.isEmpty {
                         LXCard {
                             VStack(alignment: .leading, spacing: 10) {
+                                if outputIncomplete {
+                                    Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color(Design.Palette.warning))
+                                }
+                                if let note = outputUsageNote, !isRunning, !note.isEmpty {
+                                    Label(note, systemImage: "yensign.circle")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(Color(Design.Palette.stone))
+                                        .lineLimit(2)
+                                }
                                 Text(output)
                                     .font(.body)
                                     .foregroundStyle(Color(Design.Palette.ink))
@@ -653,7 +698,7 @@ struct WritingTemplateRunnerSheet: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
 
-                                if !isRunning {
+                                if !isRunning && !outputIncomplete {
                                     LXFlowLayout(spacing: 8, lineSpacing: 8) {
                                         Button {
                                             UIPasteboard.general.string = output
@@ -731,8 +776,12 @@ struct WritingTemplateRunnerSheet: View {
 
         let cfg = appState.aiConfig
         output = ""
+        outputIncomplete = false
+        outputUsageNote = nil
         errorMsg = nil
         isRunning = true
+
+        let ledgerCollector = AIUsageCollector()
 
         activeTask = Task {
             var acc = ""
@@ -748,7 +797,8 @@ struct WritingTemplateRunnerSheet: View {
                     systemInstruction: template.systemPrompt,
                     config: cfg,
                     featureTag: "writing_template",
-                    preferDeep: template.preferDeep
+                    preferDeep: template.preferDeep,
+                    onLedger: { ledgerCollector.record($0) }
                 ) {
                     if Task.isCancelled { break }
                     acc += delta
@@ -756,14 +806,28 @@ struct WritingTemplateRunnerSheet: View {
                     await MainActor.run { output = snap }
                 }
                 let finalTxt = AITextSanitizer.clean(acc, streaming: false)
+                let stopped = Task.isCancelled
+                let usageNote = ledgerCollector.combinedSummary()?.note(config: cfg, serviceID: ledgerCollector.entries.last?.serviceID)
                 await MainActor.run {
                     output = finalTxt
-                    if !finalTxt.isEmpty {
+                    outputUsageNote = usageNote
+                    if stopped {
+                        if !finalTxt.isEmpty { outputIncomplete = true }
+                    } else if !finalTxt.isEmpty {
                         AIRecentHistoryStore.record(title: template.title, output: finalTxt, prompt: String(prompt.prefix(60)))
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                let cancelled = Task.isCancelled || error is CancellationError
+                if cancelled {
+                    let partial = AITextSanitizer.clean(acc, streaming: false)
+                    await MainActor.run {
+                        if !partial.isEmpty {
+                            output = partial
+                            outputIncomplete = true
+                        }
+                    }
+                } else {
                     await MainActor.run { errorMsg = AIErrorPresenter.format(error) }
                 }
             }

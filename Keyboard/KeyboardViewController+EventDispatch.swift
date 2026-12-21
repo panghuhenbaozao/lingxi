@@ -395,6 +395,11 @@ extension KeyboardViewController {
             if activePanel == .ai {
                 aiPromptDraft = nil
                 switchToPanel(.letters)
+            } else if panelSearchTarget != nil {
+                // 搜索进行中点 AI 按钮：放弃搜索并打开 AI 面板，避免把搜索关键词误当 AI 提问。
+                discardPanelSearchState(clearPanelQueries: true)
+                clearAllComposing()
+                openAIPanel(preferredAction: nil, explicitClipboard: nil)
             } else if let draft = aiPromptDraft {
                 commitRawIfNeeded()
                 let draftContainsClipboard = aiPromptDraftContainsClipboard
@@ -728,6 +733,11 @@ extension KeyboardViewController {
         case .pickFirstChar(let ch), .pickLastChar(let ch):
             commitPickedSingleCharacter(ch)
         case .sendAIPrompt:
+            if panelSearchTarget != nil {
+                commitRawIfNeeded()
+                finishPanelSearch()
+                return
+            }
             commitRawIfNeeded()
             let question = (aiPromptDraft ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let containsClipboardText = aiPromptDraftContainsClipboard
@@ -745,6 +755,10 @@ extension KeyboardViewController {
                 containsClipboardText: containsClipboardText
             )
         case .cancelAIPrompt:
+            if panelSearchTarget != nil {
+                finishPanelSearch()
+                return
+            }
             aiPromptDraft = nil
             clearAllComposing()
             switchToPanel(.ai)

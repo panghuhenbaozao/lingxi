@@ -69,6 +69,7 @@ enum AIAutopilotController {
         "panguSpaceLetters": "中英文自动盘古空格",
         "panguSpaceDigits": "中文数字自动盘古空格",
         "smartEnglishCandidate": "英文单词智能直出",
+        "englishAutoCorrectOnSpace": "英文按空格自动纠错",
         "emojiSuggestionEnabled": "打字 Emoji 实时联想",
         "autoPairPunctuation": "成对括号自动补全居中",
         "smartQuotePairing": "中文弯引号自动交替",
@@ -99,6 +100,7 @@ enum AIAutopilotController {
         case "panguSpaceLetters": return s.panguSpaceLetters
         case "panguSpaceDigits": return s.panguSpaceDigits
         case "smartEnglishCandidate": return s.smartEnglishCandidate
+        case "englishAutoCorrectOnSpace": return s.englishAutoCorrectOnSpace
         case "emojiSuggestionEnabled": return s.emojiSuggestionEnabled
         case "autoPairPunctuation": return s.autoPairPunctuation
         case "smartQuotePairing": return s.smartQuotePairing
@@ -132,6 +134,7 @@ enum AIAutopilotController {
         case "panguSpaceLetters": s.panguSpaceLetters = value
         case "panguSpaceDigits": s.panguSpaceDigits = value
         case "smartEnglishCandidate": s.smartEnglishCandidate = value
+        case "englishAutoCorrectOnSpace": s.englishAutoCorrectOnSpace = value
         case "emojiSuggestionEnabled": s.emojiSuggestionEnabled = value
         case "autoPairPunctuation": s.autoPairPunctuation = value
         case "smartQuotePairing": s.smartQuotePairing = value

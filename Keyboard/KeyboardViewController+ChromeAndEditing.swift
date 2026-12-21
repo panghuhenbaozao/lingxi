@@ -4,6 +4,18 @@ extension KeyboardViewController {
     // MARK: - 面板切换与主题刷新
 
     func switchToPanel(_ target: ActivePanel, autoPrepareScreenshot: Bool = true) {
+        // 搜索中直接切到其他面板（工具栏剪贴板/表情等）：结束搜索并把已输入关键词应用到来源面板。
+        if panelSearchTarget != nil, target != .letters {
+            let query = aiPromptDraft ?? ""
+            let searchTarget = panelSearchTarget
+            discardPanelSearchState(clearPanelQueries: false)
+            clearAllComposing()
+            if target == .clipboard, searchTarget == .clipboard, panelRegistry.isCreated(.clipboardPanel) {
+                clipboardPanel.applySearchQuery(query)
+            } else if target == .emoji, searchTarget == .emoji, panelRegistry.isCreated(.emojiPanel) {
+                emojiPanel.applySearchQuery(query)
+            }
+        }
         // AI 面板与内部输入缓冲区不编辑宿主正文；切入时废弃宿主文本的旧撤销入口。
         if target == .ai || aiPromptDraft != nil || isTranslateMode {
             lastSelectionUndo = nil
@@ -317,7 +329,7 @@ extension KeyboardViewController {
             bannerState: pasteMonitor.bannerState,
             aiPanelActive: activePanel == .ai,
             layoutMode: settings.layoutMode,
-            aiPromptDraft: aiPromptDraft,
+            aiPromptDraft: panelSearchTarget == nil ? aiPromptDraft : nil,
             translateState: translateState,
             selectedHostText: activeSelectedText,
             inlineAICommand: inlineAICmd,
@@ -502,6 +514,9 @@ extension KeyboardViewController {
     }
 
     private func returnKeyAppearance() -> (title: String, highlighted: Bool) {
+        if panelSearchTarget != nil && rawComposing.isEmpty {
+            return ("完成", true)
+        }
         if aiPromptDraft != nil && rawComposing.isEmpty {
             return ("问 AI", true)
         }

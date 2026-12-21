@@ -53,6 +53,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     private var activeScenePersona: AIScenePersona = .auto
     private var smartContextRecommendation: SmartContextRecommendation? = nil
     var generatedText = ""
+    /// 当前展示的是否为中途停止/失败留下的半截输出（需显式标注未完成，且不写入历史/不计采纳学习）。
+    private(set) var isCurrentOutputIncomplete = false
     var thinkingText = ""
     private var isThinkingExpanded = false
     var showingHistory = false
@@ -289,7 +291,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         outputTextView.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         addSubview(outputTextView)
         sourceLabel.font = .systemFont(ofSize: 10)
-        sourceLabel.numberOfLines = 1
+        sourceLabel.numberOfLines = 2
+        sourceLabel.lineBreakMode = .byTruncatingTail
         sourceLabel.isHidden = true
         addSubview(sourceLabel)
 
@@ -463,8 +466,11 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
 
         if !sourceLabel.isHidden && !showingHistory {
-            let srcH: CGFloat = compact ? 14 : 16
-            sourceLabel.frame = CGRect(x: pad + 4, y: contentBottom - srcH - 2, width: max(0, bounds.width - pad * 2 - 8), height: srcH)
+            let srcMinH: CGFloat = compact ? 14 : 16
+            let srcW = max(0, bounds.width - pad * 2 - 8)
+            let fittedH = ceil(sourceLabel.sizeThatFits(CGSize(width: srcW, height: .greatestFiniteMagnitude)).height)
+            let srcH = min(compact ? 28 : 32, max(srcMinH, fittedH))
+            sourceLabel.frame = CGRect(x: pad + 4, y: contentBottom - srcH - 2, width: srcW, height: srcH)
             contentBottom = sourceLabel.frame.minY - 2
         }
         var contentY = actionsScroll.frame.maxY + vGap
@@ -852,6 +858,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         hostReplaceCount = 0
         followUpAnchorText = nil
         generatedText = ""
+        clearIncompleteOutputFlag()
         thinkingText = ""
         isThinkingExpanded = false
         thoughtToggleButton.isHidden = true
@@ -871,6 +878,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         hostReplaceCount = 0
         followUpAnchorText = nil
         generatedText = ""
+        clearIncompleteOutputFlag()
         thinkingText = ""
         thoughtToggleButton.isHidden = true
         thoughtTextView.isHidden = true
@@ -1151,6 +1159,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         if let theme { applyTheme(theme) }
         permissionBar.isHidden = true
         generatedText = ""
+        clearIncompleteOutputFlag()
         thinkingText = ""
         thoughtToggleButton.isHidden = true
         thoughtTextView.isHidden = true
@@ -1161,13 +1170,16 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         updateActionButtonsEnabled()
 
         let requestID = generationGate.begin()
+        let ledgerCollector = AIUsageCollector()
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
+                try Task.checkCancellation()
                 let result = try await AIAutoInsightService.runNegotiationStrategist(
                     message: source,
                     config: config,
-                    client: self.client
+                    client: self.client,
+                    onLedger: { ledgerCollector.record($0) }
                 )
                 if Task.isCancelled { return }
                 var lines: [String] = []
@@ -1203,6 +1215,10 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                         self.outputTextView.text = fullDisplay
                     }
                     self.setExpandedReadingHeight(true)
+                    if let summary = ledgerCollector.combinedSummary() {
+                        self.sourceLabel.text = "博弈军师 · " + summary.note(config: config, serviceID: config.activeProfileID)
+                        self.sourceLabel.isHidden = false
+                    }
                     AIRecentHistoryStore.record(title: "博弈军师", output: fullDisplay, prompt: source)
                     self.stopOrRetryButton.setTitle("重试", for: .normal)
                     self.updateActionButtonsEnabled()
@@ -1274,6 +1290,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
         sessionDrafts = drafts
         currentDraftIndex = 0
+        clearIncompleteOutputFlag()
         generatedText = drafts[0].text
         outputTextView.text = drafts[0].text
         outputTextView.contentOffset = .zero
@@ -1314,6 +1331,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         thoughtTextView.text = thinkingText
         sessionDrafts = [(label: "隐私脱敏安全版", text: res.sanitizedText)]
         currentDraftIndex = 0
+        clearIncompleteOutputFlag()
         generatedText = res.sanitizedText
         outputTextView.text = res.sanitizedText
         outputTextView.contentOffset = .zero
@@ -1356,6 +1374,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         }
         sessionDrafts = drafts
         currentDraftIndex = 0
+        clearIncompleteOutputFlag()
         generatedText = converted
         outputTextView.text = converted
         outputTextView.contentOffset = .zero
@@ -1408,10 +1427,11 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     func refreshRefineBarVisibility() {
         let isBusy = stopOrRetryButton.title(for: .normal) == "停止"
         let hasText = !generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        refineScroll.isHidden = showingHistory || isBusy || !hasText
+        refineScroll.isHidden = showingHistory || isBusy || !hasText || isCurrentOutputIncomplete
     }
 
     private func beginFollowUpOnCurrentDraft() {
+        guard !isCurrentOutputIncomplete else { return }
         let cur = AITextSanitizer.clean(generatedText, streaming: false)
         guard !cur.isEmpty else { return }
         followUpAnchorText = cur
@@ -1422,6 +1442,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func runQuickRefineOnCurrentDraft(label: String, instruction: String) {
+        guard !isCurrentOutputIncomplete else { return }
         let cur = AITextSanitizer.clean(generatedText, streaming: false)
         guard !cur.isEmpty else { return }
         followUpAnchorText = nil
@@ -1476,6 +1497,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         if let theme { applyTheme(theme) }
         permissionBar.isHidden = true
         generatedText = ""
+        clearIncompleteOutputFlag()
         thinkingText = ""
         isThinkingExpanded = false
         thoughtToggleButton.isHidden = true
@@ -1491,6 +1513,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
             (2, "极简干脆", "你是极简表达专家。请把用户输入改写为「极简干脆、直击重点、字数更少」的版本。只直接输出可直接发送的纯文本，不要标题、引号或解释。"),
         ]
         let aiClient = self.client
+        let ledgerCollector = AIUsageCollector()
 
         let requestID = generationGate.begin()
         streamTask = Task { [weak self] in
@@ -1505,7 +1528,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                                 systemInstruction: spec.sys,
                                 config: config,
                                 featureTag: "kb_three_variants",
-                                preferFast: true
+                                preferFast: true,
+                                onLedger: { ledgerCollector.record($0) }
                             ) {
                                 if Task.isCancelled { return (spec.idx, spec.label, nil) }
                                 acc += chunk
@@ -1536,6 +1560,10 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     self.outputTextView.text = variants[0].2
                     self.outputTextView.contentOffset = .zero
                     self.refreshDraftBar()
+                    if let summary = ledgerCollector.combinedSummary() {
+                        self.sourceLabel.text = "三版并发 · " + summary.note(config: config, serviceID: config.activeProfileID)
+                        self.sourceLabel.isHidden = false
+                    }
                     AIRecentHistoryStore.record(
                         title: "三版并发 · \(variants[0].1)",
                         output: variants[0].2,
@@ -1579,6 +1607,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         guard nextIdx != currentDraftIndex else { return }
         currentDraftIndex = nextIdx
         let selected = sessionDrafts[nextIdx]
+        clearIncompleteOutputFlag()
         generatedText = selected.text
         outputTextView.text = selected.text
         outputTextView.contentOffset = .zero
@@ -1617,6 +1646,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     private func cancelGeneration() {
+        let wasStreaming = stopOrRetryButton.title(for: .normal) == "停止"
+        let partial = wasStreaming ? AITextSanitizer.clean(generatedText, streaming: false) : ""
         generationGate.invalidate()
         sourceLabel.isHidden = true
         sourceLabel.text = nil
@@ -1625,7 +1656,30 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         streamTask?.cancel()
         streamTask = nil
         stopOrRetryButton.setTitle("重试", for: .normal)
+        if wasStreaming {
+            markCurrentOutputIncomplete(partial: partial)
+        }
         if let theme { rebuildActionButtons(theme: theme) }
+    }
+
+    /// 将当前展示的流式半截输出标记为「已停止、不完整」：保留正文供复制/参考，但不写历史、不计采纳学习、不提供精调。
+    private func markCurrentOutputIncomplete(partial: String) {
+        isCurrentOutputIncomplete = true
+        let notice = AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。"
+        if partial.isEmpty {
+            generatedText = ""
+            outputTextView.text = "⏹ 已停止生成，未返回内容。可点「重试」重新生成。"
+        } else {
+            generatedText = partial
+            outputTextView.text = partial + "\n\n" + notice
+        }
+        refineScroll.isHidden = true
+        setNeedsLayout()
+    }
+
+    func clearIncompleteOutputFlag() {
+        guard isCurrentOutputIncomplete else { return }
+        isCurrentOutputIncomplete = false
     }
 
     private func captureReplacementContext() {
@@ -1683,6 +1737,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         permissionBar.isHidden = true
         sourceLabel.isHidden = true
         generatedText = ""
+        clearIncompleteOutputFlag()
         thinkingText = ""
         isThinkingExpanded = false
         thoughtToggleButton.isHidden = true
@@ -1694,6 +1749,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
         updateActionButtonsEnabled()
 
         let requestID = generationGate.begin()
+        let ledgerCollector = AIUsageCollector()
         streamTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -1709,7 +1765,8 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     preferFast: preferFast,
                     preferDeep: preferDeep,
                     routeOverride: routeOverride,
-                    onRoute: { trace.record($0) }
+                    onRoute: { trace.record($0) },
+                    onLedger: { ledgerCollector.record($0) }
                 ) {
                     if Task.isCancelled { break }
                     let now = CACurrentMediaTime()
@@ -1752,7 +1809,11 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
                     guard self.generationGate.accepts(requestID), !Task.isCancelled else { return }
                     self.generatedText = finalClean
                     if let used = trace.report {
-                        self.sourceLabel.text = (used.notice.map { $0 + " · " } ?? "") + "由 \(used.serviceName) · \(used.model) 生成"
+                        var sourceText = (used.notice.map { $0 + " · " } ?? "") + "由 \(used.serviceName) · \(used.model) 生成"
+                        if let summary = ledgerCollector.combinedSummary() {
+                            sourceText += " · " + summary.note(config: config, serviceID: used.serviceID)
+                        }
+                        self.sourceLabel.text = sourceText
                         self.sourceLabel.isHidden = false
                     }
                     if config.showThinkingProcess && !finalThought.isEmpty {
@@ -1802,36 +1863,40 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
     }
 
     func updateActionButtonsEnabled() {
+        let incomplete = isCurrentOutputIncomplete
         let ready = !generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         refreshRefineBarVisibility()
         setNeedsLayout()
         copyButton.isEnabled = ready
         copyButton.alpha = ready ? 1.0 : 0.45
-        insertButton.isEnabled = ready
-        insertButton.alpha = ready ? 1.0 : 0.45
+        copyButton.setTitle(incomplete ? "复制片段" : "复制", for: .normal)
+        let insertReady = ready && !incomplete
+        insertButton.isEnabled = insertReady
+        insertButton.alpha = insertReady ? 1.0 : 0.45
         let prefersAppend = lastAction?.prefersAppendInsert == true
-        let canReplace = ready && hostReplaceCount > 0 && !prefersAppend
+        let canReplace = insertReady && hostReplaceCount > 0 && !prefersAppend
         replaceButton.isEnabled = canReplace
         replaceButton.alpha = canReplace ? 1.0 : 0.42
-        insertButton.setTitle(prefersAppend ? "续写插入" : "插入", for: .normal)
+        insertButton.setTitle(incomplete ? "未完成" : (prefersAppend ? "续写插入" : "插入"), for: .normal)
     }
 
     private func handleCopyGeneratedText() {
         let trimmed = AITextSanitizer.clean(generatedText, streaming: false)
         guard !trimmed.isEmpty else { return }
+        let idleTitle = isCurrentOutputIncomplete ? "复制片段" : "复制"
         guard hasFullAccess else {
             copyButton.setTitle("需完全访问", for: .normal)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                self?.copyButton.setTitle("复制", for: .normal)
+                self?.copyButton.setTitle(idleTitle, for: .normal)
             }
             return
         }
         UIPasteboard.general.string = trimmed
         let cc = UIPasteboard.general.changeCount
         _ = ClipboardStore.record(trimmed, changeCount: cc)
-        copyButton.setTitle("✓已复制", for: .normal)
+        copyButton.setTitle(isCurrentOutputIncomplete ? "✓已复制片段" : "✓已复制", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
-            self?.copyButton.setTitle("复制", for: .normal)
+            self?.copyButton.setTitle(idleTitle, for: .normal)
         }
     }
 
@@ -1877,7 +1942,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private func handleReplace() {
         let trimmed = AITextSanitizer.clean(generatedText, streaming: false)
-        guard !trimmed.isEmpty, hostReplaceCount > 0 else { return }
+        guard !trimmed.isEmpty, !isCurrentOutputIncomplete, hostReplaceCount > 0 else { return }
         guard let replacementContext, let current = onFetchReplacementContext?(),
               replacementContext.allowsReplacement(in: current, deleteCount: hostReplaceCount) else {
             outputTextView.text = "输入位置或原文已经改变，未执行替换。生成内容仍然保留，可用「插入」或重新生成。\n\n" + trimmed
@@ -1893,7 +1958,7 @@ final class AIAssistantPanelView: UIView, UITextViewDelegate {
 
     private func handleInsert() {
         let trimmed = AITextSanitizer.clean(generatedText, streaming: false)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isCurrentOutputIncomplete else { return }
         setExpandedReadingHeight(false)
         onInsertText?(trimmed)
     }

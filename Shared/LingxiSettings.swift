@@ -312,6 +312,8 @@ struct LingxiSettings: Codable, Equatable {
     var dynamicKeyHitBoxEnabled: Bool = true
     var emojiSuggestionEnabled: Bool = true
     var smartEnglishCandidate: Bool = true
+    /// 英文按空格时把明显拼错的词自动改成词典正确拼写（有可撤销候选时先提示确认）；默认关闭，避免改动专有名词/缩写。
+    var englishAutoCorrectOnSpace: Bool = false
     var userLearningEnabled: Bool = true
     var autoLearnThreshold: Int = 1
     var bigramPredictionEnabled: Bool = true
@@ -430,7 +432,7 @@ struct LingxiSettings: Codable, Equatable {
         case panguSpaceLetters, panguSpaceDigits, traditionalChineseEnabled, traditionalVariant
         case typoCorrectionEnabled, fuzzyFallbackEnabled, glideTypingEnabled
         case showNumberRow, dynamicKeyHitBoxEnabled
-        case emojiSuggestionEnabled, smartEnglishCandidate
+        case emojiSuggestionEnabled, smartEnglishCandidate, englishAutoCorrectOnSpace
         case userLearningEnabled, autoLearnThreshold, bigramPredictionEnabled
         case wubiAutoCommitUnique4, wubiShowCodeHints
         case clipboardBannerEnabled, autoReadClipboardPreview, smartOTPExtraction
@@ -479,6 +481,7 @@ struct LingxiSettings: Codable, Equatable {
         dynamicKeyHitBoxEnabled = try c.decodeIfPresent(Bool.self, forKey: .dynamicKeyHitBoxEnabled) ?? d.dynamicKeyHitBoxEnabled
         emojiSuggestionEnabled = try c.decodeIfPresent(Bool.self, forKey: .emojiSuggestionEnabled) ?? d.emojiSuggestionEnabled
         smartEnglishCandidate = try c.decodeIfPresent(Bool.self, forKey: .smartEnglishCandidate) ?? d.smartEnglishCandidate
+        englishAutoCorrectOnSpace = try c.decodeIfPresent(Bool.self, forKey: .englishAutoCorrectOnSpace) ?? d.englishAutoCorrectOnSpace
         userLearningEnabled = try c.decodeIfPresent(Bool.self, forKey: .userLearningEnabled) ?? d.userLearningEnabled
         let rawThreshold = try c.decodeIfPresent(Int.self, forKey: .autoLearnThreshold) ?? d.autoLearnThreshold
         autoLearnThreshold = min(5, max(1, rawThreshold))

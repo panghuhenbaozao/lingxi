@@ -765,7 +765,8 @@ extension AIAutoInsightService {
     static func runNegotiationStrategist(
         message: String,
         config: AIConfig = AIConfig.load(),
-        client: AIClient = AIClient(timeout: 40)
+        client: AIClient = AIClient(timeout: 40),
+        onLedger: ((AIUsageLedgerEntry) -> Void)? = nil
     ) async throws -> NegotiationStrategistResult {
         let sys = """
         你是高情商社交与职场博弈军师。针对对方发来的消息，输出一个严格合法的 JSON 对象（不要额外解释）：
@@ -785,7 +786,8 @@ extension AIAutoInsightService {
             systemInstruction: sys,
             config: config,
             featureTag: "ai_strategist",
-            preferDeep: true
+            preferDeep: true,
+            onLedger: onLedger
         ) {
             collected += chunk
         }

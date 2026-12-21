@@ -116,6 +116,9 @@ struct AIToneAndDiffStudioView: View {
     @State private var outputs: [String: String] = [:]
     @State private var latencies: [String: Int] = [:]
     @State private var errors: [String: String] = [:]
+    @State private var incompleteStyleIDs: Set<String> = []
+    @State private var variantUsageNotes: [String: String] = [:]
+    @State private var variantUsageWarnings: [String: String] = [:]
     @State private var isGeneratingVariants = false
     @State private var activeTask: Task<Void, Never>?
 
@@ -126,6 +129,8 @@ struct AIToneAndDiffStudioView: View {
     @State private var tunedTTFT: Int?
     @State private var showDiffMode = true
     @State private var isTuning = false
+    @State private var tuneIncomplete = false
+    @State private var tuneUsageNote: String?
     @State private var tuneError: String?
 
     @State private var feedback: String?
@@ -290,6 +295,7 @@ struct AIToneAndDiffStudioView: View {
         let text = outputs[style.id] ?? ""
         let err = errors[style.id]
         let ms = latencies[style.id]
+        let isIncomplete = incompleteStyleIDs.contains(style.id)
         return LXCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -306,11 +312,23 @@ struct AIToneAndDiffStudioView: View {
                     }
                 }
 
+                if let note = variantUsageNotes[style.id], !note.isEmpty {
+                    Label(note + (variantUsageWarnings[style.id].map { " · ⚠️ " + $0 } ?? ""), systemImage: "yensign.circle")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .lineLimit(2)
+                }
+
                 if let err {
                     Text(err)
                         .font(.caption)
                         .foregroundStyle(Color(Design.Palette.error))
                 } else {
+                    if isIncomplete {
+                        Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(Design.Palette.warning))
+                    }
                     Text(text.isEmpty ? (isGeneratingVariants ? "正在流式撰写…" : "点击上方按钮同时对比 3 种风格") : text)
                         .font(.body)
                         .foregroundStyle(text.isEmpty ? Color(Design.Palette.muted) : Color(Design.Palette.ink))
@@ -320,7 +338,7 @@ struct AIToneAndDiffStudioView: View {
                         .textSelection(.enabled)
                 }
 
-                if !text.isEmpty && !isGeneratingVariants {
+                if !text.isEmpty && !isGeneratingVariants && !isIncomplete {
                     HStack(spacing: 8) {
                         Button {
                             UIPasteboard.general.string = text
@@ -358,8 +376,12 @@ struct AIToneAndDiffStudioView: View {
         outputs = [:]
         latencies = [:]
         errors = [:]
+        incompleteStyleIDs = []
+        variantUsageNotes = [:]
+        variantUsageWarnings = [:]
         isGeneratingVariants = true
 
+        let ledgerCollector = AIUsageCollector()
         activeTask = Task {
             defer {
                 Task { @MainActor in
@@ -379,28 +401,60 @@ struct AIToneAndDiffStudioView: View {
                                 systemInstruction: sys,
                                 config: cfg,
                                 featureTag: "ai_three_variants",
-                                preferFast: true
+                                preferFast: true,
+                                onLedger: { ledgerCollector.record($0, key: style.id) }
                             ) {
                                 if Task.isCancelled { break }
                                 acc += delta
                                 let snap = AITextSanitizer.clean(acc, streaming: true)
                                 await MainActor.run { outputs[style.id] = snap }
                             }
+                            let stopped = Task.isCancelled
                             let finalTxt = AITextSanitizer.clean(acc, streaming: false)
                             let elapsed = Int(Date().timeIntervalSince(start) * 1000)
                             await MainActor.run {
                                 outputs[style.id] = finalTxt
-                                latencies[style.id] = elapsed
+                                if stopped {
+                                    // 中途停止：保留半截文本并显式标注未完成，不计耗时/不写历史。
+                                    incompleteStyleIDs.insert(style.id)
+                                } else {
+                                    latencies[style.id] = elapsed
+                                }
                             }
                         } catch {
-                            if !Task.isCancelled {
+                            let cancelled = Task.isCancelled || error is CancellationError
+                            if cancelled {
+                                let partial = AITextSanitizer.clean(acc, streaming: false)
+                                await MainActor.run {
+                                    if !partial.isEmpty {
+                                        outputs[style.id] = partial
+                                        incompleteStyleIDs.insert(style.id)
+                                    }
+                                }
+                            } else {
                                 await MainActor.run { errors[style.id] = AIErrorPresenter.format(error) }
                             }
                         }
                     }
                 }
             }
+            let stopped = Task.isCancelled
+            let freshConfig = cfg
+            var usageNotesByID: [String: String] = [:]
+            var usageWarnings: [String: String] = [:]
+            let snapshot = AIUsageLedgerStore.snapshot()
+            for style in styles {
+                guard let summary = ledgerCollector.summary(forKey: style.id) else { continue }
+                usageNotesByID[style.id] = summary.persistedLine
+                let serviceID = ledgerCollector.entries(forKey: style.id).last?.serviceID
+                if let warning = AIUsageBudget.warning(usage: snapshot, config: freshConfig, serviceID: serviceID) {
+                    usageWarnings[style.id] = warning
+                }
+            }
             await MainActor.run {
+                variantUsageNotes = usageNotesByID
+                variantUsageWarnings = usageWarnings
+                guard !stopped, incompleteStyleIDs.isEmpty else { return }
                 let combined = styles.compactMap { s -> String? in
                     guard let out = outputs[s.id], !out.isEmpty else { return nil }
                     return "【\(s.title)】\(out)"
@@ -475,6 +529,11 @@ struct AIToneAndDiffStudioView: View {
             if !tunedOutput.isEmpty {
                 LXCard {
                     VStack(alignment: .leading, spacing: 10) {
+                        if tuneIncomplete {
+                            Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(Design.Palette.warning))
+                        }
                         HStack {
                             Picker("视图", selection: $showDiffMode) {
                                 Text("红绿 Diff 对比").tag(true)
@@ -505,7 +564,14 @@ struct AIToneAndDiffStudioView: View {
                                 .textSelection(.enabled)
                         }
 
-                        if !isTuning {
+                        if let note = tuneUsageNote, !isTuning, !note.isEmpty {
+                            Label(note, systemImage: "yensign.circle")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(Color(Design.Palette.stone))
+                                .lineLimit(2)
+                        }
+
+                        if !isTuning && !tuneIncomplete {
                             HStack(spacing: 8) {
                                 Button {
                                     UIPasteboard.general.string = tunedOutput
@@ -547,8 +613,11 @@ struct AIToneAndDiffStudioView: View {
         tuneError = nil
         tunedOutput = ""
         tunedTTFT = nil
+        tuneIncomplete = false
+        tuneUsageNote = nil
         isTuning = true
 
+        let ledgerCollector = AIUsageCollector()
         activeTask = Task {
             let start = Date()
             var acc = ""
@@ -559,7 +628,7 @@ struct AIToneAndDiffStudioView: View {
                 }
             }
             do {
-                for try await delta in client.streamText(prompt: prompt, systemInstruction: sys, config: cfg, featureTag: "tone_tuner") {
+                for try await delta in client.streamText(prompt: prompt, systemInstruction: sys, config: cfg, featureTag: "tone_tuner", onLedger: { ledgerCollector.record($0) }) {
                     if Task.isCancelled { break }
                     if tunedTTFT == nil {
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -569,15 +638,29 @@ struct AIToneAndDiffStudioView: View {
                     let snap = AITextSanitizer.clean(acc, streaming: true)
                     await MainActor.run { tunedOutput = snap }
                 }
+                let stopped = Task.isCancelled
                 let finalTxt = AITextSanitizer.clean(acc, streaming: false)
+                let usageNote = ledgerCollector.combinedSummary()?.note(config: cfg, serviceID: ledgerCollector.entries.last?.serviceID)
                 await MainActor.run {
                     tunedOutput = finalTxt
-                    if !finalTxt.isEmpty {
+                    tuneUsageNote = usageNote
+                    if stopped {
+                        tuneIncomplete = !finalTxt.isEmpty
+                    } else if !finalTxt.isEmpty {
                         AIRecentHistoryStore.record(title: "语气精调 · \(fDesc)", output: finalTxt, prompt: prompt)
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                let cancelled = Task.isCancelled || error is CancellationError
+                if cancelled {
+                    let partial = AITextSanitizer.clean(acc, streaming: false)
+                    await MainActor.run {
+                        if !partial.isEmpty {
+                            tunedOutput = partial
+                            tuneIncomplete = true
+                        }
+                    }
+                } else {
                     await MainActor.run { tuneError = AIErrorPresenter.format(error) }
                 }
             }

@@ -24,6 +24,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         case editPad
     }
 
+    /// 键盘内面板搜索（复用 AI 草稿缓冲：在字母键盘上打字，不抢占宿主 FirstResponder）。
+    typealias PanelSearchTarget = PanelSearchFilter.Target
+
     // 核心引擎与服务
     var engine: PinyinEngine?
     var candidateService: CandidateService?
@@ -168,6 +171,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         }
         v.onClose = { [weak self] in
             self?.switchToPanel(.letters)
+        }
+        v.onRequestSearch = { [weak self] initialQuery in
+            self?.beginPanelSearch(.emoji, initialQuery: initialQuery)
         }
         return v
     }()
@@ -327,9 +333,16 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     var aiPromptDraft: String? {
         didSet {
             if aiPromptDraft?.isEmpty != false { aiPromptDraftContainsClipboard = false }
+            if aiPromptDraft == nil {
+                panelSearchTarget = nil
+            } else if let target = panelSearchTarget {
+                applyPanelSearchQuery(aiPromptDraft ?? "", target: target)
+            }
         }
     }
     var aiPromptDraftContainsClipboard = false
+    /// 非 nil 时 `aiPromptDraft` 承载面板搜索关键词（而非 AI 提问草稿）。
+    var panelSearchTarget: PanelSearchTarget?
 
     var lastSelectionUndo: SelectionUndoRecord? {
         get { composition.lastSelectionUndo }
@@ -534,6 +547,14 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
         postAppearWorkItem = nil
         cancelLiveTranslation()
         invalidateCandidateComputation(preservingCandidatePriority: true)
+        // 键盘消失时结束面板搜索，但保留已筛选的面板结果，避免下次唤起看到半截搜索条。
+        if panelSearchTarget != nil {
+            let searchTarget = panelSearchTarget
+            let query = aiPromptDraft ?? ""
+            panelSearchTarget = nil
+            aiPromptDraft = nil
+            if let searchTarget { applyPanelSearchQuery(query, target: searchTarget) }
+        }
         // 键盘消失也是输入边界：候选学习撤销与旧输入撤销都不能跨过该边界继续生效。
         lastSelectionUndo = nil
         clearUndoBuffer()
@@ -1243,6 +1264,9 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
     }
 
     func currentLiveDockMode() -> LiveInputDockView.Mode {
+        if activePanel != .ai, let target = panelSearchTarget, let draft = aiPromptDraft {
+            return .panelSearch(title: target.title, query: draft, liveComposing: currentLiveComposingPreview)
+        }
         if activePanel != .ai, let draft = aiPromptDraft {
             return .aiDraft(draft: draft, liveComposing: currentLiveComposingPreview)
         }
@@ -1273,6 +1297,12 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
            !PrivacyGate.allows(.readClipboardHistory, in: clipboardPrivacyContext) {
             aiPromptDraft = ""
             clearAllComposing(clearMarkedInHost: false)
+        }
+        if panelSearchTarget != nil, isPrivateInputContext {
+            // 密码框/无痕边界：结束搜索并清掉面板筛选词，避免私密输入留在搜索状态里。
+            discardPanelSearchState(clearPanelQueries: true)
+            clearAllComposing(clearMarkedInHost: false)
+            refreshToolbar()
         }
         if panelRegistry.isCreated(.aiPanel) {
             aiPanel.refreshClipboardPrivacyContext()
@@ -1419,8 +1449,17 @@ final class KeyboardViewController: UIInputViewController, PHPhotoLibraryChangeO
                 self.aiPromptDraft = ""
                 self.refreshUI()
             case .sendAIDraft:
-                self.handleToolbarAction(.sendAIPrompt)
+                if self.panelSearchTarget != nil {
+                    self.commitRawIfNeeded()
+                    self.finishPanelSearch()
+                } else {
+                    self.handleToolbarAction(.sendAIPrompt)
+                }
             case .returnToAIPanel:
+                if self.panelSearchTarget != nil {
+                    self.finishPanelSearch()
+                    return
+                }
                 self.commitRawIfNeeded()
                 let draft = self.aiPromptDraft ?? ""
                 let draftContainsClipboard = self.aiPromptDraftContainsClipboard

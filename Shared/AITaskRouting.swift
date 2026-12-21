@@ -148,6 +148,7 @@ enum AITaskRouter {
 final class AIRouteTrace {
     private let lock = NSLock()
     private var value: AIRouteReport?
+    private var usageValue: AIUsageLedgerEntry?
 
     func record(_ report: AIRouteReport) {
         lock.lock()
@@ -155,9 +156,22 @@ final class AIRouteTrace {
         lock.unlock()
     }
 
+    /// 请求完成后记录本次账本条目，界面据此显示单次参考费用与 Token 用量。
+    func recordUsage(_ entry: AIUsageLedgerEntry) {
+        lock.lock()
+        usageValue = entry
+        lock.unlock()
+    }
+
     var report: AIRouteReport? {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+
+    var usage: AIUsageLedgerEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+        return usageValue
     }
 }

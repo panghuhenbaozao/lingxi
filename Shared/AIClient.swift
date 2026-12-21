@@ -53,7 +53,8 @@ final class AIClient {
         allowMarkdown: Bool = false,
         includePersonalContext: Bool = true,
         routeOverride: AIRoute? = nil,
-        onRoute: ((AIRouteReport) -> Void)? = nil
+        onRoute: ((AIRouteReport) -> Void)? = nil,
+        onLedger: ((AIUsageLedgerEntry) -> Void)? = nil
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         streamConversationEvents(
             turns: [AIChatTurn(role: "user", content: prompt)],
@@ -67,7 +68,8 @@ final class AIClient {
             allowMarkdown: allowMarkdown,
             includePersonalContext: includePersonalContext,
             routeOverride: routeOverride,
-            onRoute: onRoute
+            onRoute: onRoute,
+            onLedger: onLedger
         )
     }
 
@@ -84,7 +86,8 @@ final class AIClient {
         allowMarkdown: Bool = false,
         includePersonalContext: Bool = true,
         routeOverride: AIRoute? = nil,
-        onRoute: ((AIRouteReport) -> Void)? = nil
+        onRoute: ((AIRouteReport) -> Void)? = nil,
+        onLedger: ((AIUsageLedgerEntry) -> Void)? = nil
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         let resolution = AITaskRouter.resolve(
             config: config,
@@ -103,7 +106,8 @@ final class AIClient {
             thinkingOverride: thinkingOverride,
             allowMarkdown: allowMarkdown,
             includePersonalContext: includePersonalContext,
-            onRoute: onRoute
+            onRoute: onRoute,
+            onLedger: onLedger
         )
     }
 
@@ -119,7 +123,8 @@ final class AIClient {
         thinkingOverride: AIThinkingMode?,
         allowMarkdown: Bool,
         includePersonalContext: Bool,
-        onRoute: ((AIRouteReport) -> Void)?
+        onRoute: ((AIRouteReport) -> Void)?,
+        onLedger: ((AIUsageLedgerEntry) -> Void)?
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -265,6 +270,32 @@ final class AIClient {
                     }
                 }
 
+                /// 中途停止或流中断时，已生成的正文/思考同样会消耗 Token：按已生成部分记一笔账，避免用量与预算偏低。
+                func recordPartialUsageIfNeeded() {
+                    guard answerChars > 0 || thoughtChars > 0 else { return }
+                    let now = Date()
+                    let totalMs = max(10, Int(now.timeIntervalSince(startTime) * 1000))
+                    let ttftMs = max(10, Int((firstTokenAt ?? now).timeIntervalSince(startTime) * 1000))
+                    let entry = AIUsageLedgerEntry(
+                        provider: activeProviderRaw,
+                        model: activeModelUsed,
+                        feature: featureTag,
+                        thinkingMode: effectiveThinking.rawValue,
+                        ttftMs: ttftMs,
+                        totalMs: totalMs,
+                        inputChars: totalInputChars,
+                        outputChars: answerChars,
+                        thoughtChars: thoughtChars,
+                        promptTokens: reportedUsage.promptTokens,
+                        completionTokens: reportedUsage.completionTokens,
+                        reasoningTokens: reportedUsage.reasoningTokens,
+                        serviceID: activeServiceID,
+                        serviceName: activeServiceName
+                    )
+                    AIUsageLedgerStore.append(entry)
+                    onLedger?(entry)
+                }
+
                 do {
                     guard config.isConfigured else {
                         throw AIClientError.missingAPIKey
@@ -339,28 +370,30 @@ final class AIClient {
                             )
                         )
                     }
-                    AIUsageLedgerStore.append(
-                        AIUsageLedgerEntry(
-                            provider: activeProviderRaw,
-                            model: activeModelUsed,
-                            feature: featureTag,
-                            thinkingMode: effectiveThinking.rawValue,
-                            ttftMs: ttftMs,
-                            totalMs: totalMs,
-                            inputChars: totalInputChars,
-                            outputChars: answerChars,
-                            thoughtChars: thoughtChars,
-                            promptTokens: reportedUsage.promptTokens,
-                            completionTokens: reportedUsage.completionTokens,
-                            reasoningTokens: reportedUsage.reasoningTokens,
-                            serviceID: activeServiceID,
-                            serviceName: activeServiceName
-                        )
+                    let ledgerEntry = AIUsageLedgerEntry(
+                        provider: activeProviderRaw,
+                        model: activeModelUsed,
+                        feature: featureTag,
+                        thinkingMode: effectiveThinking.rawValue,
+                        ttftMs: ttftMs,
+                        totalMs: totalMs,
+                        inputChars: totalInputChars,
+                        outputChars: answerChars,
+                        thoughtChars: thoughtChars,
+                        promptTokens: reportedUsage.promptTokens,
+                        completionTokens: reportedUsage.completionTokens,
+                        reasoningTokens: reportedUsage.reasoningTokens,
+                        serviceID: activeServiceID,
+                        serviceName: activeServiceName
                     )
+                    AIUsageLedgerStore.append(ledgerEntry)
+                    onLedger?(ledgerEntry)
                     continuation.finish()
                 } catch is CancellationError {
+                    recordPartialUsageIfNeeded()
                     continuation.finish()
                 } catch {
+                    recordPartialUsageIfNeeded()
                     continuation.finish(throwing: error)
                 }
             }
@@ -380,7 +413,8 @@ final class AIClient {
         preferDeep: Bool = false,
         allowMarkdown: Bool = false,
         includePersonalContext: Bool = true,
-        routeOverride: AIRoute? = nil
+        routeOverride: AIRoute? = nil,
+        onLedger: ((AIUsageLedgerEntry) -> Void)? = nil
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -394,7 +428,8 @@ final class AIClient {
                         preferDeep: preferDeep,
                         allowMarkdown: allowMarkdown,
                         includePersonalContext: includePersonalContext,
-                        routeOverride: routeOverride
+                        routeOverride: routeOverride,
+                        onLedger: onLedger
                     ) {
                         if case .answer(let text) = event, !text.isEmpty {
                             continuation.yield(text)
@@ -502,7 +537,8 @@ final class AIClient {
         thinkingOverride: AIThinkingMode? = .off,
         routeOverride: AIRoute? = nil,
         confirmUnredactedImage: Bool = false,
-        onRoute: ((AIRouteReport) -> Void)? = nil
+        onRoute: ((AIRouteReport) -> Void)? = nil,
+        onLedger: ((AIUsageLedgerEntry) -> Void)? = nil
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         let resolution = AITaskRouter.resolve(config: config, task: .vision, preferDeep: false, override: routeOverride)
         var routed = resolution.config
@@ -516,7 +552,8 @@ final class AIClient {
             featureTag: featureTag,
             thinkingOverride: thinkingOverride,
             confirmUnredactedImage: confirmUnredactedImage,
-            onRoute: onRoute
+            onRoute: onRoute,
+            onLedger: onLedger
         )
     }
 
@@ -529,7 +566,8 @@ final class AIClient {
         featureTag: String,
         thinkingOverride: AIThinkingMode?,
         confirmUnredactedImage: Bool,
-        onRoute: ((AIRouteReport) -> Void)?
+        onRoute: ((AIRouteReport) -> Void)?,
+        onLedger: ((AIUsageLedgerEntry) -> Void)?
     ) -> AsyncThrowingStream<AIStreamChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -673,6 +711,32 @@ final class AIClient {
                     }
                 }
 
+                /// 识图中途停止/中断时按已生成部分记账，避免用量与预算偏低。
+                func recordVisionPartialUsageIfNeeded() {
+                    guard answerChars > 0 || thoughtChars > 0 else { return }
+                    let now = Date()
+                    let totalMs = max(10, Int(now.timeIntervalSince(startTime) * 1000))
+                    let ttftMs = max(10, Int((firstTokenAt ?? now).timeIntervalSince(startTime) * 1000))
+                    let entry = AIUsageLedgerEntry(
+                        provider: activeProviderRaw,
+                        model: activeModelUsed,
+                        feature: featureTag,
+                        thinkingMode: effectiveThinking.rawValue,
+                        ttftMs: ttftMs,
+                        totalMs: totalMs,
+                        inputChars: prompt.count,
+                        outputChars: answerChars,
+                        thoughtChars: thoughtChars,
+                        promptTokens: reportedUsage.promptTokens,
+                        completionTokens: reportedUsage.completionTokens,
+                        reasoningTokens: reportedUsage.reasoningTokens,
+                        serviceID: activeServiceID,
+                        serviceName: activeServiceName
+                    )
+                    AIUsageLedgerStore.append(entry)
+                    onLedger?(entry)
+                }
+
                 do {
                     guard config.isConfigured else {
                         throw AIClientError.missingAPIKey
@@ -746,28 +810,30 @@ final class AIClient {
                             )
                         )
                     }
-                    AIUsageLedgerStore.append(
-                        AIUsageLedgerEntry(
-                            provider: activeProviderRaw,
-                            model: activeModelUsed,
-                            feature: featureTag,
-                            thinkingMode: effectiveThinking.rawValue,
-                            ttftMs: ttftMs,
-                            totalMs: totalMs,
-                            inputChars: prompt.count,
-                            outputChars: answerChars,
-                            thoughtChars: thoughtChars,
-                            promptTokens: reportedUsage.promptTokens,
-                            completionTokens: reportedUsage.completionTokens,
-                            reasoningTokens: reportedUsage.reasoningTokens,
-                            serviceID: activeServiceID,
-                            serviceName: activeServiceName
-                        )
+                    let ledgerEntry = AIUsageLedgerEntry(
+                        provider: activeProviderRaw,
+                        model: activeModelUsed,
+                        feature: featureTag,
+                        thinkingMode: effectiveThinking.rawValue,
+                        ttftMs: ttftMs,
+                        totalMs: totalMs,
+                        inputChars: prompt.count,
+                        outputChars: answerChars,
+                        thoughtChars: thoughtChars,
+                        promptTokens: reportedUsage.promptTokens,
+                        completionTokens: reportedUsage.completionTokens,
+                        reasoningTokens: reportedUsage.reasoningTokens,
+                        serviceID: activeServiceID,
+                        serviceName: activeServiceName
                     )
+                    AIUsageLedgerStore.append(ledgerEntry)
+                    onLedger?(ledgerEntry)
                     continuation.finish()
                 } catch is CancellationError {
+                    recordVisionPartialUsageIfNeeded()
                     continuation.finish()
                 } catch {
+                    recordVisionPartialUsageIfNeeded()
                     continuation.finish(throwing: error)
                 }
             }

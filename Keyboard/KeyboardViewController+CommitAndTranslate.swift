@@ -38,6 +38,10 @@ extension KeyboardViewController {
     /// 进入密码框/无痕模式或仍停留在私密上下文时清空输入侧临时文本与计数，防止私密活动在退出后落盘。
     func clearPrivateInputBuffers() {
         cancelLiveTranslation()
+        if panelSearchTarget != nil {
+            discardPanelSearchState(clearPanelQueries: true)
+            clearAllComposing(clearMarkedInHost: false)
+        }
         aiPromptDraft = nil
         isTranslateMode = false
         translateSourceBuffer = ""
@@ -945,7 +949,9 @@ extension KeyboardViewController {
         wasComposing: Bool = false,
         title: String = "恢复删除",
         deletedCount: Int? = nil,
-        selectionUndo: SelectionUndoRecord? = nil
+        selectionUndo: SelectionUndoRecord? = nil,
+        restoreTarget: KeyboardUndoRestoreTarget? = nil,
+        hostDocumentIdentifier: UUID? = nil
     ) {
         guard PrivacyGate.allowsEphemeralTextBuffer(
                   isSecureField: isSecureField,
@@ -975,7 +981,9 @@ extension KeyboardViewController {
             title: title,
             createdAt: CACurrentMediaTime(),
             selectionUndo: selectionUndo,
-            documentBeforeAfterEdit: afterEdit
+            documentBeforeAfterEdit: afterEdit,
+            restoreTarget: restoreTarget,
+            hostDocumentIdentifier: hostDocumentIdentifier
         ))
         armUndoHideTimer()
         refreshToolbar()
@@ -1043,11 +1051,27 @@ extension KeyboardViewController {
         }
     }
 
+    /// 当前处于哪一类可恢复缓冲区（用于校验 `.restoreComposing` 撤销记录的目标上下文）。
+    private var currentComposingRestoreTarget: KeyboardUndoRestoreTarget {
+        if isTranslateMode { return .translateSource }
+        if panelSearchTarget != nil { return .panelSearch }
+        if aiPromptDraft != nil { return .aiDraft }
+        return .pinyin
+    }
+
     func restoreUndoBuffer() {
         syncInputPrivacyStateIfNeeded()
         let isComposingRestore = undoHistory.current?.operation == .restoreComposing
         guard activePanel != .ai, isComposingRestore || (aiPromptDraft == nil && !isTranslateMode) else {
             clearUndoBuffer()
+            return
+        }
+        if let pending = undoHistory.current,
+           pending.operation == .restoreComposing,
+           let target = pending.restoreTarget,
+           target != currentComposingRestoreTarget {
+            clearUndoBuffer()
+            toolbarView.showTransientNotice("输入位置已变化，已取消撤销")
             return
         }
         guard PrivacyGate.allowsEphemeralTextBuffer(
@@ -1067,6 +1091,14 @@ extension KeyboardViewController {
             if wasRejected {
                 toolbarView.showTransientNotice("内容已变化，为避免误删，已取消撤销")
             }
+            return
+        }
+        if let expectedDoc = undo.hostDocumentIdentifier,
+           expectedDoc != textDocumentProxy.documentIdentifier {
+            undoHideTimer?.invalidate()
+            undoHideTimer = nil
+            refreshToolbar()
+            toolbarView.showTransientNotice("输入框已切换，已取消撤销")
             return
         }
         undoHideTimer?.invalidate()

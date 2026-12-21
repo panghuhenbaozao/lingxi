@@ -31,6 +31,9 @@ extension KeyboardViewController {
         panel.onClose = { [weak self] in
             self?.switchToPanel(.letters)
         }
+        panel.onRequestSearch = { [weak self] initialQuery in
+            self?.beginPanelSearch(.clipboard, initialQuery: initialQuery)
+        }
     }
 
     func wireAIPanel(_ panel: AIAssistantPanelView) {

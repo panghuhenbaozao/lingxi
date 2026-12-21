@@ -167,6 +167,7 @@ extension AIAssistantPanelView {
                     self.refreshInputBoxDisplay()
                 }
                 self.generatedText = item.output
+                self.clearIncompleteOutputFlag()
                 self.outputTextView.text = item.output
                 self.outputTextView.contentOffset = .zero
                 self.resetSessionDrafts()

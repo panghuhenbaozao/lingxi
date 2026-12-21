@@ -48,6 +48,7 @@ struct AITranslationStudioView: View {
     @State private var backTranslatedText = ""
     @State private var idiomNotes = ""
     @State private var ttftMs: Int?
+    @State private var usageNote: String?
     @State private var isTranslating = false
     @State private var isCheckingBack = false
     @State private var isExplaining = false
@@ -238,6 +239,13 @@ struct AITranslationStudioView: View {
                                 }
                             }
 
+                            if let note = usageNote, !isTranslating, !note.isEmpty {
+                                Label(note, systemImage: "yensign.circle")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(Color(Design.Palette.stone))
+                                    .lineLimit(2)
+                            }
+
                             Text(translatedText)
                                 .font(.body)
                                 .foregroundStyle(Color(Design.Palette.ink))
@@ -364,8 +372,10 @@ struct AITranslationStudioView: View {
         backTranslatedText = ""
         idiomNotes = ""
         ttftMs = nil
+        usageNote = nil
         isTranslating = true
 
+        let ledgerCollector = AIUsageCollector()
         activeTask = Task {
             let start = Date()
             var acc = ""
@@ -377,7 +387,7 @@ struct AITranslationStudioView: View {
                 }
             }
             do {
-                for try await d in client.streamText(prompt: prompt, systemInstruction: sys, config: cfg, featureTag: "studio_translate", preferFast: true, includePersonalContext: false) {
+                for try await d in client.streamText(prompt: prompt, systemInstruction: sys, config: cfg, featureTag: "studio_translate", preferFast: true, includePersonalContext: false, onLedger: { ledgerCollector.record($0) }) {
                     guard !Task.isCancelled, generationGate.accepts(requestID) else { return }
                     if ttftMs == nil {
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
@@ -389,9 +399,11 @@ struct AITranslationStudioView: View {
                 }
                 guard !Task.isCancelled, generationGate.accepts(requestID) else { return }
                 let finalOut = AITextSanitizer.clean(acc, streaming: false)
+                let note = ledgerCollector.combinedSummary()?.note(config: cfg, serviceID: ledgerCollector.entries.last?.serviceID)
                 await MainActor.run {
                     guard generationGate.accepts(requestID) else { return }
                     translatedText = finalOut
+                    usageNote = note
                     if !finalOut.isEmpty {
                         AIRecentHistoryStore.record(title: resultTitle, output: finalOut, prompt: src)
                     }

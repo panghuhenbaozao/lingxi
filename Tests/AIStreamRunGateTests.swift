@@ -35,4 +35,16 @@ final class AIStreamRunGateTests: XCTestCase {
         XCTAssertEqual(AIStreamResultStatus.final(isCancelled: false, hasOutput: true), .completed)
         XCTAssertTrue(AIStreamResultStatus.completed.isComplete)
     }
+
+    func testStoppedAndFailedOutputsAreMarkedIncompleteAndNeverRecordHistory() {
+        XCTAssertNil(AIStreamResultStatus.completed.incompleteNotice)
+        XCTAssertNil(AIStreamResultStatus.streaming.incompleteNotice)
+        XCTAssertTrue(AIStreamResultStatus.stopped.incompleteNotice?.contains("不完整") == true)
+        XCTAssertTrue(AIStreamResultStatus.failed.incompleteNotice?.contains("不完整") == true)
+
+        XCTAssertTrue(AIStreamResultStatus.completed.allowsHistoryRecord)
+        XCTAssertFalse(AIStreamResultStatus.stopped.allowsHistoryRecord)
+        XCTAssertFalse(AIStreamResultStatus.failed.allowsHistoryRecord)
+        XCTAssertFalse(AIStreamResultStatus.streaming.allowsHistoryRecord)
+    }
 }

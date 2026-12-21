@@ -600,6 +600,7 @@ private struct SmartInputSettingsView: View {
                 }
                 LXToggleRow("根据上文联想下一个词", isOn: $appState.settings.bigramPredictionEnabled)
                 LXToggleRow("英文单词直出", subtitle: "github→GitHub、wechat→WeChat 直接排第一", isOn: $appState.settings.smartEnglishCandidate)
+                LXToggleRow("英文按空格自动纠错", subtitle: "把 teh→the、recieve→receive 等明显拼错改成正确拼写，可在键盘顶栏点「撤销纠错」恢复；缩写与品牌词不改", isOn: $appState.settings.englishAutoCorrectOnSpace)
                 LXToggleRow("Emoji 联想", subtitle: "打「开心」时候选里出现 😊", isOn: $appState.settings.emojiSuggestionEnabled)
             }
 

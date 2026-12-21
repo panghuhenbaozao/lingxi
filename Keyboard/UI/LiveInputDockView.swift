@@ -18,12 +18,14 @@ final class LiveInputDockView: UIView {
         case hidden
         case translate(TranslateState)
         case aiDraft(draft: String, liveComposing: String)
+        case panelSearch(title: String, query: String, liveComposing: String)
 
         var preferredHeight: CGFloat {
             switch self {
             case .hidden: return 0
             case .translate: return 88
             case .aiDraft: return 50
+            case .panelSearch: return 50
             }
         }
     }
@@ -349,6 +351,9 @@ final class LiveInputDockView: UIView {
             translateContainer.isHidden = true
             aiDraftContainer.isHidden = false
             hasTranslateError = false
+            aiSendBtn.setTitle("问 AI", for: .normal)
+            aiBackBtn.accessibilityLabel = "返回 AI 面板"
+            aiPasteBtn.setTitle("粘贴", for: .normal)
 
             let full = draft + (composing.isEmpty ? "" : "[\(composing)]")
             if full.isEmpty {
@@ -362,6 +367,28 @@ final class LiveInputDockView: UIView {
             aiClearBtn.isHidden = !hasContent
             aiSendBtn.isEnabled = hasContent
             aiSendBtn.alpha = hasContent ? 1.0 : 0.45
+
+        case .panelSearch(let title, let query, let composing):
+            isHidden = false
+            translateContainer.isHidden = true
+            aiDraftContainer.isHidden = false
+            hasTranslateError = false
+            aiSendBtn.setTitle("完成", for: .normal)
+            aiBackBtn.accessibilityLabel = "返回面板"
+            aiPasteBtn.setTitle("粘贴", for: .normal)
+
+            let full = query + (composing.isEmpty ? "" : "[\(composing)]")
+            if full.isEmpty {
+                aiDraftLabel.text = "🔍 输入关键词搜索\(title)…"
+                aiDraftLabel.textColor = theme?.keyHintText ?? .secondaryLabel
+            } else {
+                aiDraftLabel.text = "🔍 \(full) ▍"
+                aiDraftLabel.textColor = theme?.keyText ?? .label
+            }
+            let hasContent = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composing.isEmpty
+            aiClearBtn.isHidden = !hasContent
+            aiSendBtn.isEnabled = true
+            aiSendBtn.alpha = 1.0
         }
         setNeedsLayout()
     }

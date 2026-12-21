@@ -14,8 +14,9 @@ class CandidateQueryModeTests(unittest.TestCase):
         cls.controller_source = CONTROLLER_SOURCE.read_text(encoding="utf-8")
 
     def test_long_pinyin_async_request_uses_expanded_or_collapsed_budget(self):
-        marker = "if !isVTool, !forceSynchronous, rawComposing.count >= 8"
-        branch = self.input_source.split(marker, 1)[1].split("candidateComputeTask = Task", 1)[0]
+        marker = "if !isVTool, CandidateQueryPolicy.shouldComputePinyinAsync("
+        self.assertIn(marker, self.input_source, "long Pinyin async branch must go through shared policy")
+        branch = self.input_source.split(marker, 1)[1].split("launchAsyncCandidates(", 1)[0]
 
         self.assertIn(
             "limit: CandidateQueryPolicy.limit(isExpanded: isCandidatesExpanded)",
@@ -75,11 +76,22 @@ class CandidateQueryModeTests(unittest.TestCase):
         self.assertIn("if requery, CandidateQueryPolicy.shouldRecomputeAfterExpansionChange(", transition)
 
     def test_async_query_completion_checks_captured_expansion_mode(self):
-        self.assertGreaterEqual(
-            self.input_source.count("CandidateQueryPolicy.shouldPublishAsyncResult("),
-            2,
-            "both T9 and Pinyin async results must be mode-scoped",
+        self.assertIn(
+            "CandidateQueryPolicy.shouldPublishAsyncResult(",
+            self.input_source,
+            "shared async completion must be mode-scoped",
         )
+        helper = self.input_source.split("private func launchAsyncCandidates(", 1)[1].split("\n    func recomputeCandidates(", 1)[0]
+        self.assertIn("self.isUsingT9Layout == isT9", helper, "shared completion must validate T9/Pinyin mode")
+        self.assertIn("self.lockedT9Syllables == lockedSnap", helper, "shared completion must validate locked T9 syllables")
+        self.assertIn("self.rawComposing == rawSnap", helper, "shared completion must validate raw input")
+        self.assertIn("launchAsyncCandidates(", self.input_source)
+        self.assertGreaterEqual(
+            self.input_source.count("isT9: true"),
+            1,
+            "T9 async branch must publish through the shared guarded helper",
+        )
+        self.assertIn("isT9: false", self.input_source, "Pinyin async branch must publish through the shared guarded helper")
 
     def test_syllable_edit_invalidates_pending_candidate_result(self):
         chrome = (ROOT / "Keyboard/KeyboardViewController+ChromeAndEditing.swift").read_text(encoding="utf-8")

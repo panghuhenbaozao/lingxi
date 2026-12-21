@@ -515,6 +515,33 @@ enum AIUsageBudget {
     static func sanitized(_ value: Double) -> Double {
         value.isFinite ? min(100_000, max(0, value)) : 0
     }
+
+    /// 本月预算提醒：指定服务或总预算用到 80% / 超出时返回一句短语；未设预算或正常时返回 nil。
+    static func warning(
+        usage: AIUsageSnapshot,
+        config: AIConfig,
+        serviceID: String? = nil,
+        now: Date = Date(),
+        calendar: Calendar = TypingStatsDayKey.calendar(.current)
+    ) -> String? {
+        if let serviceID, let service = config.service(id: serviceID), service.monthlyBudgetCNY > 0 {
+            let spent = usage.monthCostCNY(serviceID: serviceID, calendar: calendar, now: now)
+            switch level(spentCNY: spent, budgetCNY: service.monthlyBudgetCNY) {
+            case .exceeded: return "该服务本月已超预算"
+            case .nearLimit: return "该服务本月已用预算 80%+"
+            case .normal, .unlimited: break
+            }
+        }
+        if config.monthlyBudgetCNY > 0 {
+            let spent = usage.monthCostCNY(calendar: calendar, now: now)
+            switch level(spentCNY: spent, budgetCNY: config.monthlyBudgetCNY) {
+            case .exceeded: return "本月已超预算"
+            case .nearLimit: return "本月已用预算 80%+"
+            case .normal, .unlimited: break
+            }
+        }
+        return nil
+    }
 }
 
 /// 用量账本存储。只保存数字和功能名，不保存输入或回答正文。

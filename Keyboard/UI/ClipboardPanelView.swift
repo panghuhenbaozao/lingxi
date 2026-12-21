@@ -24,6 +24,8 @@ final class ClipboardPanelView: UIView {
     var onSendToAI: ((String) -> Void)?
     var onStylishFontChanged: ((StylishFontStyle) -> Void)?
     var onClose: (() -> Void)?
+    /// 请求进入键盘内搜索（复用字母键盘 + 实时输入坞作为关键词输入框，不抢占宿主 FirstResponder）。
+    var onRequestSearch: ((String) -> Void)?
     var privacyContextProvider: (() -> PrivacyContext)?
     private var displayedPrivacyContext: PrivacyContext?
 
@@ -49,12 +51,16 @@ final class ClipboardPanelView: UIView {
     private let clearUnpinnedButton = ActionClosureButton(type: .system)
     private let clearDraftsButton = ActionClosureButton(type: .system)
     private let backButton = ActionClosureButton(type: .system)
+    private let searchButton = ActionClosureButton(type: .system)
 
     private let scrollView = LingxiScrollView()
     private let listStack = UIStackView()
 
     private var currentTab: Tab = .history
-    private var selectedScriptCategory: SocialScriptCategory = .politeRefuse
+    private var selectedScriptCategory: SocialScriptCategory? = .politeRefuse
+    private var selectedHistoryFilter: PanelSearchFilter.HistoryFilter = .all
+    private var selectedPhraseCategory: String?
+    private var searchQuery = ""
     private var theme: ResolvedTheme?
     private var activeFontStyle: StylishFontStyle = .normal
     private var explodedItemID: UUID?
@@ -148,6 +154,17 @@ final class ClipboardPanelView: UIView {
         backButton.actionHandler = { [weak self] in self?.onClose?() }
         subActionBar.addSubview(backButton)
 
+        searchButton.setTitle("搜索", for: .normal)
+        searchButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        searchButton.layer.cornerRadius = 8
+        searchButton.layer.cornerCurve = .continuous
+        searchButton.accessibilityLabel = "在当前面板内搜索"
+        searchButton.actionHandler = { [weak self] in
+            guard let self else { return }
+            self.onRequestSearch?(self.searchQuery)
+        }
+        subActionBar.addSubview(searchButton)
+
         scrollView.showsVerticalScrollIndicator = true
         addSubview(scrollView)
 
@@ -166,14 +183,19 @@ final class ClipboardPanelView: UIView {
 
         let subY = headerStack.frame.maxY + 6
         subActionBar.frame = CGRect(x: pad, y: subY, width: bounds.width - pad * 2, height: 34)
-        backButton.frame = CGRect(x: subActionBar.bounds.width - 54, y: 2, width: 54, height: 30)
+        let searchW: CGFloat = 44
+        let backW: CGFloat = 50
+        let gapBtn: CGFloat = 4
+        backButton.frame = CGRect(x: subActionBar.bounds.width - backW, y: 2, width: backW, height: 30)
+        searchButton.frame = CGRect(x: backButton.frame.minX - gapBtn - searchW, y: 2, width: searchW, height: 30)
+        let controlsMaxX = searchButton.frame.minX - gapBtn
 
         readClipboardButton.frame = CGRect(x: 0, y: 2, width: 108, height: 30)
         if isMergeMode {
             mergeToggleButton.frame = CGRect(x: 0, y: 2, width: 56, height: 30)
-            mergeCommitButton.frame = CGRect(x: 62, y: 2, width: min(140, max(0, backButton.frame.minX - 68)), height: 30)
+            mergeCommitButton.frame = CGRect(x: 62, y: 2, width: min(140, max(0, controlsMaxX - 62)), height: 30)
         } else {
-            let compactScale = min(1, max(0, (backButton.frame.minX - 6) / 238))
+            let compactScale = min(1, max(0, (controlsMaxX - 6) / 238))
             let readWidth = 108 * compactScale
             let mergeWidth = 50 * compactScale
             let clearWidth = 68 * compactScale
@@ -208,6 +230,10 @@ final class ClipboardPanelView: UIView {
         backButton.setTitleColor(theme.keyText, for: .normal)
         backButton.layer.cornerRadius = 8
         backButton.layer.cornerCurve = .continuous
+        searchButton.backgroundColor = theme.specialKeyFill
+        searchButton.setTitleColor(searchQuery.isEmpty ? theme.keyText : theme.candidateHighlight, for: .normal)
+        searchButton.layer.borderWidth = searchQuery.isEmpty ? 0 : 1
+        searchButton.layer.borderColor = theme.accentFill.cgColor
 
         for btn in [clearUnpinnedButton, clearDraftsButton] {
             btn.backgroundColor = theme.specialKeyFill
@@ -307,6 +333,76 @@ final class ClipboardPanelView: UIView {
         }
     }
 
+    /// 控制器（键盘内搜索）实时回写关键词：列表按关键词与当前筛选 chip 立即刷新。
+    func applySearchQuery(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != searchQuery else { return }
+        searchQuery = trimmed
+        if let theme {
+            searchButton.setTitleColor(searchQuery.isEmpty ? theme.keyText : theme.candidateHighlight, for: .normal)
+            searchButton.layer.borderWidth = searchQuery.isEmpty ? 0 : 1
+            searchButton.layer.borderColor = theme.accentFill.cgColor
+        }
+        reloadContent()
+    }
+
+    private func makeSearchSummaryRow(count: Int, unit: String, theme: ResolvedTheme) -> UIView {
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 6
+        let label = UILabel()
+        label.text = "🔍 “\(searchQuery)” · \(count) \(unit)"
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        label.textColor = theme.candidateHighlight
+        label.lineBreakMode = .byTruncatingTail
+        row.addArrangedSubview(label)
+        let sp = UIView()
+        sp.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(sp)
+        let clear = makeMiniPill("清除搜索", bg: theme.specialKeyFill, fg: theme.keyText) { [weak self] in
+            self?.applySearchQuery("")
+        }
+        row.addArrangedSubview(clear)
+        return row
+    }
+
+    private func makeFilterChipStrip(
+        titles: [String],
+        selectedIndex: Int,
+        theme: ResolvedTheme,
+        onSelect: @escaping (Int) -> Void
+    ) -> UIView {
+        let stripScroll = LingxiScrollView()
+        stripScroll.showsHorizontalScrollIndicator = false
+        stripScroll.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stripScroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: stripScroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: stripScroll.contentLayoutGuide.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: stripScroll.contentLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: stripScroll.contentLayoutGuide.trailingAnchor),
+            stack.heightAnchor.constraint(equalTo: stripScroll.frameLayoutGuide.heightAnchor),
+        ])
+
+        for (idx, title) in titles.enumerated() {
+            let active = (idx == selectedIndex)
+            let btn = makeMiniPill(
+                title,
+                bg: active ? theme.accentFill : theme.specialKeyFill,
+                fg: active ? theme.accentText : theme.keyText
+            ) { onSelect(idx) }
+            stack.addArrangedSubview(btn)
+        }
+        return stripScroll
+    }
+
     func reloadContent() {
         listStack.arrangedSubviews.forEach {
             listStack.removeArrangedSubview($0)
@@ -330,6 +426,9 @@ final class ClipboardPanelView: UIView {
         clearUnpinnedButton.isHidden = !showHistoryControls || isMergeMode
         mergeCommitButton.isHidden = !(showHistoryControls && isMergeMode)
         clearDraftsButton.isHidden = (currentTab != .drafts)
+        searchButton.isHidden = !allowsHistory
+        searchButton.setTitle(searchQuery.isEmpty ? "搜索" : "搜索·\(searchQuery.prefix(4))", for: .normal)
+        searchButton.accessibilityLabel = searchQuery.isEmpty ? "在当前面板内搜索" : "正在搜索 \(searchQuery)，点按修改关键词"
 
         mergeToggleButton.setTitle(isMergeMode ? "取消" : "拼段", for: .normal)
         mergeToggleButton.backgroundColor = isMergeMode ? theme.accentFill.withAlphaComponent(0.18) : theme.specialKeyFill
@@ -345,20 +444,45 @@ final class ClipboardPanelView: UIView {
                 setNeedsLayout()
                 return
             }
-            let items = ClipboardStore.items()
-            if items.isEmpty {
+            let allItems = ClipboardStore.items()
+            if !allItems.isEmpty {
+                let filters = PanelSearchFilter.HistoryFilter.allCases
+                listStack.addArrangedSubview(makeFilterChipStrip(
+                    titles: filters.map(\.title),
+                    selectedIndex: selectedHistoryFilter.rawValue,
+                    theme: theme
+                ) { [weak self] idx in
+                    guard let self, let filter = PanelSearchFilter.HistoryFilter(rawValue: idx) else { return }
+                    self.selectedHistoryFilter = filter
+                    self.reloadContent()
+                })
+            }
+            let items = PanelSearchFilter.clipboardItems(allItems, filter: selectedHistoryFilter, query: searchQuery)
+            if allItems.isEmpty {
                 listStack.addArrangedSubview(makeEmptyLabel("暂无剪贴板记录\n点左上角「读取剪贴板」即可导入当前复制内容；\n在系统设置将「从其他 App 粘贴」设为「允许」后可自动免弹窗预览", theme: theme))
+            } else if items.isEmpty {
+                listStack.addArrangedSubview(makeEmptyLabel("没有匹配的剪贴板内容\n换个关键词或点上方「全部」重置筛选。", theme: theme))
             } else {
+                if !searchQuery.isEmpty || selectedHistoryFilter != .all {
+                    listStack.addArrangedSubview(makeSearchSummaryRow(count: items.count, unit: "条", theme: theme))
+                }
                 for item in items {
                     listStack.addArrangedSubview(makeClipboardRow(item: item, theme: theme))
                 }
             }
 
         case .cards:
-            let cards = PersonalFillCardStore.load()
-            if cards.isEmpty {
+            let allCards = PersonalFillCardStore.load()
+            let cards = PanelSearchFilter.cards(allCards, query: searchQuery)
+            if allCards.isEmpty {
                 listStack.addArrangedSubview(makeEmptyLabel("还没有常用速填名片\n在主 App「常用 → 名片」新建，或在剪贴板里点「+存名片」一键收藏\n收藏后在任意输入框敲 vdz / vkp 也能秒调", theme: theme))
+            } else if cards.isEmpty {
+                listStack.addArrangedSubview(makeSearchSummaryRow(count: 0, unit: "张名片", theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("没有匹配的名片\n换个关键词，或清除搜索查看全部。", theme: theme))
             } else {
+                if !searchQuery.isEmpty {
+                    listStack.addArrangedSubview(makeSearchSummaryRow(count: cards.count, unit: "张名片", theme: theme))
+                }
                 for card in cards {
                     listStack.addArrangedSubview(makePersonalCardRow(card: card, theme: theme))
                 }
@@ -370,10 +494,17 @@ final class ClipboardPanelView: UIView {
                 setNeedsLayout()
                 return
             }
-            let drafts = DraftRecoveryStore.load()
-            if drafts.isEmpty {
+            let allDrafts = DraftRecoveryStore.load()
+            let drafts = PanelSearchFilter.drafts(allDrafts, query: searchQuery)
+            if allDrafts.isEmpty {
                 listStack.addArrangedSubview(makeEmptyLabel("🛟 草稿防丢黑匣子目前为空\n打满 18 字以上长回复会自动在本地保存 24 小时（绝不记录密码框与无痕模式，永不上云）", theme: theme))
+            } else if drafts.isEmpty {
+                listStack.addArrangedSubview(makeSearchSummaryRow(count: 0, unit: "条草稿", theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("没有匹配的草稿\n换个关键词，或清除搜索查看全部。", theme: theme))
             } else {
+                if !searchQuery.isEmpty {
+                    listStack.addArrangedSubview(makeSearchSummaryRow(count: drafts.count, unit: "条草稿", theme: theme))
+                }
                 for rec in drafts {
                     listStack.addArrangedSubview(makeDraftRow(record: rec, theme: theme))
                 }
@@ -381,18 +512,56 @@ final class ClipboardPanelView: UIView {
 
         case .scripts:
             listStack.addArrangedSubview(makeScriptCategoryStrip(theme: theme))
-            let scripts = SocialScriptBank.filter(category: selectedScriptCategory)
-            for script in scripts {
-                listStack.addArrangedSubview(makeScriptRow(script, theme: theme))
+            let scripts = SocialScriptBank.filter(category: selectedScriptCategory, query: searchQuery)
+            if scripts.isEmpty {
+                listStack.addArrangedSubview(makeSearchSummaryRow(count: 0, unit: "条话术", theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("没有匹配的话术\n换个关键词（如：借钱、催、迟到、押金），或点「全部」查看全部分类。", theme: theme))
+            } else {
+                if !searchQuery.isEmpty {
+                    listStack.addArrangedSubview(makeSearchSummaryRow(count: scripts.count, unit: "条话术", theme: theme))
+                }
+                for script in scripts {
+                    listStack.addArrangedSubview(makeScriptRow(script, theme: theme))
+                }
             }
 
         case .phrases:
-            listStack.addArrangedSubview(makeQuickStampRow(theme: theme))
-            let phrases = QuickPhraseStore.load()
-            for phrase in phrases {
-                listStack.addArrangedSubview(makePhraseRow(phrase: phrase, theme: theme))
+            let allPhrases = QuickPhraseStore.load()
+            let categories = PanelSearchFilter.phraseCategories(allPhrases)
+            if categories.count >= 2 {
+                let titles = ["全部"] + categories
+                let selectedIdx = selectedPhraseCategory.flatMap { categories.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+                listStack.addArrangedSubview(makeFilterChipStrip(
+                    titles: titles,
+                    selectedIndex: selectedIdx,
+                    theme: theme
+                ) { [weak self] idx in
+                    guard let self else { return }
+                    self.selectedPhraseCategory = idx == 0 ? nil : categories[idx - 1]
+                    self.reloadContent()
+                })
             }
-            listStack.addArrangedSubview(makeFunWorkshopSection(theme: theme))
+            let phrases = PanelSearchFilter.phrases(allPhrases, category: selectedPhraseCategory, query: searchQuery)
+            if allPhrases.isEmpty {
+                listStack.addArrangedSubview(makeQuickStampRow(theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("还没有快捷短语\n在主 App「常用 → 短语」添加，或在候选词长按「存为短语」。", theme: theme))
+            } else if phrases.isEmpty {
+                listStack.addArrangedSubview(makeSearchSummaryRow(count: 0, unit: "条短语", theme: theme))
+                listStack.addArrangedSubview(makeEmptyLabel("没有匹配的短语\n换个关键词，或点「全部」查看所有分类。", theme: theme))
+            } else {
+                if !searchQuery.isEmpty || selectedPhraseCategory != nil {
+                    listStack.addArrangedSubview(makeQuickStampRow(theme: theme))
+                    listStack.addArrangedSubview(makeSearchSummaryRow(count: phrases.count, unit: "条短语", theme: theme))
+                } else {
+                    listStack.addArrangedSubview(makeQuickStampRow(theme: theme))
+                }
+                for phrase in phrases {
+                    listStack.addArrangedSubview(makePhraseRow(phrase: phrase, theme: theme))
+                }
+                if searchQuery.isEmpty && selectedPhraseCategory == nil {
+                    listStack.addArrangedSubview(makeFunWorkshopSection(theme: theme))
+                }
+            }
         }
         setNeedsLayout()
     }
@@ -761,6 +930,15 @@ final class ClipboardPanelView: UIView {
             stack.heightAnchor.constraint(equalTo: stripScroll.frameLayoutGuide.heightAnchor),
         ])
 
+        let allActive = (selectedScriptCategory == nil)
+        stack.addArrangedSubview(makeMiniPill(
+            "全部",
+            bg: allActive ? theme.accentFill : theme.specialKeyFill,
+            fg: allActive ? theme.accentText : theme.keyText
+        ) { [weak self] in
+            self?.selectedScriptCategory = nil
+            self?.reloadContent()
+        })
         for cat in SocialScriptCategory.allCases {
             let active = (cat == selectedScriptCategory)
             let btn = makeMiniPill(

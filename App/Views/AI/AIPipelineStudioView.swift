@@ -183,6 +183,10 @@ struct PipelineRunnerSheet: View {
     @State private var inputText = "呃那个王总刚才说下周二之前得把新版本演示做完，但咱们后端接口还差两个没联调，我想问问他能不能先演示核心流程，剩下那俩周五补齐。"
     @State private var stepOutputs: [String: String] = [:]
     @State private var stepLatencies: [String: Int] = [:]
+    @State private var incompleteStepIDs: Set<String> = []
+    @State private var stepUsageNotes: [String: String] = [:]
+    @State private var stepUsageWarnings: [String: String] = [:]
+    @State private var pipelineUsageNote: String?
     @State private var currentStepIndex: Int? = nil
     @State private var expandedStepIDs: Set<String> = []
     @State private var isRunning = false
@@ -251,6 +255,13 @@ struct PipelineRunnerSheet: View {
                         Text(err).font(.caption).foregroundStyle(Color(Design.Palette.error))
                     }
 
+                    if let note = pipelineUsageNote, !isRunning, !note.isEmpty {
+                        Label(note, systemImage: "yensign.circle")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color(Design.Palette.stone))
+                            .lineLimit(2)
+                    }
+
                     ForEach(Array(pipeline.steps.enumerated()), id: \.element.id) { idx, step in
                         stepCard(index: idx, step: step, isFinal: idx == pipeline.steps.count - 1)
                     }
@@ -280,7 +291,7 @@ struct PipelineRunnerSheet: View {
     private func stepCard(index: Int, step: AIPromptPipelineStep, isFinal: Bool) -> some View {
         let out = stepOutputs[step.id] ?? ""
         let isActive = isRunning && currentStepIndex == index
-        let isDone = !out.isEmpty && !isActive
+        let isDone = !out.isEmpty && !isActive && !incompleteStepIDs.contains(step.id)
         let isExpanded = isFinal || isActive || expandedStepIDs.contains(step.id)
 
         return LXCard {
@@ -322,6 +333,19 @@ struct PipelineRunnerSheet: View {
                     }
                 }
 
+                if let note = stepUsageNotes[step.id], !note.isEmpty, !isActive {
+                    Label("第 \(index + 1) 步 · " + note + (stepUsageWarnings[step.id].map { " · ⚠️ " + $0 } ?? ""), systemImage: "yensign.circle")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color(Design.Palette.stone))
+                        .lineLimit(2)
+                }
+
+                if incompleteStepIDs.contains(step.id) {
+                    Text(AIStreamResultStatus.stopped.incompleteNotice ?? "⚠️ 已停止生成：以下内容不完整，未写入历史。")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(Design.Palette.warning))
+                }
+
                 if isExpanded && !out.isEmpty {
                     Text(out)
                         .font(isFinal ? .body : .footnote)
@@ -337,7 +361,7 @@ struct PipelineRunnerSheet: View {
                         .lineLimit(2)
                 }
 
-                if isFinal && !finalOutput.isEmpty && !isRunning {
+                if isFinal && !finalOutput.isEmpty && !isRunning && !incompleteStepIDs.contains(step.id) {
                     HStack(spacing: 8) {
                         Button {
                             UIPasteboard.general.string = finalOutput
@@ -373,9 +397,14 @@ struct PipelineRunnerSheet: View {
         let cfg = appState.aiConfig
         stepOutputs = [:]
         stepLatencies = [:]
+        incompleteStepIDs = []
+        stepUsageNotes = [:]
+        stepUsageWarnings = [:]
+        pipelineUsageNote = nil
         errorMsg = nil
         isRunning = true
 
+        let ledgerCollector = AIUsageCollector()
         activeTask = Task {
             var currentPayload = seed
             defer {
@@ -400,7 +429,8 @@ struct PipelineRunnerSheet: View {
                         config: cfg,
                         featureTag: "ai_pipeline",
                         preferFast: step.preferFast,
-                        preferDeep: step.preferDeep
+                        preferDeep: step.preferDeep,
+                        onLedger: { ledgerCollector.record($0, key: step.id) }
                     ) {
                         if Task.isCancelled { break }
                         acc += d
@@ -408,21 +438,55 @@ struct PipelineRunnerSheet: View {
                         await MainActor.run { stepOutputs[step.id] = snap }
                     }
                     let finalStepOut = AITextSanitizer.clean(acc, streaming: false)
+                    let stopped = Task.isCancelled
                     let ms = Int(Date().timeIntervalSince(stepStart) * 1000)
                     await MainActor.run {
                         stepOutputs[step.id] = finalStepOut
-                        stepLatencies[step.id] = ms
+                        if stopped {
+                            if !finalStepOut.isEmpty { incompleteStepIDs.insert(step.id) }
+                        } else {
+                            stepLatencies[step.id] = ms
+                        }
                     }
+                    if stopped { return }
                     currentPayload = finalStepOut
                 } catch {
-                    if !Task.isCancelled {
+                    let cancelled = Task.isCancelled || error is CancellationError
+                    if cancelled {
+                        let partial = AITextSanitizer.clean(acc, streaming: false)
+                        await MainActor.run {
+                            if !partial.isEmpty {
+                                stepOutputs[step.id] = partial
+                                incompleteStepIDs.insert(step.id)
+                            }
+                        }
+                    } else {
                         await MainActor.run { errorMsg = "第 \(idx + 1) 步「\(step.name)」— \(AIErrorPresenter.format(error))" }
                     }
                     return
                 }
             }
             let lastOut = currentPayload
+            let stoppedOverall = Task.isCancelled
+            let freshConfig = cfg
+            let snapshot = AIUsageLedgerStore.snapshot()
+            var notes: [String: String] = [:]
+            var warnings: [String: String] = [:]
+            for step in pipeline.steps {
+                guard let summary = ledgerCollector.summary(forKey: step.id) else { continue }
+                notes[step.id] = summary.persistedLine
+                let serviceID = ledgerCollector.entries(forKey: step.id).last?.serviceID
+                if let warning = AIUsageBudget.warning(usage: snapshot, config: freshConfig, serviceID: serviceID) {
+                    warnings[step.id] = warning
+                }
+            }
+            let totalNote = ledgerCollector.combinedSummary()?.note(config: freshConfig, serviceID: ledgerCollector.entries.last?.serviceID)
             await MainActor.run {
+                stepUsageNotes = notes
+                stepUsageWarnings = warnings
+                pipelineUsageNote = totalNote
+                // 停止时：正在流式输出的那一步已在上面标记为不完整；即使恰好停在两步之间，也不把未跑完的流水线成品写入历史。
+                if stoppedOverall || !incompleteStepIDs.isEmpty { return }
                 if !lastOut.isEmpty {
                     AIRecentHistoryStore.record(title: "流水线 · \(pipeline.title)", output: lastOut, prompt: String(seed.prefix(60)))
                 }
