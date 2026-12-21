@@ -132,30 +132,60 @@ enum AssistantTaskPlanner {
     static let maxGoalCharacters = 1_000
     static let maxContextCharacters = 3_000
 
+    private static let codeWordRegex = try? NSRegularExpression(
+        pattern: #"\b(code|coding|programming|debug|debugging|traceback|exception)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let codeFenceRegex = try? NSRegularExpression(
+        pattern: #"```(?:swift|python|javascript|typescript|js|ts|java|kotlin|rust|go|c|cpp|sql)?\s*\n"#,
+        options: [.caseInsensitive]
+    )
+    private static let codeSyntaxRegex = try? NSRegularExpression(
+        pattern: #"(?m)^\s*(?:(?:func|def|function)\s+\w+\s*\(|(?:import|from)\s+\w+|(?:let|const|var)\s+\w+\s*=|select\s+.+\s+from\s+)"#,
+        options: [.caseInsensitive]
+    )
+    private static let translateWordRegex = try? NSRegularExpression(
+        pattern: #"\b(translate|translation)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let rewriteWordRegex = try? NSRegularExpression(
+        pattern: #"\b(rewrite|rephrase|polish|proofread)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let organizeWordRegex = try? NSRegularExpression(
+        pattern: #"\b(organize|organise|summarize|summarise|summary|outline)\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let analyzeWordRegex = try? NSRegularExpression(
+        pattern: #"\b(analyze|analyse|analysis|compare|evaluate|tradeoffs?)\b"#,
+        options: [.caseInsensitive]
+    )
+
     /// 固定优先级：代码 > 翻译 > 改写 > 整理 > 分析 > 默认回复。
     /// 仅扫描前 12000 字符以限制本地推荐成本；makePlan 对超长输入报错，不截断。
     static func suggestIntent(for text: String) -> AssistantIntent {
         let sample = String(text.prefix(maxTextCharacters))
+        let range = NSRange(sample.startIndex..<sample.endIndex, in: sample)
         if contains(sample, any: ["代码", "编程", "调试", "报错", "堆栈", "算法"]) ||
-            matches(sample, #"\b(code|coding|programming|debug|debugging|traceback|exception)\b"#) ||
-            matches(sample, #"```(?:swift|python|javascript|typescript|js|ts|java|kotlin|rust|go|c|cpp|sql)?\s*\n"#) ||
-            matches(sample, #"(?m)^\s*(?:(?:func|def|function)\s+\w+\s*\(|(?:import|from)\s+\w+|(?:let|const|var)\s+\w+\s*=|select\s+.+\s+from\s+)"#) {
+            matches(sample, range: range, codeWordRegex) ||
+            matches(sample, range: range, codeFenceRegex) ||
+            matches(sample, range: range, codeSyntaxRegex) {
             return .code
         }
         if contains(sample, any: ["翻译", "译成", "译为", "中译英", "英译中"]) ||
-            matches(sample, #"\b(translate|translation)\b"#) {
+            matches(sample, range: range, translateWordRegex) {
             return .translate
         }
         if contains(sample, any: ["润色", "改写", "改得", "措辞", "重写"]) ||
-            matches(sample, #"\b(rewrite|rephrase|polish|proofread)\b"#) {
+            matches(sample, range: range, rewriteWordRegex) {
             return .rewrite
         }
         if contains(sample, any: ["整理", "总结", "归纳", "纪要", "待办", "列清单", "提炼"]) ||
-            matches(sample, #"\b(organize|organise|summarize|summarise|summary|outline)\b"#) {
+            matches(sample, range: range, organizeWordRegex) {
             return .organize
         }
         if contains(sample, any: ["分析", "比较", "利弊", "取舍", "评估", "原因"]) ||
-            matches(sample, #"\b(analyze|analyse|analysis|compare|evaluate|tradeoffs?)\b"#) {
+            matches(sample, range: range, analyzeWordRegex) {
             return .analyze
         }
         return .reply
@@ -240,8 +270,9 @@ enum AssistantTaskPlanner {
         words.contains { text.contains($0) }
     }
 
-    private static func matches(_ text: String, _ pattern: String) -> Bool {
-        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    private static func matches(_ text: String, range: NSRange, _ regex: NSRegularExpression?) -> Bool {
+        guard let regex else { return false }
+        return regex.firstMatch(in: text, options: [], range: range) != nil
     }
 
     private static func taskInstruction(for intent: AssistantIntent) -> String {

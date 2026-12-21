@@ -318,6 +318,18 @@ enum PersonalUnderstandingStore {
         return !containsCredential(text)
     }
 
+    private static let credentialRegexes: [NSRegularExpression] = [
+        #"(?i)(?:password|passwd|pwd|密码|口令|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret[_ -]?key)\s*[:=：]\s*\S+"#,
+        #"(?i)\bauthorization\s*[:=]\s*\S+"#,
+        #"(?i)\bbearer\s+[a-z0-9._~+/\-]{8,}"#,
+        #"\bsk-[A-Za-z0-9_-]{12,}"#,
+        #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#,
+        #"\bgh[pousr]_[A-Za-z0-9]{20,}\b"#,
+        #"\bgithub_pat_[A-Za-z0-9_]{20,}\b"#,
+        #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#,
+        #"(?i)https?://[^/\s:@]+:[^/\s@]+@"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     /// Recognizable credential forms are not a personal-memory field. This does not
     /// inspect configuration/keychain or pretend to classify arbitrary private facts.
     private static func containsCredential(_ text: String) -> Bool {
@@ -326,18 +338,8 @@ enum PersonalUnderstandingStore {
             return true
         }
         if upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY-----") { return true }
-        let patterns = [
-            #"(?i)(?:password|passwd|pwd|密码|口令|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret[_ -]?key)\s*[:=：]\s*\S+"#,
-            #"(?i)\bauthorization\s*[:=]\s*\S+"#,
-            #"(?i)\bbearer\s+[a-z0-9._~+/\-]{8,}"#,
-            #"\bsk-[A-Za-z0-9_-]{12,}"#,
-            #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#,
-            #"\bgh[pousr]_[A-Za-z0-9]{20,}\b"#,
-            #"\bgithub_pat_[A-Za-z0-9_]{20,}\b"#,
-            #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#,
-            #"(?i)https?://[^/\s:@]+:[^/\s@]+@"#
-        ]
-        return patterns.contains { text.range(of: $0, options: .regularExpression) != nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return credentialRegexes.contains { $0.firstMatch(in: text, options: [], range: range) != nil }
     }
 
     private static func write(_ profile: PersonalUnderstandingProfile, to url: URL) -> Bool {

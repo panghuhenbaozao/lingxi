@@ -662,20 +662,22 @@ final class TopToolbarView: UIView {
             composingScrollView.isHidden = true
         }
 
-        idleContainer.frame = bounds
-        idleScrollView.frame = bounds
         let pillH: CGFloat = 30
         let pillY = (bounds.height - pillH) / 2
 
-        let leftSize = leftClusterStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        leftClusterStack.frame = CGRect(x: 12, y: pillY, width: leftSize.width, height: pillH)
+        if !idleContainer.isHidden {
+            idleContainer.frame = bounds
+            idleScrollView.frame = bounds
+            let leftSize = leftClusterStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+            leftClusterStack.frame = CGRect(x: 12, y: pillY, width: leftSize.width, height: pillH)
 
-        let rightSize = rightClusterStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
-        let rightX = max(leftClusterStack.frame.maxX + 10, bounds.width - 12 - rightSize.width)
-        rightClusterStack.frame = CGRect(x: rightX, y: pillY, width: rightSize.width, height: pillH)
-        let idleContentW = max(bounds.width, rightClusterStack.frame.maxX + 12)
-        idleScrollView.contentSize = CGSize(width: idleContentW, height: bounds.height)
-        idleScrollView.isScrollEnabled = idleContentW > bounds.width + 1
+            let rightSize = rightClusterStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+            let rightX = max(leftClusterStack.frame.maxX + 10, bounds.width - 12 - rightSize.width)
+            rightClusterStack.frame = CGRect(x: rightX, y: pillY, width: rightSize.width, height: pillH)
+            let idleContentW = max(bounds.width, rightClusterStack.frame.maxX + 12)
+            idleScrollView.contentSize = CGSize(width: idleContentW, height: bounds.height)
+            idleScrollView.isScrollEnabled = idleContentW > bounds.width + 1
+        }
 
         if !selectionMagicScroll.isHidden {
             selectionMagicScroll.frame = bounds
@@ -735,12 +737,14 @@ final class TopToolbarView: UIView {
         bannerContainer.layer.cornerRadius = bannerH / 2
         bannerStack.frame = bannerContainer.bounds.insetBy(dx: 6, dy: 2)
 
-        wordActionContainer.frame = bounds
-        wordActionScrollView.frame = wordActionContainer.bounds
-        let wordBarH = max(28, bounds.height - 8)
-        let wordFitW = ceil(wordActionStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
-        wordActionStack.frame = CGRect(x: 10, y: (bounds.height - wordBarH) / 2, width: wordFitW, height: wordBarH)
-        wordActionScrollView.contentSize = CGSize(width: max(bounds.width, wordFitW + 20), height: bounds.height)
+        if !wordActionContainer.isHidden {
+            wordActionContainer.frame = bounds
+            wordActionScrollView.frame = wordActionContainer.bounds
+            let wordBarH = max(28, bounds.height - 8)
+            let wordFitW = ceil(wordActionStack.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width)
+            wordActionStack.frame = CGRect(x: 10, y: (bounds.height - wordBarH) / 2, width: wordFitW, height: wordBarH)
+            wordActionScrollView.contentSize = CGSize(width: max(bounds.width, wordFitW + 20), height: bounds.height)
+        }
 
         if !transientNoticeBar.isHidden {
             let noticeH: CGFloat = min(34, max(28, bounds.height - 10))
@@ -926,8 +930,13 @@ final class TopToolbarView: UIView {
         idleContainer.isHidden = hasComposingBar
         undoButton.isHidden = !showUndo || !undoConfiguredVisible
         let accessibleUndoTitle = undoTitle ?? "撤销"
-        undoButton.setTitle(" \(accessibleUndoTitle)", for: .normal)
-        undoButton.accessibilityLabel = accessibleUndoTitle
+        let desiredUndoTitle = " \(accessibleUndoTitle)"
+        if undoButton.title(for: .normal) != desiredUndoTitle {
+            undoButton.setTitle(desiredUndoTitle, for: .normal)
+        }
+        if undoButton.accessibilityLabel != accessibleUndoTitle {
+            undoButton.accessibilityLabel = accessibleUndoTitle
+        }
 
         if let cmd = activeInlineCommand {
             let prefixLabel = cmd.actionTitle.isEmpty ? "✨ 执行 AI" : cmd.actionTitle

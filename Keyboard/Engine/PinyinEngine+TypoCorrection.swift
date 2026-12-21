@@ -183,16 +183,17 @@ extension PinyinEngine {
         }
         // 4. 音节首字母邻键替换（mihao -> nihao）：仅在 <=3 音节时尝试，并严格校验原句得分，绝不劫持正常双词短语（如 tashuo/quna）！
         if bestSeg.count <= 3 {
-            var sylOffset = 0
-            for st in bestSeg.map(\.text) {
-                if let first = st.first, let reps = PinyinEngineTables.adjacentKeys[first], !reps.isEmpty {
+            for tok in bestSeg {
+                let startIdx = tok.end - tok.raw.count
+                guard startIdx >= 0, startIdx < chars.count else { continue }
+                let first = chars[startIdx]
+                if let reps = PinyinEngineTables.adjacentKeys[first], !reps.isEmpty {
                     for rep in reps {
                         var sub = chars
-                        sub[sylOffset] = rep
+                        sub[startIdx] = rep
                         add(String(sub), kind: .adjacentInitial)
                     }
                 }
-                sylOffset += st.count
             }
         }
 

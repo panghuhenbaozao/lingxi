@@ -16,4 +16,8 @@ struct CandidateBarLayoutCache {
         lastKey = key
         return true
     }
+
+    mutating func invalidate() {
+        lastKey = nil
+    }
 }

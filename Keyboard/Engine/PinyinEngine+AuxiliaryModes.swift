@@ -97,6 +97,7 @@ extension PinyinEngine {
            let nextScalar = UnicodeScalar(lastScalar.value + 1) {
             let upper = String(lower.dropLast()) + String(nextScalar)
             sqlite3_reset(prefixStmt)
+            defer { sqlite3_reset(prefixStmt) }
             sqlite3_clear_bindings(prefixStmt)
             lower.withCString { sqlite3_bind_text(prefixStmt, 1, $0, -1, Self.sqliteTransient) }
             upper.withCString { sqlite3_bind_text(prefixStmt, 2, $0, -1, Self.sqliteTransient) }
@@ -137,6 +138,7 @@ extension PinyinEngine {
         defer { engineLock.unlock() }
         guard !word.isEmpty, let stmt = wubiReverseStmt else { return "" }
         sqlite3_reset(stmt)
+        defer { sqlite3_reset(stmt) }
         sqlite3_clear_bindings(stmt)
         word.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
         var codes: [String] = []
@@ -223,6 +225,7 @@ extension PinyinEngine {
            let nextScalar = UnicodeScalar(lastScalar.value + 1) {
             let upper = String(body.dropLast()) + String(nextScalar)
             sqlite3_reset(prefStmt)
+            defer { sqlite3_reset(prefStmt) }
             sqlite3_clear_bindings(prefStmt)
             body.withCString { sqlite3_bind_text(prefStmt, 1, $0, -1, Self.sqliteTransient) }
             upper.withCString { sqlite3_bind_text(prefStmt, 2, $0, -1, Self.sqliteTransient) }
@@ -241,6 +244,7 @@ extension PinyinEngine {
            let nextScalar = UnicodeScalar(lastScalar.value + 1) {
             let upper = String(strokeQuery.dropLast()) + String(nextScalar)
             sqlite3_reset(sPref)
+            defer { sqlite3_reset(sPref) }
             sqlite3_clear_bindings(sPref)
             strokeQuery.withCString { sqlite3_bind_text(sPref, 1, $0, -1, Self.sqliteTransient) }
             upper.withCString { sqlite3_bind_text(sPref, 2, $0, -1, Self.sqliteTransient) }

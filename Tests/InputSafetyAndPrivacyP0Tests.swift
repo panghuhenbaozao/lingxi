@@ -97,4 +97,19 @@ final class InputSafetyAndPrivacyP0Tests: PrivacyIsolatedTestCase {
         ))
         XCTAssertFalse(wroteNote, "无痕模式下 upsertVaultNote 应返回 false")
     }
+
+    func testGeoLocationContextPOIIndexCacheUpdatesOnMutation() {
+        var ctx = GeoLocationContext()
+        ctx.pois = [
+            GeoPOIEntry(word: "国贸", pinyin: "guo'mao", abbr: "gm", t9Abbr: "46", category: "商圈", boostScore: 3.0),
+            GeoPOIEntry(word: "三里屯", pinyin: "san'li'tun", abbr: "slt", t9Abbr: "758", category: "商圈", boostScore: 2.5),
+            GeoPOIEntry(word: "望京", pinyin: "wang'jing", abbr: "wj", t9Abbr: "95", category: "商圈", boostScore: 2.0)
+        ]
+        XCTAssertEqual(ctx.matchCandidates(rawInput: "sanlitun", isT9: false).first?.word, "三里屯")
+
+        // 修改中间 POI（首尾及总数不变），缓存必须精确失效并命中新词
+        ctx.pois[1] = GeoPOIEntry(word: "中关村", pinyin: "zhong'guan'cun", abbr: "zgc", t9Abbr: "942", category: "商圈", boostScore: 2.8)
+        XCTAssertTrue(ctx.matchCandidates(rawInput: "sanlitun", isT9: false).isEmpty)
+        XCTAssertEqual(ctx.matchCandidates(rawInput: "zhongguancun", isT9: false).first?.word, "中关村")
+    }
 }

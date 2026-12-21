@@ -46,11 +46,30 @@ struct GeoLocationContext: Codable, Equatable {
     var updatedAt: Date? = nil
     var sourceMode: String = "gps" // "gps" | "citySearch"
 
+    private struct IndexedPOI {
+        let entry: GeoPOIEntry
+        let flatPinyin: String
+        let fullT9: String
+    }
+
+    private struct IndexedPOICache {
+        let updatedAt: Date?
+        let pois: [GeoPOIEntry]
+        let items: [IndexedPOI]
+    }
+
     private static let fileName = "lingxi_geo_context.json"
     private static let cacheLock = NSLock()
     private static var cached: GeoLocationContext?
     private static var cachedMTime: Date?
     private static var lastStatCheckTime: CFAbsoluteTime = 0
+    private static var cachedIndexedPOIs: IndexedPOICache?
+    private static let zhDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "yyyy年M月d日 EEEE"
+        return fmt
+    }()
 
     init() {}
 
@@ -146,6 +165,7 @@ struct GeoLocationContext: Codable, Equatable {
         cached = nil
         cachedMTime = nil
         lastStatCheckTime = 0
+        cachedIndexedPOIs = nil
         cacheLock.unlock()
     }
 
@@ -155,7 +175,30 @@ struct GeoLocationContext: Codable, Equatable {
         cached = GeoLocationContext()
         cachedMTime = nil
         lastStatCheckTime = 0
+        cachedIndexedPOIs = nil
         cacheLock.unlock()
+    }
+
+    private func resolvedIndexedPOIs() -> [IndexedPOI] {
+        Self.cacheLock.lock()
+        if let hit = Self.cachedIndexedPOIs, hit.updatedAt == updatedAt, hit.pois == pois {
+            Self.cacheLock.unlock()
+            return hit.items
+        }
+        Self.cacheLock.unlock()
+
+        let built = pois.map { entry -> IndexedPOI in
+            let flatPy = entry.pinyin.replacingOccurrences(of: "'", with: "")
+            return IndexedPOI(
+                entry: entry,
+                flatPinyin: flatPy,
+                fullT9: GeoPinyinConverter.toT9(flatPy)
+            )
+        }
+        Self.cacheLock.lock()
+        Self.cachedIndexedPOIs = IndexedPOICache(updatedAt: updatedAt, pois: pois, items: built)
+        Self.cacheLock.unlock()
+        return built
     }
 
     /// 在键盘打字热路径中，精准匹配当前城市/区县/街道与周边 POI：
@@ -165,26 +208,26 @@ struct GeoLocationContext: Codable, Equatable {
         guard !pois.isEmpty else { return [] }
         let clean = rawInput.lowercased().replacingOccurrences(of: "'", with: "")
         guard clean.count >= 2 else { return [] }
+        if isT9 && clean.count < 4 { return [] }
 
+        let indexed = resolvedIndexedPOIs()
         var exactHits: [GeoPOIEntry] = []
         var prefixHits: [GeoPOIEntry] = []
         var seen = Set<String>()
 
-        for entry in pois {
+        for item in indexed {
+            let entry = item.entry
             guard !seen.contains(entry.word) else { continue }
             if isT9 {
-                guard clean.count >= 4 else { continue }
-                let fullT9 = GeoPinyinConverter.toT9(entry.pinyin.replacingOccurrences(of: "'", with: ""))
-                if fullT9 == clean || entry.t9Abbr == clean {
+                if item.fullT9 == clean || entry.t9Abbr == clean {
                     exactHits.append(entry)
                     seen.insert(entry.word)
                 }
             } else {
-                let flatPy = entry.pinyin.replacingOccurrences(of: "'", with: "")
-                if flatPy == clean || (clean.count >= 2 && entry.abbr == clean) {
+                if item.flatPinyin == clean || (clean.count >= 2 && entry.abbr == clean) {
                     exactHits.append(entry)
                     seen.insert(entry.word)
-                } else if clean.count >= 5 && flatPy.hasPrefix(clean) {
+                } else if clean.count >= 5 && item.flatPinyin.hasPrefix(clean) {
                     prefixHits.append(entry)
                     seen.insert(entry.word)
                 }
@@ -201,10 +244,9 @@ struct GeoLocationContext: Codable, Equatable {
     func aiTimeLocationPromptSuffix(now: Date = Date()) -> String {
         guard isPopulated else { return "" }
         let cal = Calendar(identifier: .gregorian)
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
-        fmt.dateFormat = "yyyy年M月d日 EEEE"
-        let dateStr = fmt.string(from: now)
+        Self.cacheLock.lock()
+        let dateStr = Self.zhDateFormatter.string(from: now)
+        Self.cacheLock.unlock()
         let hour = cal.component(.hour, from: now)
         let period: String
         switch hour {

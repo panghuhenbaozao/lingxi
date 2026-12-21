@@ -12,6 +12,7 @@ extension PinyinEngine {
             return nil
         }
         sqlite3_reset(stmt)
+        defer { sqlite3_reset(stmt) }
         sqlite3_clear_bindings(stmt)
         lower.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
         if sqlite3_step(stmt) == SQLITE_ROW, let ptr = sqlite3_column_text(stmt, 0) {
@@ -54,6 +55,7 @@ extension PinyinEngine {
         // 2. 标准词典前缀补全
         let upperBound = String(lower.dropLast()) + String(nextScalar)
         sqlite3_reset(stmt)
+        defer { sqlite3_reset(stmt) }
         sqlite3_clear_bindings(stmt)
         lower.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
         upperBound.withCString { sqlite3_bind_text(stmt, 2, $0, -1, Self.sqliteTransient) }
@@ -98,6 +100,7 @@ extension PinyinEngine {
             }
 
             var tried = Set<String>()
+            defer { sqlite3_reset(exactStmt) }
             for probe in probes where tried.insert(probe).inserted {
                 sqlite3_reset(exactStmt)
                 sqlite3_clear_bindings(exactStmt)
@@ -191,6 +194,7 @@ extension PinyinEngine {
         }
         let hanChars = trailingHanCharacters(from: context, maxLength: 4)
         guard !hanChars.isEmpty else { return 0.0 }
+        defer { sqlite3_reset(stmt) }
         for len in stride(from: min(2, hanChars.count), through: 1, by: -1) {
             let combined = String(hanChars[(hanChars.count - len)..<hanChars.count]) + word
             sqlite3_reset(stmt)
@@ -224,6 +228,7 @@ extension PinyinEngine {
         }
         guard let stmt = sysBigramStmt else { return [] }
         sqlite3_reset(stmt)
+        defer { sqlite3_reset(stmt) }
         sqlite3_clear_bindings(stmt)
         prevWord.withCString { sqlite3_bind_text(stmt, 1, $0, -1, Self.sqliteTransient) }
 

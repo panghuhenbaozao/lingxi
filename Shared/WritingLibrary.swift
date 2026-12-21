@@ -65,10 +65,15 @@ struct TranslationTerm: Codable, Identifiable, Equatable {
         return Array(eligible.filter { term in
             let source = term.source.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !source.isEmpty else { return false }
-            let escaped = NSRegularExpression.escapedPattern(for: source)
+            // 先用 O(n) 忽略大小写子串快速过滤，非 ASCII 术语直接命中（零正则编译）；
+            // ASCII 词项命中子串后再校验词边界，避免短词误命中长词内部。
+            guard text.range(of: source, options: .caseInsensitive) != nil else { return false }
             let asciiWord = source.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
-            let pattern = asciiWord ? "(?<![A-Za-z0-9_])" + escaped + "(?![A-Za-z0-9_])" : escaped
-            guard text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil else { return false }
+            if asciiWord {
+                let escaped = NSRegularExpression.escapedPattern(for: source)
+                let pattern = "(?<![A-Za-z0-9_])" + escaped + "(?![A-Za-z0-9_])"
+                guard text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil else { return false }
+            }
             return seen.insert(source.lowercased()).inserted
         }.prefix(40))
     }

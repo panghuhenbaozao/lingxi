@@ -13,11 +13,11 @@ public enum AuthHardening {
     /// 待完成通行密钥登录的最长保留时间（秒）
     public static let pendingPasskeyTTL: TimeInterval = 600
 
-    private static let statePattern = "^[A-Za-z0-9_-]{32,64}$"
-    private static let authCodePattern = "^[A-Za-z0-9_-]{43}$"
-    private static let codeVerifierPattern = "^[A-Za-z0-9._~-]{43,128}$"
-    private static let deviceIDPattern = "^[A-Za-z0-9._-]{1,64}$"
-    private static let hardwareIDPattern = "^[0-9a-f]{32}$"
+    private static let stateRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9_-]{32,64}$")
+    private static let authCodeRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9_-]{43}$")
+    private static let codeVerifierRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9._~-]{43,128}$")
+    private static let deviceIDRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9._-]{1,64}$")
+    private static let hardwareIDRegex = try? NSRegularExpression(pattern: "^[0-9a-f]{32}$")
 
     // MARK: 随机数与 PKCE
 
@@ -57,31 +57,31 @@ public enum AuthHardening {
 
     // MARK: 格式校验（与后端正则逐字节一致）
 
-    private static func matchesFull(_ text: String, pattern: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+    private static func matchesFull(_ text: String, regex: NSRegularExpression?) -> Bool {
+        guard let regex else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         let matches = regex.matches(in: text, options: [], range: range)
         return matches.count == 1 && matches[0].range == range
     }
 
     public static func isValidState(_ state: String) -> Bool {
-        matchesFull(state, pattern: statePattern)
+        matchesFull(state, regex: stateRegex)
     }
 
     public static func isValidAuthCode(_ code: String) -> Bool {
-        matchesFull(code, pattern: authCodePattern)
+        matchesFull(code, regex: authCodeRegex)
     }
 
     public static func isValidCodeVerifier(_ verifier: String) -> Bool {
-        matchesFull(verifier, pattern: codeVerifierPattern)
+        matchesFull(verifier, regex: codeVerifierRegex)
     }
 
     public static func isValidDeviceID(_ deviceID: String) -> Bool {
-        matchesFull(deviceID, pattern: deviceIDPattern)
+        matchesFull(deviceID, regex: deviceIDRegex)
     }
 
     public static func isValidHardwareID(_ hardwareID: String) -> Bool {
-        matchesFull(hardwareID, pattern: hardwareIDPattern)
+        matchesFull(hardwareID, regex: hardwareIDRegex)
     }
 
     // MARK: 待完成通行密钥登录状态

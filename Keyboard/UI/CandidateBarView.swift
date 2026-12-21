@@ -208,9 +208,11 @@ final class CandidateBarView: UIView {
         expandButton.tintColor = theme.keyHintText
         dismissSuggestionsButton.tintColor = theme.keyHintText
         dismissKeyboardButton.tintColor = theme.keyHintText
-        // 主题变化后强制所有按钮重新应用配色
+        // 主题变化后强制所有按钮重新应用配色并重新测量布局宽度
         for i in buttonAppliedKeys.indices { buttonAppliedKeys[i] = "" }
+        layoutCache.invalidate()
         reloadButtons()
+        setNeedsLayout()
     }
 
     /// 实际生效字号：候选条可用高度容纳不下设置字号时自动收敛（下限 12）
@@ -238,7 +240,8 @@ final class CandidateBarView: UIView {
         candidateGeneration: UInt64 = 0
     ) {
         // 防闪烁：refreshUI 在打字链路中高频触发，候选与状态均未变化时整体跳过。
-        let signature = "\(isIdlePredictionMode)|" + newList.map { "\($0.word)\u{1}\($0.codeHint)\u{1}\($0.source)" }.joined(separator: "\u{2}")
+        // 横向候选栏最多渲染前 64 项，仅对可见窗口与展开阈值签名，避免 400+ 候选逐键全量拼接。
+        let signature = "\(isIdlePredictionMode)|\(newList.count > 4)|" + newList.prefix(64).map { "\($0.word)\u{1}\($0.codeHint)\u{1}\($0.source)" }.joined(separator: "\u{2}")
         let sameGeneration = lastCandidateGeneration == candidateGeneration && lastExpanded == expanded
         if signature == lastSignature && expanded == lastExpanded && sameGeneration {
             return

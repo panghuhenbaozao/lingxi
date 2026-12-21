@@ -29,7 +29,41 @@ final class QuickSettingsSheetView: UIView {
     private static let packScrollTag = 102
     private static let skinScrollTag = 103
     private static let handednessHintTag = 104
+    private struct DiagnosticsSnapshot {
+        let touchSamples: Int
+        let habitSessions: Int
+        let habitChars: Int
+        let isObservingGeometry: Bool
+        let recentDecisions: [AutopilotDecisionRecord]
+        let dbPausedGeometryKeys: Set<String>
+        let statsSummary: TypingStatsSummary
+
+        static func load() -> DiagnosticsSnapshot {
+            let touchSamples = TouchOffsetCalibrator.shared.currentProfile().perKey.values
+                .filter { $0.count >= 8 }.reduce(0) { $0 + $1.count }
+            let habit = TypingHabitTracker.shared.currentProfile()
+            let db = AICognitiveMemoryDB.shared
+            let isObserving = AIAutopilotController.geometryKeys.contains {
+                !(db.getMeta("geometry_trial_\($0)") ?? "").isEmpty
+            }
+            let recentDecisions = db.fetchDecisions(limit: 40)
+            let dbPaused = Set(AIAutopilotController.geometryKeys.filter {
+                db.getMeta("autopilot_paused_\($0)") == "1"
+            })
+            return DiagnosticsSnapshot(
+                touchSamples: touchSamples,
+                habitSessions: habit.totalSessions,
+                habitChars: habit.totalChars,
+                isObservingGeometry: isObserving,
+                recentDecisions: recentDecisions,
+                dbPausedGeometryKeys: dbPaused,
+                statsSummary: TypingStatsStore.shared.summary()
+            )
+        }
+    }
+
     private var lastLaidOutWidth: CGFloat = 0
+    private var cachedDiagnostics: DiagnosticsSnapshot?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -96,6 +130,7 @@ final class QuickSettingsSheetView: UIView {
         self.customization = customization
         self.isSystemDark = isSystemDark
         self.hasFullAccess = hasFullAccess
+        self.cachedDiagnostics = DiagnosticsSnapshot.load()
         backgroundColor = theme.canvasTop.withAlphaComponent(0.97)
         rebuild()
     }
@@ -186,15 +221,15 @@ final class QuickSettingsSheetView: UIView {
             self?.commitSettingsChange { $0.aiAutopilotMode = AIAutopilotMode.allCases[idx] }
         })
 
+        let diagnostics = cachedDiagnostics ?? {
+            let loaded = DiagnosticsSnapshot.load()
+            cachedDiagnostics = loaded
+            return loaded
+        }()
+
         let sizingInfo = UILabel()
-        let touchSamples = TouchOffsetCalibrator.shared.currentProfile().perKey.values
-            .filter { $0.count >= 8 }.reduce(0) { $0 + $1.count }
-        let habit = TypingHabitTracker.shared.currentProfile()
-        let isObserving = AIAutopilotController.geometryKeys.contains {
-            !(AICognitiveMemoryDB.shared.getMeta("geometry_trial_\($0)") ?? "").isEmpty
-        }
-        sizingInfo.text = "按键区 \(Int(settings.keyboardBodyHeight)) pt / 间距 \(Int((settings.keySpacingScale * 100).rounded()))%\n学习记录 \(habit.totalSessions) 段 / \(habit.totalChars) 字 · 有效触点 \(touchSamples) 次"
-            + (isObserving ? " · 试调观察中" : "")
+        sizingInfo.text = "按键区 \(Int(settings.keyboardBodyHeight)) pt / 间距 \(Int((settings.keySpacingScale * 100).rounded()))%\n学习记录 \(diagnostics.habitSessions) 段 / \(diagnostics.habitChars) 字 · 有效触点 \(diagnostics.touchSamples) 次"
+            + (diagnostics.isObservingGeometry ? " · 试调观察中" : "")
         sizingInfo.font = .systemFont(ofSize: 12)
         sizingInfo.textColor = theme.keyHintText
         sizingInfo.numberOfLines = 0
@@ -214,13 +249,16 @@ final class QuickSettingsSheetView: UIView {
                 }
                 guard updated.save() else { self.showBridgeStatus("尺寸未保存，请重试", isError: true); return }
                 self.settings = updated
-                self.onSettingsChanged?(updated)
-                self.rebuild()
+                if let onSettingsChanged = self.onSettingsChanged {
+                    onSettingsChanged(updated)
+                } else {
+                    self.rebuild()
+                }
             }
             button.isEnabled = !settings.elderCareModeEnabled
             sizingRow.addArrangedSubview(button)
         }
-        let lastSizingDecision = AICognitiveMemoryDB.shared.fetchDecisions(limit: 40).first {
+        let lastSizingDecision = diagnostics.recentDecisions.first {
             !$0.reverted && AIAutopilotController.geometryKeys.contains($0.settingKey)
                 && AIAutopilotController.readSettingValue($0.settingKey, from: settings) == $0.newValue
         }
@@ -231,14 +269,18 @@ final class QuickSettingsSheetView: UIView {
                   updated.save() else { self.showBridgeStatus("当前尺寸已变化，未覆盖", isError: true); return }
             self.settings = updated
             AICognitiveMemoryDB.shared.markDecisionReverted(id: record.id)
-            self.onSettingsChanged?(updated)
-            self.rebuild()
+            self.cachedDiagnostics = nil
+            if let onSettingsChanged = self.onSettingsChanged {
+                onSettingsChanged(updated)
+            } else {
+                self.rebuild()
+            }
         }
         undoSizing.isEnabled = lastSizingDecision != nil && !settings.elderCareModeEnabled
         sizingRow.addArrangedSubview(undoSizing)
         stackView.addArrangedSubview(sizingRow)
         if AIAutopilotController.geometryKeys.contains(where: {
-            settings.aiAutopilotPausedKeys.contains($0) || AICognitiveMemoryDB.shared.getMeta("autopilot_paused_\($0)") == "1"
+            settings.aiAutopilotPausedKeys.contains($0) || diagnostics.dbPausedGeometryKeys.contains($0)
         }) {
             stackView.addArrangedSubview(makeToggleChip("尺寸已手动接管 · 允许 AI 再次调整", on: false, theme: theme) { [weak self] in
                 guard let self else { return }
@@ -249,8 +291,12 @@ final class QuickSettingsSheetView: UIView {
                     AICognitiveMemoryDB.shared.setMeta("autopilot_paused_\(key)", value: "0")
                 }
                 self.settings = updated
-                self.onSettingsChanged?(updated)
-                self.rebuild()
+                self.cachedDiagnostics = nil
+                if let onSettingsChanged = self.onSettingsChanged {
+                    onSettingsChanged(updated)
+                } else {
+                    self.rebuild()
+                }
             })
         }
 
@@ -291,6 +337,10 @@ final class QuickSettingsSheetView: UIView {
             pasteBtn.accessibilityLabel = "粘贴并接收 App 配置"
             pasteBtn.actionHandler = { [weak self] in
                 guard let self else { return }
+                guard self.hasFullAccess else {
+                    self.showBridgeStatus("请先在系统设置中开启「允许完全访问」，再粘贴配置口令", isError: true)
+                    return
+                }
                 if let text = UIPasteboard.general.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     self.onImportConfiguration?(text)
                 } else {
@@ -736,7 +786,7 @@ final class QuickSettingsSheetView: UIView {
 
     /// 「今天 X 字 · 本周 Y 字 · 连续 Z 天」：隔离沙盒下点按带回 App，共享目录下打开统计页。
     private func makeStatisticsRow(theme: ResolvedTheme) -> UIView {
-        let summary = TypingStatsStore.shared.summary()
+        let summary = cachedDiagnostics?.statsSummary ?? TypingStatsStore.shared.summary()
         let canReturn = AppGroup.isAvailable || hasFullAccess
         let canTap = !settings.typingStatsEnabled || canReturn
         let button = ActionClosureButton(type: .system)

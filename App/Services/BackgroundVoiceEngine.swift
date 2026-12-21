@@ -73,6 +73,7 @@ final class BackgroundVoiceEngine: ObservableObject {
     private var commandObserver: AppGroupNotifications.Observer?
     private var listener: NWListener?
     private let listenerQueue = DispatchQueue(label: "com.lingxi.voice.loopback", qos: .userInteractive)
+    private let stateWriteQueue = DispatchQueue(label: "com.lingxi.voice.stateWrite", qos: .utility)
 
     private var activeMode: VoiceTranslateMode = .zhToEn
     private var lastTranslatedSnapshot: String = ""
@@ -696,7 +697,10 @@ final class BackgroundVoiceEngine: ObservableObject {
         }
         lastStateBroadcastTime = now
         liveState.updatedAt = Date().timeIntervalSince1970
-        VoiceIPCBridge.writeStateToShared(liveState)
+        let snapshot = liveState
+        stateWriteQueue.async {
+            VoiceIPCBridge.writeStateToShared(snapshot)
+        }
     }
 
     private nonisolated static func computeLevel(_ buffer: AVAudioPCMBuffer) -> Double {
