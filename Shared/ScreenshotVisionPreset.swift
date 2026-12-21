@@ -56,17 +56,18 @@ enum ScreenshotVisionPreset: String, CaseIterable, Identifiable {
 
 #if canImport(UIKit)
 enum ScreenshotImageHelper {
-    /// 将截屏等比缩放到 768px 轻量高清晰度并压缩为 JPEG（~60-110KB），
+    /// 将截屏等比缩放到 768px（按真实像素而非逻辑点）并压缩为 JPEG（~60-110KB），
     /// 在键盘扩展 50MB 严格内存红线下彻底杜绝 Jetsam 闪退与大图卡顿。
     static func prepareJPEGData(from image: UIImage, maxDimension: CGFloat = 768, quality: CGFloat = 0.68) -> Data? {
         autoreleasepool {
-            let size = image.size
-            guard size.width > 1, size.height > 1 else { return nil }
-            let longest = max(size.width, size.height)
+            let pxW = image.size.width * image.scale
+            let pxH = image.size.height * image.scale
+            guard pxW > 1, pxH > 1 else { return nil }
+            let longest = max(pxW, pxH)
             let targetImage: UIImage
-            if longest > maxDimension {
-                let scale = maxDimension / longest
-                let newSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+            if longest > maxDimension || image.scale > 1.0 {
+                let scale = longest > maxDimension ? (maxDimension / longest) : 1.0
+                let newSize = CGSize(width: max(1, floor(pxW * scale)), height: max(1, floor(pxH * scale)))
                 let format = UIGraphicsImageRendererFormat.default()
                 format.scale = 1.0
                 let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
@@ -77,6 +78,42 @@ enum ScreenshotImageHelper {
                 targetImage = image
             }
             return targetImage.jpegData(compressionQuality: quality)
+        }
+    }
+
+    /// 在主线程安全拷贝剪贴板原始编码字节（PNG/JPEG），避免在主线程解码 14MB+ 全尺寸 RGBA 位图；
+    /// 若剪贴板仅提供其他图片类型（如 HEIC/TIFF），再兜底读取 UIImage。
+    static func readPasteboardImageInputOnMain() -> (rawData: Data?, fallbackImage: UIImage?) {
+        let pb = UIPasteboard.general
+        guard pb.hasImages else { return (nil, nil) }
+        if let png = pb.data(forPasteboardType: "public.png"), !png.isEmpty {
+            return (png, nil)
+        }
+        if let jpg = pb.data(forPasteboardType: "public.jpeg"), !jpg.isEmpty {
+            return (jpg, nil)
+        }
+        return (nil, pb.image)
+    }
+
+    /// 在后台线程用 ImageIO 直接降采样并压缩为低内存截屏与 JPEG，杜绝 Jetsam 峰值。
+    static func prepareLowMemoryScreenshot(
+        rawData: Data?,
+        fallbackImage: UIImage?,
+        maxDimension: CGFloat = 768,
+        quality: CGFloat = 0.68
+    ) -> (image: UIImage, jpegData: Data)? {
+        autoreleasepool {
+            if let rawData,
+               let downsampled = ImageDownsampler.downsample(data: rawData, maxPixelSize: maxDimension),
+               let jpeg = downsampled.jpegData(compressionQuality: quality) {
+                return (downsampled, jpeg)
+            }
+            guard let fallbackImage,
+                  let jpeg = prepareJPEGData(from: fallbackImage, maxDimension: maxDimension, quality: quality),
+                  let downsampled = ImageDownsampler.downsample(data: jpeg, maxPixelSize: maxDimension) else {
+                return nil
+            }
+            return (downsampled, jpeg)
         }
     }
 }

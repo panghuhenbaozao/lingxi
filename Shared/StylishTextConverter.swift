@@ -500,7 +500,7 @@ enum VModeToolEngine {
         let finalStr = formatNum(finalPrice, decimals: 2)
         let savedStr = formatNum(saved, decimals: 2)
         return [
-            "\(discLabel)折后 ¥\(finalStr)（立省 ¥\(savedStr)）",
+            "\(discLabel)后 ¥\(finalStr)（立省 ¥\(savedStr)）",
             "¥\(finalStr)",
             finalStr,
         ]
@@ -554,7 +554,11 @@ enum VModeToolEngine {
         } else {
             let r = (annualPct / 100.0) / 12.0
             let factor = pow(1.0 + r, Double(months))
-            monthly = principal * r * factor / (factor - 1.0)
+            if factor.isFinite && factor > 1.0 {
+                monthly = principal * r * factor / (factor - 1.0)
+            } else {
+                monthly = principal / Double(months)
+            }
         }
         let totalPaid = monthly * Double(months)
         let totalInterestWan = max(0, (totalPaid - principal) / 10_000.0)
@@ -603,11 +607,8 @@ enum VModeToolEngine {
         let fullPool = upper + lower + digits + symbols
 
         func randomIndex(_ bound: Int) -> Int {
-            var byte: UInt8 = 0
-            let status = SecRandomCopyBytes(kSecRandomDefault, 1, &byte)
-            if status == errSecSuccess {
-                return Int(byte) % bound
-            }
+            // SystemRandomNumberGenerator 在 Apple 平台上由系统 CSPRNG 驱动且内部无模偏差。
+            guard bound > 1 else { return 0 }
             return Int.random(in: 0..<bound)
         }
 
@@ -728,7 +729,8 @@ enum VModeToolEngine {
         guard let split = splitLeadingNumberAndAlpha(body),
               knownUnitSuffixes.contains(split.alpha),
               let val = Double(split.numberStr),
-              val.isFinite else {
+              val.isFinite,
+              abs(val) <= 1e12 else {
             return nil
         }
         // 非温度单位不允许负数，避免与算式混淆
@@ -739,8 +741,11 @@ enum VModeToolEngine {
     }
 
     private static func formatNum(_ v: Double, decimals: Int = 2) -> String {
+        guard v.isFinite else { return "0" }
         let factor = pow(10.0, Double(decimals))
-        let rounded = (v * factor).rounded() / factor
+        let scaled = v * factor
+        guard scaled.isFinite else { return String(format: "%.2g", v) }
+        let rounded = scaled.rounded() / factor
         let fmt = String(format: "%.\(decimals)f", rounded)
         if fmt.contains(".") {
             var s = fmt
@@ -1008,18 +1013,48 @@ enum ChineseScriptConverter {
         return out
     }
 
+    private static let cacheLock = NSLock()
+    private static var tradCache: [String: String] = [:]
+    private static let maxCacheEntries = 2048
+
+    static func clearCache() {
+        cacheLock.lock()
+        tradCache.removeAll(keepingCapacity: false)
+        cacheLock.unlock()
+    }
+
     static func toTraditional(_ text: String, variant: TraditionalChineseVariant = .taiwanPhrase) -> String {
+        guard !text.isEmpty else { return text }
+        let shouldCache = text.count <= 32
+        let cacheKey = shouldCache ? "\(variant.rawValue)|\(text)" : ""
+        if shouldCache {
+            cacheLock.lock()
+            if let hit = tradCache[cacheKey] {
+                cacheLock.unlock()
+                return hit
+            }
+            cacheLock.unlock()
+        }
         let dict: [String: String]
         switch variant {
         case .standard: dict = mergedStandardDict
         case .taiwanPhrase: dict = mergedTaiwanDict
         case .hongKong: dict = mergedHongKongDict
         }
-        return maxForwardReplace(text, dict: dict, maxKeyLen: 4) { segment in
+        let converted = maxForwardReplace(text, dict: dict, maxKeyLen: 4) { segment in
             let mutable = NSMutableString(string: segment)
             CFStringTransform(mutable, nil, "Traditional-Simplified" as CFString, true)
             return mutable as String
         }
+        if shouldCache {
+            cacheLock.lock()
+            if tradCache.count >= maxCacheEntries {
+                tradCache.removeAll(keepingCapacity: true)
+            }
+            tradCache[cacheKey] = converted
+            cacheLock.unlock()
+        }
+        return converted
     }
 
     static func toSimplified(_ text: String, normalizeRegionalTerms: Bool = true) -> String {
@@ -1264,14 +1299,22 @@ enum SmartPunctuation {
         ch.unicodeScalars.contains { (0x3400...0x9FFF).contains($0.value) || (0x20000...0x323AF).contains($0.value) }
     }
 
+    private static let technicalTokenRegex = try? NSRegularExpression(
+        pattern: #"^[A-Za-z0-9_-]+\.[A-Za-z][A-Za-z0-9_.:/?=&%-]*$"#
+    )
+
     private static func isTechnicalContext(_ before: String?) -> Bool {
         guard let before else { return false }
         let token = String(before.suffix(240)).split(whereSeparator: {
             $0.isWhitespace || isHan($0) || "，。！？；：、（）【】《》\"“”".contains($0)
         }).last.map(String.init) ?? ""
-        return token.contains("://") || token.hasPrefix("www.") || token.contains("@")
-            || token.hasPrefix("/") || token.contains("\\")
-            || token.range(of: #"^[A-Za-z0-9_-]+\.[A-Za-z][A-Za-z0-9_.:/?=&%-]*$"#, options: .regularExpression) != nil
+        if token.contains("://") || token.hasPrefix("www.") || token.contains("@")
+            || token.hasPrefix("/") || token.contains("\\") {
+            return true
+        }
+        guard let regex = technicalTokenRegex, !token.isEmpty else { return false }
+        let nsRange = NSRange(token.startIndex..<token.endIndex, in: token)
+        return regex.firstMatch(in: token, range: nsRange) != nil
     }
 }
 

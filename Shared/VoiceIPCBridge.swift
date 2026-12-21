@@ -266,16 +266,21 @@ enum VoiceIPCBridge {
             guard let parsedLen = Int(clRaw), parsedLen >= 0 else {
                 return .malformed
             }
+            if parsedLen > maxLoopbackRequestBytes {
+                return .payloadTooLarge
+            }
             contentLength = parsedLen
         }
-        let totalNeeded = headerRange.upperBound + contentLength
-        if totalNeeded > maxLoopbackRequestBytes {
+        let headerByteCount = headerRange.upperBound - buffer.startIndex
+        if headerByteCount + contentLength > maxLoopbackRequestBytes {
             return .payloadTooLarge
         }
+        let totalNeeded = headerByteCount + contentLength
         if buffer.count < totalNeeded {
             return .incomplete
         }
-        let body = contentLength > 0 ? Data(buffer[headerRange.upperBound..<totalNeeded]) : Data()
+        let bodyEnd = headerRange.upperBound + contentLength
+        let body = contentLength > 0 ? Data(buffer[headerRange.upperBound..<bodyEnd]) : Data()
         return .complete(LoopbackHTTPRequest(method: method, path: path, headers: headers, body: body))
     }
 

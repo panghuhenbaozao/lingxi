@@ -19,6 +19,8 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
     var onOpenHostDeleteAsset: ((String) -> Void)?
     var onOpenHostWorkbench: (() -> Void)?
     var onClose: (() -> Void)?
+    /// 隐私上下文提供者（含 isFullAccess / isIncognito / isSecureField），由宿主控制器注入。
+    var clipboardPrivacyContextProvider: (() -> PrivacyContext)?
 
     private let aiClient = AIClient(timeout: 40)
     private var streamTask: Task<Void, Never>?
@@ -471,20 +473,19 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         needsAIConfigNotice = false
         pendingVisionConfirmation = nil
 
-        // 1. 优先读取剪贴板中的截屏（不在主线程解码全分辨率 UIImage，全部放后台 768px 缩放并仅保留低内存缩略图）
+        // 1. 优先读取剪贴板中的截屏（主线程仅安全拷贝原始字节，后台 ImageIO 直接降采样到 768px 杜绝 Jetsam 峰值）
         if hasFullAccess,
            UIPasteboard.general.hasImages {
             let scanGen = generationGate.begin()
+            let pasteInput = ScreenshotImageHelper.readPasteboardImageInputOnMain()
             outputTextView.text = "📷 正在压缩并读取剪贴板截屏…"
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let processed: (UIImage, Data)? = autoreleasepool {
-                    guard let rawImg = UIPasteboard.general.image,
-                          let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
-                          let lowMemImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
-                        return nil
-                    }
-                    return (lowMemImg, jpeg)
-                }
+                let processed = ScreenshotImageHelper.prepareLowMemoryScreenshot(
+                    rawData: pasteInput.rawData,
+                    fallbackImage: pasteInput.fallbackImage,
+                    maxDimension: 768,
+                    quality: 0.68
+                )
                 DispatchQueue.main.async {
                     guard let self, self.generationGate.accepts(scanGen) else { return }
                     guard let (img, jpeg) = processed else {
@@ -1028,18 +1029,32 @@ final class ScreenshotVisionPanelView: UIView, UITextViewDelegate {
         }
     }
 
+    private func effectivePrivacyContext() -> PrivacyContext {
+        if let provider = clipboardPrivacyContextProvider {
+            return provider()
+        }
+        return PrivacyContext(
+            isFullAccess: hasFullAccess,
+            isIncognito: LingxiSettings.load().incognitoModeEnabled
+        )
+    }
+
     private func handleCopy() {
         let out = AITextSanitizer.clean(generatedText, streaming: false)
         guard !out.isEmpty else { return }
-        guard hasFullAccess else {
-            copyButton.setTitle("需权限", for: .normal)
+        let ctx = effectivePrivacyContext()
+        guard PrivacyGate.enforce(.writeClipboard, in: ctx) else {
+            let title = ctx.isSecureField ? "密码框禁用" : (ctx.isIncognito ? "无痕禁写" : "需权限")
+            copyButton.setTitle(title, for: .normal)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.copyButton.setTitle("复制", for: .normal)
             }
             return
         }
         UIPasteboard.general.string = out
-        _ = ClipboardStore.record(out, changeCount: UIPasteboard.general.changeCount)
+        if PrivacyGate.enforce(.recordClipboardHistory, in: ctx) {
+            _ = ClipboardStore.record(out, changeCount: UIPasteboard.general.changeCount)
+        }
         copyButton.setTitle("✓已复", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.copyButton.setTitle("复制", for: .normal)

@@ -41,7 +41,8 @@ enum DynamicTemplateEngine {
         selectedText: String? = nil,
         now: Date = Date(),
         allowClipboard: Bool = true,
-        allowGeo: Bool = true
+        allowGeo: Bool = true,
+        isSecureField: Bool = false
     ) -> String {
         guard containsVariables(template) else { return template }
         var output = template
@@ -79,7 +80,8 @@ enum DynamicTemplateEngine {
             if let explicit = clipboard {
                 clipText = explicit
             } else if allowClipboard,
-                      PrivacyGate.allows(.readClipboardHistory, in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled)),
+                      !isSecureField,
+                      PrivacyGate.allows(.readClipboardHistory, in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isSecureField: isSecureField)),
                       let candidate = ClipboardStore.items().first?.text,
                       !ClipboardClassifier.isSensitiveContent(candidate) {
                 clipText = candidate
@@ -95,7 +97,7 @@ enum DynamicTemplateEngine {
         }
 
         if output.contains("{{当前") {
-            let geo = allowGeo ? GeoLocationContext.load() : GeoLocationContext()
+            let geo = (allowGeo && !isSecureField) ? GeoLocationContext.load() : GeoLocationContext()
             output = output
                 .replacingOccurrences(of: "{{当前城市}}", with: geo.shortCityName)
                 .replacingOccurrences(of: "{{当前区县}}", with: geo.district.isEmpty ? geo.shortCityName : geo.district)

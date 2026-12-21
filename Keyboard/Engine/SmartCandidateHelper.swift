@@ -50,10 +50,17 @@ enum SmartCandidateHelper {
             ))
         }
 
-        // 0. 用户自定义短语 / custom.tsv（最高优先级置顶，支持 {{日期}}/{{时间}}/{{剪贴板}} 动态变量实时展开）
+        // 0. 用户自定义短语 / custom.tsv（最高优先级置顶，支持 {{日期}}/{{时间}}/{{剪贴板}} 动态变量实时展开；密码框严禁泄漏剪贴板与定位）
         let customMatches = CustomWordStore.match(rawInput: raw)
+        let allowTemplateClipboard = !isSecureField && !settings.incognitoModeEnabled
+        let allowTemplateGeo = !isSecureField && settings.geoLocationBoostEnabled
         for (idx, entry) in customMatches.enumerated() {
-            let expanded = DynamicTemplateEngine.render(entry.expandedWord)
+            let expanded = DynamicTemplateEngine.render(
+                entry.expandedWord,
+                allowClipboard: allowTemplateClipboard,
+                allowGeo: allowTemplateGeo,
+                isSecureField: isSecureField
+            )
             appendCandidate(expanded, lp: 15.0 - Double(idx) * 0.1, isExact: true, source: .smartHelper)
         }
 
@@ -76,10 +83,12 @@ enum SmartCandidateHelper {
             if let slashIdx = body.firstIndex(of: "/"),
                let total = Double(String(body[..<slashIdx])),
                let people = Double(String(body[body.index(after: slashIdx)...])),
-               people > 0 {
+               total.isFinite, people.isFinite, people > 0 {
                 let avg = total / people
-                let avgStr = String(format: "%.2f", avg).replacingOccurrences(of: ".00", with: "")
-                appendCandidate("人均 ¥\(avgStr)", lp: 13.8, isExact: false, source: .smartHelper)
+                if avg.isFinite {
+                    let avgStr = String(format: "%.2f", avg).replacingOccurrences(of: ".00", with: "")
+                    appendCandidate("人均 ¥\(avgStr)", lp: 13.8, isExact: false, source: .smartHelper)
+                }
             }
 
             for (idx, calcOrNum) in InlineCalculator.candidates(forVModeBody: body).enumerated() {

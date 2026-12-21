@@ -72,7 +72,7 @@ public enum LinkPrivacyCleaner {
         "share_token", "timestamp", "unique_k", "bbid", "ts", "is_story_h5",
         "fbclid", "gclid", "dclid", "yclid", "msclkid", "ttclid", "twclid",
         "mc_cid", "mc_eid", "si", "igsh", "igshid", "feature", "pp",
-        "ref", "ref_src", "ref_url", "referrer", "s", "t",
+        "ref", "ref_src", "ref_url", "referrer", "t",
         "chksm", "poc_token", "from_wecom", "scene", "subscene", "clicktime", "enterid",
         "source", "source_type", "from_source", "from_s", "p_id", "track_id", "trackid",
         "ad_id", "campaign_id", "click_id", "union_lens", "bxsign", "ut_sk", "sm",
@@ -176,20 +176,21 @@ public enum LinkPrivacyCleaner {
         var removed: [String] = []
         var identityRemoved: [String] = []
 
-        if let queryItems = comps.queryItems, !queryItems.isEmpty {
+        if let encodedItems = comps.percentEncodedQueryItems, !encodedItems.isEmpty {
             var kept: [URLQueryItem] = []
-            for item in queryItems {
-                let lowerName = item.name.lowercased()
+            for item in encodedItems {
+                let decodedName = item.name.removingPercentEncoding ?? item.name
+                let lowerName = decodedName.lowercased()
                 if shouldStripParam(lowerName, host: host) {
-                    removed.append(item.name)
+                    removed.append(decodedName)
                     if identityLeakParams.contains(lowerName) {
-                        identityRemoved.append(item.name)
+                        identityRemoved.append(decodedName)
                     }
                 } else {
                     kept.append(item)
                 }
             }
-            comps.queryItems = kept.isEmpty ? nil : kept
+            comps.percentEncodedQueryItems = kept.isEmpty ? nil : kept
         }
 
         // B 站 / 知乎等纯空 fragment 清理
@@ -202,6 +203,10 @@ public enum LinkPrivacyCleaner {
     }
 
     private static func shouldStripParam(_ lowerName: String, host: String) -> Bool {
+        // X / Twitter 的分享追踪参数 `s` 仅在该域名下剥离，避免误删通用站点 `?s=搜索词`
+        if lowerName == "s" && (host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com")) {
+            return true
+        }
         // 保护小红书正常打开所需的 xsec_token / xsec_source，不误删
         if host.contains("xiaohongshu.com") && (lowerName == "xsec_token" || lowerName == "xsec_source") {
             return false

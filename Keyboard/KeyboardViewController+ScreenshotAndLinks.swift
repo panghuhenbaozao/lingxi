@@ -27,26 +27,24 @@ extension KeyboardViewController {
         // 仅在用户主动触发截屏识图或显式开启「新截屏自动识图」时才读取剪贴板图片，
         // 避免每次打开键盘主动访问 pb.image 触发 iOS「允许粘贴」系统弹窗与主线程大图解码 Jetsam 闪退！
         let shouldAutoOpen = awaitingShortcutScreenshot || settings.autoAnalyzeNewScreenshot
-        guard hasFullAccess, shouldAutoOpen else { return }
+        guard hasFullAccess, shouldAutoOpen, !isSecureField, !settings.incognitoModeEnabled else { return }
         let pb = UIPasteboard.general
         guard pb.hasImages else { return }
         let count = pb.changeCount
         guard count != lastHandledPasteboardImageChangeCount else { return }
         lastHandledPasteboardImageChangeCount = count
         awaitingShortcutScreenshot = false
+        let pasteInput = ScreenshotImageHelper.readPasteboardImageInputOnMain()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let prepared: (UIImage, Data)? = autoreleasepool {
-                guard let rawImg = UIPasteboard.general.image,
-                      let jpeg = ScreenshotImageHelper.prepareJPEGData(from: rawImg, maxDimension: 768, quality: 0.68),
-                      let scaledImg = ImageDownsampler.downsample(data: jpeg, maxPixelSize: 768) else {
-                    return nil
-                }
-                return (scaledImg, jpeg)
-            }
-            guard let (img, jpeg) = prepared else { return }
+            guard let (img, jpeg) = ScreenshotImageHelper.prepareLowMemoryScreenshot(
+                rawData: pasteInput.rawData,
+                fallbackImage: pasteInput.fallbackImage,
+                maxDimension: 768,
+                quality: 0.68
+            ) else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isSecureField, !self.settings.incognitoModeEnabled else { return }
                 self.pendingDetectedScreenshot = nil
                 self.switchToPanel(.screenshot, autoPrepareScreenshot: false)
                 self.screenshotPanel.presentDetectedScreenshot(
@@ -79,6 +77,8 @@ extension KeyboardViewController {
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.hasFullAccess,
+                      !self.isSecureField,
+                      !self.settings.incognitoModeEnabled,
                       assetID != self.lastHandledScreenshotAssetID else { return }
                 self.lastHandledScreenshotAssetID = assetID
 
@@ -103,7 +103,7 @@ extension KeyboardViewController {
                         }
                         guard let (scaledImg, jpeg) = prepared else { return }
                         DispatchQueue.main.async {
-                            guard let self else { return }
+                            guard let self, !self.isSecureField, !self.settings.incognitoModeEnabled else { return }
                             if self.settings.autoAnalyzeNewScreenshot {
                                 self.pendingDetectedScreenshot = nil
                                 self.switchToPanel(.screenshot, autoPrepareScreenshot: false)

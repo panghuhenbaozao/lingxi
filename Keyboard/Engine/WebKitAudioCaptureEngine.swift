@@ -54,7 +54,16 @@ final class WebKitAudioCaptureEngine: NSObject, WKUIDelegate, WKNavigationDelega
     }
 
     deinit {
-        teardown()
+        if Thread.isMainThread {
+            teardown()
+        } else {
+            let wv = webView
+            DispatchQueue.main.async {
+                wv?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
+                wv?.stopLoading()
+                wv?.removeFromSuperview()
+            }
+        }
     }
 
     /// 预加载隐藏 WebView（几乎 0 负载），让用户点「开始说话」时毫秒级开麦
@@ -194,7 +203,9 @@ final class WebKitAudioCaptureEngine: NSObject, WKUIDelegate, WKNavigationDelega
         type: WKMediaCaptureType,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
-        if type == .microphone {
+        let isTrustedOrigin = origin.protocol.lowercased() == "https"
+            && origin.host.lowercased() == "lingxi-ime.pages.dev"
+        if type == .microphone && isTrustedOrigin {
             decisionHandler(.grant)
         } else {
             decisionHandler(.deny)

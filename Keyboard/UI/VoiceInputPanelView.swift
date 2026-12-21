@@ -17,6 +17,8 @@ final class VoiceInputPanelView: UIView {
     var onOpenFullVoiceWorkbench: ((VoiceTranslateMode, @escaping (Bool) -> Void) -> Void)?
     var onOpenPermissions: ((@escaping (Bool) -> Void) -> Void)?
     var onClose: (() -> Void)?
+    /// 隐私上下文提供者（含 isFullAccess / isIncognito / isSecureField），由宿主控制器注入。
+    var clipboardPrivacyContextProvider: (() -> PrivacyContext)?
 
     private var theme: ResolvedTheme?
     private var hasFullAccess = false
@@ -810,11 +812,16 @@ final class VoiceInputPanelView: UIView {
                 req.append(buf)
             }
         }
-        // 2. 更新实时音频波形条
+        // 2. 更新实时音频波形条（直接更新 levelBarFill 宽度，避免 12fps 全树 layoutSubviews / systemLayoutSizeFitting）
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrentGeneration(sessionID), self.captureSource == .webKitDirect else { return }
             self.currentAudioLevel = CGFloat(min(1.0, max(0.05, rms)))
-            self.setNeedsLayout()
+            let trackW = self.levelBarTrack.bounds.width
+            let trackH = self.levelBarTrack.bounds.height
+            if trackW > 1 && trackH > 0 {
+                let fillW = self.isRecording ? max(8, trackW * min(1, max(0.06, self.currentAudioLevel))) : 0
+                self.levelBarFill.frame = CGRect(x: 0, y: 0, width: fillW, height: trackH)
+            }
         }
     }
 
@@ -915,18 +922,18 @@ final class VoiceInputPanelView: UIView {
         refreshDisplays()
 
         liveTranslateStreamTask?.cancel()
+        let client = self.aiClient
         liveTranslateStreamTask = Task { [weak self] in
-            guard let self else { return }
             do {
-                let res = try await self.aiClient.transcribeAndTranslateAudio(
+                let res = try await client.transcribeAndTranslateAudio(
                     wavData: wav,
                     mode: modeSnap,
                     config: cfg,
                     confirmUnredactedAudio: confirmUnredactedAudio
                 )
                 if Task.isCancelled { return }
-                await MainActor.run {
-                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.transcriptText = res.transcript
                     self.translatedText = AITextSanitizer.clean(res.translated, streaming: false)
                     self.lastTranslatedSourceSnapshot = res.transcript
@@ -936,8 +943,8 @@ final class VoiceInputPanelView: UIView {
             } catch is CancellationError {
             } catch {
                 let errText = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
-                await MainActor.run {
-                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.statusMessage = "⚠️ 已录到 \(String(format: "%.1f", durationSec))s 语音，但云端语音接口报错"
                     self.resultTextView.text = "✓ 键盘内已成功录到 \(String(format: "%.1f", durationSec)) 秒声音！\n原因：当前模型（\(cfg.activeModelName)）不支持直接上传 WAV 音频（\(errText)），且尚未开启苹果本机「语音识别」权限。\n\n立即可用解法：\n1. 点下方「全屏同传」授予一次苹果「语音识别」权限（之后回键盘内即可实时免费出字 + 用任意模型翻译！）；\n2. 或切换 Gemini 视觉/音频模型直接云端秒识别。"
                     self.resultTextView.textColor = self.theme?.keyText ?? .label
@@ -982,12 +989,12 @@ final class VoiceInputPanelView: UIView {
 
         liveTranslateStreamTask?.cancel()
         let modeSnap = mode
+        let client = self.aiClient
         liveTranslateStreamTask = Task { [weak self] in
-            guard let self else { return }
             var acc = ""
             var lastFlush = CACurrentMediaTime()
             do {
-                for try await chunk in self.aiClient.streamText(
+                for try await chunk in client.streamText(
                     prompt: clean,
                     systemInstruction: modeSnap.systemPrompt,
                     config: cfg,
@@ -1000,8 +1007,8 @@ final class VoiceInputPanelView: UIView {
                     if now - lastFlush >= 0.045 {
                         lastFlush = now
                         let cleaned = AITextSanitizer.clean(acc, streaming: true)
-                        await MainActor.run {
-                            guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                             self.translatedText = cleaned
                             self.refreshDisplays()
                         }
@@ -1009,8 +1016,8 @@ final class VoiceInputPanelView: UIView {
                 }
                 if Task.isCancelled { return }
                 let finalClean = AITextSanitizer.clean(acc, streaming: false)
-                await MainActor.run {
-                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.translatedText = finalClean
                     self.lastTranslatedSourceSnapshot = clean
                     if !self.isRecording {
@@ -1021,8 +1028,8 @@ final class VoiceInputPanelView: UIView {
             } catch is CancellationError {
             } catch {
                 let errText = AIErrorPresenter.format(error, serviceName: cfg.activeServiceName)
-                await MainActor.run {
-                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
                     self.statusMessage = "⚠️ 翻译失败：\(errText)"
                     self.refreshDisplays()
                 }
@@ -1082,7 +1089,6 @@ final class VoiceInputPanelView: UIView {
         let modeRaw = mode.rawValue
         hostStartTask?.cancel()
         hostStartTask = Task { [weak self] in
-            guard let self else { return }
             let cmd = VoiceIPCCommand(action: .start, modeRaw: modeRaw, sessionID: sessionID)
             let updated = await VoiceIPCBridge.sendCommandToHost(cmd)
             guard !Task.isCancelled else {
@@ -1135,10 +1141,12 @@ final class VoiceInputPanelView: UIView {
         bridgePollTask?.cancel()
         bridgePollTask = nil
         isPollingBridge = false
-        let timer = Timer(timeInterval: 0.20, repeats: true) { [weak self] _ in
-            guard let self,
-                  !self.isPollingBridge,
-                  self.isCurrentGeneration(generation) else { return }
+        let timer = Timer(timeInterval: 0.20, repeats: true) { [weak self] t in
+            guard let self, self.isCurrentGeneration(generation) else {
+                t.invalidate()
+                return
+            }
+            guard !self.isPollingBridge else { return }
             self.isPollingBridge = true
             self.bridgePollTask?.cancel()
             self.bridgePollTask = Task { [weak self] in
@@ -1219,8 +1227,19 @@ final class VoiceInputPanelView: UIView {
         stopAllRecording(runFinalTranslate: false)
         let generation = beginNewCaptureGeneration()
         liveTranslateStreamTask?.cancel()
+        let ctx = effectivePrivacyContext()
+        if ctx.isSecureField {
+            statusMessage = "🔒 密码框内已禁用语音听写外发翻译"
+            refreshDisplays()
+            return
+        }
         let hostText = (onFetchHostInputContext?() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let pbText = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: hasFullAccess) ?? ""
+        let pbText: String
+        if PrivacyGate.enforce(.readClipboard, in: ctx) {
+            pbText = ConcealedPasteboard.readNonSensitiveString(hasFullAccess: ctx.isFullAccess) ?? ""
+        } else {
+            pbText = ""
+        }
 
         let source: String
         let replaceLen: Int
@@ -1404,18 +1423,32 @@ final class VoiceInputPanelView: UIView {
         refreshDisplays()
     }
 
+    private func effectivePrivacyContext() -> PrivacyContext {
+        if let provider = clipboardPrivacyContextProvider {
+            return provider()
+        }
+        return PrivacyContext(
+            isFullAccess: hasFullAccess,
+            isIncognito: LingxiSettings.load().incognitoModeEnabled
+        )
+    }
+
     private func handleCopy() {
         let out = preferredOutputText
         guard !out.isEmpty else { return }
-        guard hasFullAccess else {
-            copyButton.setTitle("需权限", for: .normal)
+        let ctx = effectivePrivacyContext()
+        guard PrivacyGate.enforce(.writeClipboard, in: ctx) else {
+            let title = ctx.isSecureField ? "密码框禁用" : (ctx.isIncognito ? "无痕禁写" : "需权限")
+            copyButton.setTitle(title, for: .normal)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.copyButton.setTitle("复制", for: .normal)
             }
             return
         }
         UIPasteboard.general.string = out
-        _ = ClipboardStore.record(out, changeCount: UIPasteboard.general.changeCount)
+        if PrivacyGate.enforce(.recordClipboardHistory, in: ctx) {
+            _ = ClipboardStore.record(out, changeCount: UIPasteboard.general.changeCount)
+        }
         copyButton.setTitle("✓已复", for: .normal)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             self?.copyButton.setTitle("复制", for: .normal)

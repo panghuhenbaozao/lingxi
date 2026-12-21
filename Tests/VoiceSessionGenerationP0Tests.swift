@@ -247,5 +247,18 @@ final class VoiceSessionGenerationP0Tests: XCTestCase {
 
         let huge = Data(repeating: 0x41, count: VoiceIPCBridge.maxLoopbackRequestBytes + 1)
         XCTAssertEqual(VoiceIPCBridge.parseLoopbackHTTPRequest(huge), .payloadTooLarge)
+
+        // Content-Length 接近 Int.max 时必须直接返回 payloadTooLarge，绝不触发 Swift 整型加法溢出崩溃
+        let overflowReq = "POST /voice/command HTTP/1.1\r\nHost: 127.0.0.1:48921\r\nContent-Length: \(Int.max)\r\n\r\n{}"
+        XCTAssertEqual(VoiceIPCBridge.parseLoopbackHTTPRequest(Data(overflowReq.utf8)), .payloadTooLarge)
+
+        // 非零 startIndex 的 Data 切片必须正确解析 body
+        let prefixed = Data("XXXX\(raw)".utf8)
+        let sliced = prefixed.dropFirst(4)
+        XCTAssertEqual(sliced.startIndex, 4)
+        guard case .complete(let slicedReq) = VoiceIPCBridge.parseLoopbackHTTPRequest(sliced) else {
+            return XCTFail("非零 startIndex 的 Data 切片应解析成功")
+        }
+        XCTAssertEqual(String(data: slicedReq.body, encoding: .utf8), body)
     }
 }

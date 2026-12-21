@@ -17,14 +17,18 @@ final class PasteboardMonitor {
     private var lastCheckedAt: CFTimeInterval = 0
     private var lastObservedChangeCount: Int = -1
     private var lastProactiveReadChangeCount: Int = -1
+    private var detectGeneration: UInt64 = 0
 
     func refresh(
         settings: LingxiSettings,
         force: Bool = false,
         allowProactiveStringRead: Bool = false,
+        isSecureField: Bool = false,
         onChange: @escaping (ClipboardBannerState) -> Void
     ) {
-        guard settings.clipboardBannerEnabled && !settings.incognitoModeEnabled else {
+        guard settings.clipboardBannerEnabled && !settings.incognitoModeEnabled && !isSecureField else {
+            detectGeneration &+= 1
+            activeChangeCount = -1
             if bannerState != .hidden {
                 bannerState = .hidden
                 onChange(.hidden)
@@ -108,7 +112,7 @@ final class PasteboardMonitor {
             lastAttemptedChangeCount: lastProactiveReadChangeCount,
             hasFullAccess: allowProactiveStringRead,
             isIncognito: settings.incognitoModeEnabled,
-            isSecureField: false,
+            isSecureField: isSecureField,
             autoReadPreviewEnabled: settings.autoReadClipboardPreview
         )
         if shouldRead {
@@ -143,12 +147,16 @@ final class PasteboardMonitor {
             return
         }
 
+        detectGeneration &+= 1
+        let expectedDetectGen = detectGeneration
         let patterns: Set<UIPasteboard.DetectionPattern> = [.probableWebURL, .number, .probableWebSearch]
         pb.detectPatterns(for: patterns) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self,
+                      self.detectGeneration == expectedDetectGen,
                       currentCount == self.lastObservedChangeCount,
                       currentCount != self.dismissedChangeCount else { return }
+                if case .readyPreview = self.bannerState { return }
                 let matched = (try? result.get()) ?? []
                 self.activeChangeCount = currentCount
                 let state = ClipboardBannerState.detectedNewContent(
@@ -160,6 +168,13 @@ final class PasteboardMonitor {
                 onChange(state)
             }
         }
+    }
+
+    /// 仅在内存中临时收起横幅（用于密码框/无痕模式切换），绝不向磁盘写入 handled 状态。
+    func hideTemporarily() {
+        detectGeneration &+= 1
+        activeChangeCount = -1
+        bannerState = .hidden
     }
 
     /// 用户主动点按「查看」后将剪贴板内容展开为完整顶栏预览（含验证码提取 / 净链 / 防诈雷达）。
@@ -193,9 +208,10 @@ final class PasteboardMonitor {
 
     func handleCapturedPaste(_ text: String, settings: LingxiSettings) -> (item: ClipboardItem?, shouldOfferOTPChoice: Bool) {
         let count = UIPasteboard.general.changeCount
-        // 隐身无痕模式或保险箱内容：照常粘贴，但绝不写入剪贴板历史
+        // 隐身无痕模式或保险箱内容：照常粘贴，但绝不写入剪贴板历史或无痕盘状态
         if settings.incognitoModeEnabled || ConcealedPasteboard.isConcealed() {
-            dismissCurrent()
+            dismissedChangeCount = count
+            hideTemporarily()
             return (nil, false)
         }
         let item = ClipboardStore.record(text, changeCount: nil)
@@ -209,6 +225,7 @@ final class PasteboardMonitor {
     }
 
     func dismissCurrent() {
+        detectGeneration &+= 1
         let countToMark: Int
         switch bannerState {
         case .detectedNewContent(let count, _, _):
@@ -218,10 +235,13 @@ final class PasteboardMonitor {
         case .hidden:
             countToMark = activeChangeCount
         }
+        let incognito = LingxiSettings.load().incognitoModeEnabled
         if countToMark >= 0 {
             dismissedChangeCount = countToMark
-            ClipboardStore.markChangeCountHandled(countToMark)
-        } else {
+            if !incognito {
+                ClipboardStore.markChangeCountHandled(countToMark)
+            }
+        } else if !incognito {
             ClipboardStore.clearPendingBanner()
         }
         activeChangeCount = -1
