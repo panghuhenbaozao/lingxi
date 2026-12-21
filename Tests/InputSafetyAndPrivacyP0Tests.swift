@@ -3,7 +3,7 @@ import XCTest
 
 /// 回归测试：VMode 数值安全边界、折扣/房贷文案与计算边界、模板密码框隐私门控、
 /// 以及 LinkPrivacyCleaner 保留百分号编码与通用 `?s=` 搜索参数。
-final class InputSafetyAndPrivacyP0Tests: XCTestCase {
+final class InputSafetyAndPrivacyP0Tests: PrivacyIsolatedTestCase {
 
     func testVModeExtremeNumericAndEdgeInputsDoNotCrashOrEmitNaN() {
         // 极端大数不得在 Int(totalInches / 12.0) 触发浮点转整型溢出崩溃
@@ -54,5 +54,47 @@ final class InputSafetyAndPrivacyP0Tests: XCTestCase {
         // X / Twitter 的分享参数 `s` 仍被精准剥离
         let tweet = LinkPrivacyCleaner.clean("https://x.com/user/status/123456?s=20&t=abc")
         XCTAssertEqual(tweet.extractedCleanURL, "https://x.com/user/status/123456")
+    }
+
+    func testClipboardStoreZeroDiskWriteInIncognitoAndSecureField() throws {
+        let storageURL = AppGroup.fileURL("lingxi_clipboard.json")
+        try setIncognito(true)
+        XCTAssertNil(ClipboardStore.record("无痕剪贴板测试", changeCount: 77))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storageURL.path), "无痕模式不得生成剪贴板持久化文件")
+        XCTAssertEqual(ClipboardStore.lastHandledChangeCount(), -1)
+
+        try setIncognito(false)
+        PrivacyGate.clearAudit()
+        XCTAssertNil(ClipboardStore.record("密码框测试文本", changeCount: 88, isSecureField: true))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storageURL.path), "密码框不得写入剪贴板持久化文件")
+        XCTAssertEqual(PrivacyGate.recentDenials().first?.reason, .secureField)
+    }
+
+    func testCognitiveDBBlocksDecisionMetaAndVaultWritesInIncognito() throws {
+        try setIncognito(true)
+        let db = AICognitiveMemoryDB.shared
+
+        let rec = AutopilotDecisionRecord(
+            settingKey: "typoCorrectionEnabled",
+            settingTitle: "错拼纠错",
+            oldValue: "关",
+            newValue: "开",
+            reason: "测试",
+            evidence: "测试",
+            confidence: 0.9,
+            source: "local_auto"
+        )
+        db.insertDecision(rec)
+        XCTAssertTrue(db.fetchDecisions().isEmpty, "无痕模式下不得写入托管决策记录")
+
+        db.setMeta("persona_digest", value: "无痕期间不应写入画像")
+        XCTAssertNil(db.getMeta("persona_digest"), "无痕模式下不得写入学习画像元数据")
+
+        let wroteNote = db.upsertVaultNote(ObsidianVaultNote(
+            title: "无痕禁止落盘笔记",
+            summary: "摘要",
+            bodyMarkdown: "正文"
+        ))
+        XCTAssertFalse(wroteNote, "无痕模式下 upsertVaultNote 应返回 false")
     }
 }

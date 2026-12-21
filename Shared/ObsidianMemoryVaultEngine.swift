@@ -26,6 +26,16 @@ enum ObsidianMemoryVaultEngine {
     )
     private static let isoLock = NSLock()
     private static let isoFormatter = ISO8601DateFormatter()
+    private static let passiveLearnLock = NSLock()
+    private static var isPassiveLearningRunning = false
+
+    private static func allowsVaultLearning(settings: LingxiSettings, audit: Bool) -> Bool {
+        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled else { return false }
+        let context = PrivacyContext(isFullAccess: true, isIncognito: settings.incognitoModeEnabled)
+        return audit
+            ? PrivacyGate.enforce(.learnWord, in: context)
+            : PrivacyGate.allows(.learnWord, in: context)
+    }
 
     private static func formatISO8601(_ date: Date) -> String {
         isoLock.lock()
@@ -453,7 +463,7 @@ enum ObsidianMemoryVaultEngine {
         recentHistory: [AIRecentResultItem] = AIRecentHistoryStore.load(),
         client: AIClient = AIClient(timeout: 45)
     ) async -> ObsidianLearningOutcome {
-        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+        guard allowsVaultLearning(settings: settings, audit: true) else {
             return .init(usedLLM: false, upsertedNotesCount: 0, mergedNotesCount: 0,
                          createdLinksCount: 0, appliedSettingsCount: 0, summary: "学习已暂停，未整理记忆或修改设置。")
         }
@@ -611,7 +621,7 @@ enum ObsidianMemoryVaultEngine {
         db: AICognitiveMemoryDB,
         applySettingChanges: Bool = true
     ) -> ObsidianLearningOutcome {
-        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+        guard allowsVaultLearning(settings: settings, audit: true) else {
             return .init(usedLLM: false, upsertedNotesCount: 0, mergedNotesCount: 0,
                          createdLinksCount: 0, appliedSettingsCount: 0, summary: "学习已暂停，未采纳模型结果。")
         }
@@ -666,7 +676,7 @@ enum ObsidianMemoryVaultEngine {
                     strength: 0.84,
                     source: "ai_llm"
                 )
-                db.upsertVaultNote(note, extraLinks: extraLinks)
+                guard db.upsertVaultNote(note, extraLinks: extraLinks) else { continue }
                 upsertedCount += 1
                 linkCount += Set(inlineLinks.map { AICognitiveMemoryDB.normalizeSlug($0) } + extraLinks.map { AICognitiveMemoryDB.normalizeSlug($0.0) }).count
 
@@ -770,9 +780,7 @@ enum ObsidianMemoryVaultEngine {
         aiConfig: AIConfig,
         db: AICognitiveMemoryDB = .shared
     ) {
-        guard settings.aiAutopilotMode != .off,
-              settings.userLearningEnabled,
-              !settings.incognitoModeEnabled,
+        guard allowsVaultLearning(settings: settings, audit: true),
               aiConfig.isConfigured else { return }
 
         let nowTs = Int(Date().timeIntervalSince1970)
@@ -783,19 +791,34 @@ enum ObsidianMemoryVaultEngine {
         let lastInterAtLearn = Int(db.getMeta("last_obsidian_interaction_count") ?? "0") ?? 0
         guard totalInter - lastInterAtLearn >= 6 else { return }
 
-        db.setMeta("last_obsidian_interaction_count", value: "\(totalInter)")
+        passiveLearnLock.lock()
+        if isPassiveLearningRunning {
+            passiveLearnLock.unlock()
+            return
+        }
+        isPassiveLearningRunning = true
+        passiveLearnLock.unlock()
+
         Task.detached(priority: .utility) {
+            defer {
+                passiveLearnLock.lock()
+                isPassiveLearningRunning = false
+                passiveLearnLock.unlock()
+            }
             var mutableSettings = settings
-            _ = await consolidateWithUserAPI(
+            let outcome = await consolidateWithUserAPI(
                 settings: &mutableSettings,
                 aiConfig: aiConfig,
                 db: db,
                 applySettingChanges: false,
                 authorization: {
                     let latest = LingxiSettings.load(force: true)
-                    return latest.aiAutopilotMode != .off && latest.userLearningEnabled && !latest.incognitoModeEnabled
+                    return allowsVaultLearning(settings: latest, audit: false)
                 }
             )
+            if outcome.usedLLM {
+                db.setMeta("last_obsidian_interaction_count", value: "\(totalInter)")
+            }
         }
     }
 

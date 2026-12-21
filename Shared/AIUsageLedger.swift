@@ -522,11 +522,21 @@ enum AIUsageBudget {
 enum AIUsageLedgerStore {
     static let fileName = "lingxi_ai_usage_v2.json"
     static let legacyFileName = "lingxi_ai_usage_ledger.json"
+    private static let crossProcessLockFileName = "lingxi_ai_usage.lock"
     private static let lock = NSLock()
     /// 文件没变时不重复解码；App 刷新页面时会频繁读取
     private static var cache: (fileName: String, stamp: String, snapshot: AIUsageSnapshot)?
 
     private static var calendar: Calendar { TypingStatsDayKey.calendar(.current) }
+
+    private static func withCrossProcessLedgerLock<T>(_ body: () -> T) -> T {
+        do {
+            return try AppGroup.withCrossProcessLock(crossProcessLockFileName, body)
+        } catch {
+            Redactor.diagnose("AI 用量账本跨进程锁失败，回退直接写入：\(error.localizedDescription)")
+            return body()
+        }
+    }
 
     /// 最近的明细，新的在前；旧接口保留给历史列表和习惯分析。
     static func load(fileName: String = AIUsageLedgerStore.fileName) -> [AIUsageLedgerEntry] {
@@ -542,34 +552,55 @@ enum AIUsageLedgerStore {
     }
 
     static func append(_ entry: AIUsageLedgerEntry, fileName: String = AIUsageLedgerStore.fileName,
-                       legacyFileName: String = AIUsageLedgerStore.legacyFileName) {
+                       legacyFileName: String = AIUsageLedgerStore.legacyFileName,
+                       isFullAccess: Bool = true, isSecureField: Bool = false) {
         guard PrivacyGate.enforce(
             .recordAIUsage,
-            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+            in: PrivacyContext(
+                isFullAccess: isFullAccess,
+                isIncognito: LingxiSettings.load().incognitoModeEnabled,
+                isSecureField: isSecureField,
+                isAIConfigured: true
+            )
         ) else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        let now = max(Date(), entry.date)
-        var current = readLocked(fileName: fileName, legacyFileName: legacyFileName, now: now)
-        current.append(entry, calendar: calendar)
-        _ = AppGroup.writeJSON(current.normalized(calendar: calendar, now: now), to: fileName)
+        withCrossProcessLedgerLock {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = max(Date(), entry.date)
+            var current = readLocked(fileName: fileName, legacyFileName: legacyFileName, now: now)
+            current.append(entry, calendar: calendar)
+            let updated = current.normalized(calendar: calendar, now: now)
+            if AppGroup.writeJSON(updated, to: fileName) {
+                cache = nil
+            }
+        }
     }
 
     /// 合并键盘带回的用量；返回 true 时已经写盘。
     @discardableResult
     static func merge(_ incoming: AIUsageSnapshot, fileName: String = AIUsageLedgerStore.fileName,
-                      legacyFileName: String = AIUsageLedgerStore.legacyFileName, now: Date = Date()) -> Bool {
+                      legacyFileName: String = AIUsageLedgerStore.legacyFileName, now: Date = Date(),
+                      isFullAccess: Bool = true, isSecureField: Bool = false) -> Bool {
         guard PrivacyGate.enforce(
             .recordAIUsage,
-            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled, isAIConfigured: true)
+            in: PrivacyContext(
+                isFullAccess: isFullAccess,
+                isIncognito: LingxiSettings.load().incognitoModeEnabled,
+                isSecureField: isSecureField,
+                isAIConfigured: true
+            )
         ) else { return false }
         if let cutoff = incoming.clearedBefore, cutoff > now.addingTimeInterval(5) { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        let current = readLocked(fileName: fileName, legacyFileName: legacyFileName, now: now)
-        let cleaned = incoming.normalized(calendar: calendar, now: now)
-        let merged = current.merging(cleaned, calendar: calendar, now: now)
-        return AppGroup.writeJSON(merged, to: fileName)
+        return withCrossProcessLedgerLock {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = readLocked(fileName: fileName, legacyFileName: legacyFileName, now: now)
+            let cleaned = incoming.normalized(calendar: calendar, now: now)
+            let merged = current.merging(cleaned, calendar: calendar, now: now)
+            let ok = AppGroup.writeJSON(merged, to: fileName)
+            if ok { cache = nil }
+            return ok
+        }
     }
 
     /// 清除某个时刻之前的用量。键盘通过下一次配置交接得到同一个时刻。
@@ -577,11 +608,15 @@ enum AIUsageLedgerStore {
     static func clear(before cutoff: Date, fileName: String = AIUsageLedgerStore.fileName,
                       legacyFileName: String = AIUsageLedgerStore.legacyFileName, now: Date = Date()) -> Bool {
         guard cutoff <= now.addingTimeInterval(5) else { return false }
-        lock.lock()
-        defer { lock.unlock() }
-        let current = readLocked(fileName: fileName, legacyFileName: legacyFileName, now: now)
-        if let existing = current.clearedBefore, existing >= cutoff { return true }
-        return AppGroup.writeJSON(current.applyingClear(cutoff, calendar: calendar), to: fileName)
+        return withCrossProcessLedgerLock {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = readLocked(fileName: fileName, legacyFileName: legacyFileName, now: now)
+            if let existing = current.clearedBefore, existing >= cutoff { return true }
+            let ok = AppGroup.writeJSON(current.applyingClear(cutoff, calendar: calendar), to: fileName)
+            if ok { cache = nil }
+            return ok
+        }
     }
 
     @discardableResult

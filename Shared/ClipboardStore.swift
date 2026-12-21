@@ -213,9 +213,20 @@ final class ClipboardStore {
         var pendingBannerItemID: UUID? = nil
     }
 
+    private static let crossProcessLockFileName = "lingxi_clipboard.lock"
+
     private static var storage: Storage {
         get { AppGroup.readJSON(Storage.self, from: fileName) ?? Storage() }
         set { _ = AppGroup.writeJSON(newValue, to: fileName, protected: true) }
+    }
+
+    private static func withCrossProcessStorageLock<T>(_ body: () -> T) -> T {
+        do {
+            return try AppGroup.withCrossProcessLock(crossProcessLockFileName, body)
+        } catch {
+            Redactor.diagnose("剪贴板跨进程锁失败，回退直接访问：\(error.localizedDescription)")
+            return body()
+        }
     }
 
     static let otpAutoExpireInterval: TimeInterval = 15 * 60
@@ -235,17 +246,19 @@ final class ClipboardStore {
     }
 
     static func items() -> [ClipboardItem] {
-        var st = storage
         let autoExpire = LingxiSettings.load().autoExpireOTPEnabled
-        let pruned = pruneExpiredOTPs(st.items, enabled: autoExpire)
-        if pruned.count != st.items.count {
-            st.items = pruned
-            if let pid = st.pendingBannerItemID, !pruned.contains(where: { $0.id == pid }) {
-                st.pendingBannerItemID = nil
+        return withCrossProcessStorageLock {
+            var st = storage
+            let pruned = pruneExpiredOTPs(st.items, enabled: autoExpire)
+            if pruned.count != st.items.count {
+                st.items = pruned
+                if let pid = st.pendingBannerItemID, !pruned.contains(where: { $0.id == pid }) {
+                    st.pendingBannerItemID = nil
+                }
+                storage = st
             }
-            storage = st
+            return sortItems(pruned)
         }
-        return sortItems(pruned)
     }
 
     /// 返回尚未在键盘顶栏粘贴或关闭的最新待展示剪贴板/跨屏接力条目
@@ -256,12 +269,14 @@ final class ClipboardStore {
     }
 
     static func clearPendingBanner(changeCount: Int? = nil) {
-        var st = storage
-        st.pendingBannerItemID = nil
-        if let count = changeCount, count >= 0 {
-            st.lastHandledChangeCount = count
+        withCrossProcessStorageLock {
+            var st = storage
+            st.pendingBannerItemID = nil
+            if let count = changeCount, count >= 0 {
+                st.lastHandledChangeCount = count
+            }
+            storage = st
         }
-        storage = st
     }
 
     static func lastHandledChangeCount() -> Int {
@@ -269,20 +284,32 @@ final class ClipboardStore {
     }
 
     static func markChangeCountHandled(_ count: Int) {
-        var st = storage
-        st.lastHandledChangeCount = count
-        st.pendingBannerItemID = nil
-        storage = st
+        withCrossProcessStorageLock {
+            var st = storage
+            st.lastHandledChangeCount = count
+            st.pendingBannerItemID = nil
+            storage = st
+        }
     }
 
     /// 记录一条新的剪贴板内容（自动去重并保留置顶状态；若命中 L1 敏感证件号/银行卡/密码规则则自动屏蔽）。
     @discardableResult
-    static func record(_ rawText: String, changeCount: Int? = nil, sourceTag: String? = nil) -> ClipboardItem? {
+    static func record(
+        _ rawText: String,
+        changeCount: Int? = nil,
+        sourceTag: String? = nil,
+        isFullAccess: Bool = true,
+        isSecureField: Bool = false
+    ) -> ClipboardItem? {
         if !PrivacyGate.enforce(
             .recordClipboardHistory,
-            in: PrivacyContext(isFullAccess: true, isIncognito: LingxiSettings.load().incognitoModeEnabled)
+            in: PrivacyContext(
+                isFullAccess: isFullAccess,
+                isIncognito: LingxiSettings.load().incognitoModeEnabled,
+                isSecureField: isSecureField
+            )
         ) {
-            if let count = changeCount { markChangeCountHandled(count) }
+            // 无痕模式、密码框或无完全访问权限时零落盘，不写入 lastHandledChangeCount。
             return nil
         }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -293,44 +320,50 @@ final class ClipboardStore {
             return nil
         }
 
-        var st = storage
-        if let count = changeCount {
-            st.lastHandledChangeCount = count
-        }
-        var wasPinned = false
-        st.items.removeAll { item in
-            if item.text == trimmed {
-                wasPinned = wasPinned || item.isPinned
-                return true
+        return withCrossProcessStorageLock {
+            var st = storage
+            if let count = changeCount {
+                st.lastHandledChangeCount = count
             }
-            return false
+            var wasPinned = false
+            st.items.removeAll { item in
+                if item.text == trimmed {
+                    wasPinned = wasPinned || item.isPinned
+                    return true
+                }
+                return false
+            }
+            let item = ClipboardItem(text: trimmed, createdAt: Date(), isPinned: wasPinned, sourceTag: sourceTag)
+            st.items.insert(item, at: 0)
+            st.items = trimUnpinned(sortItems(st.items))
+            // 若未显式标记为已消费，设为待顶栏全栏接管展示条目
+            if changeCount == nil {
+                st.pendingBannerItemID = item.id
+            }
+            guard AppGroup.writeJSON(st, to: fileName, protected: true) else { return nil }
+            return item
         }
-        let item = ClipboardItem(text: trimmed, createdAt: Date(), isPinned: wasPinned, sourceTag: sourceTag)
-        st.items.insert(item, at: 0)
-        st.items = trimUnpinned(sortItems(st.items))
-        // 若未显式标记为已消费，设为待顶栏全栏接管展示条目
-        if changeCount == nil {
-            st.pendingBannerItemID = item.id
-        }
-        guard AppGroup.writeJSON(st, to: fileName, protected: true) else { return nil }
-        return item
     }
 
     static func togglePin(id: UUID) {
-        var st = storage
-        guard let idx = st.items.firstIndex(where: { $0.id == id }) else { return }
-        st.items[idx].isPinned.toggle()
-        st.items = sortItems(st.items)
-        storage = st
+        withCrossProcessStorageLock {
+            var st = storage
+            guard let idx = st.items.firstIndex(where: { $0.id == id }) else { return }
+            st.items[idx].isPinned.toggle()
+            st.items = sortItems(st.items)
+            storage = st
+        }
     }
 
     static func delete(id: UUID) {
-        var st = storage
-        st.items.removeAll { $0.id == id }
-        if st.pendingBannerItemID == id {
-            st.pendingBannerItemID = nil
+        withCrossProcessStorageLock {
+            var st = storage
+            st.items.removeAll { $0.id == id }
+            if st.pendingBannerItemID == id {
+                st.pendingBannerItemID = nil
+            }
+            storage = st
         }
-        storage = st
     }
 
     static func clearUnpinned() {
@@ -339,29 +372,33 @@ final class ClipboardStore {
 
     @discardableResult
     static func clearUnpinnedReturningRemoved() -> [ClipboardItem] {
-        var st = storage
-        let removed = st.items.filter { !$0.isPinned }
-        guard !removed.isEmpty else { return [] }
-        st.items.removeAll { !$0.isPinned }
-        if let pid = st.pendingBannerItemID, removed.contains(where: { $0.id == pid }) {
-            st.pendingBannerItemID = nil
+        withCrossProcessStorageLock {
+            var st = storage
+            let removed = st.items.filter { !$0.isPinned }
+            guard !removed.isEmpty else { return [] }
+            st.items.removeAll { !$0.isPinned }
+            if let pid = st.pendingBannerItemID, removed.contains(where: { $0.id == pid }) {
+                st.pendingBannerItemID = nil
+            }
+            storage = st
+            return removed
         }
-        storage = st
-        return removed
     }
 
     static func restoreItems(_ items: [ClipboardItem]) {
         guard !items.isEmpty else { return }
-        var st = storage
-        var existingIDs = Set(st.items.map(\.id))
-        var existingTexts = Set(st.items.map(\.text))
-        for item in items {
-            if existingIDs.insert(item.id).inserted && existingTexts.insert(item.text).inserted {
-                st.items.append(item)
+        withCrossProcessStorageLock {
+            var st = storage
+            var existingIDs = Set(st.items.map(\.id))
+            var existingTexts = Set(st.items.map(\.text))
+            for item in items {
+                if existingIDs.insert(item.id).inserted && existingTexts.insert(item.text).inserted {
+                    st.items.append(item)
+                }
             }
+            st.items = trimUnpinned(sortItems(st.items))
+            storage = st
         }
-        st.items = trimUnpinned(sortItems(st.items))
-        storage = st
     }
 
     private static func sortItems(_ list: [ClipboardItem]) -> [ClipboardItem] {

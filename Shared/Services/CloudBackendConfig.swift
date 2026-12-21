@@ -148,19 +148,17 @@ public enum CloudCredentialStore {
         let cleaned = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let cleaned, !cleaned.isEmpty, let data = cleaned.data(using: .utf8) {
             if writeKeychain(account: "customer_api_key", data: data) {
-                var secrets = loadFallback()
-                secrets.apiKey = nil
-                persistFallbackOrCleanup(secrets)
+                mutateFallbackLocked {
+                    if $0.apiKey != nil { $0.apiKey = nil }
+                }
                 return
             }
-            var secrets = loadFallback()
-            secrets.apiKey = cleaned
-            _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
+            mutateFallbackLocked { $0.apiKey = cleaned }
         } else {
             deleteKeychain(account: "customer_api_key")
-            var secrets = loadFallback()
-            secrets.apiKey = nil
-            persistFallbackOrCleanup(secrets)
+            mutateFallbackLocked {
+                if $0.apiKey != nil { $0.apiKey = nil }
+            }
         }
     }
 
@@ -179,19 +177,18 @@ public enum CloudCredentialStore {
     public static func saveE2EEMasterSecret(_ secret: Data?) {
         if let secret, !secret.isEmpty {
             if writeKeychain(account: "e2ee_master_secret", data: secret) {
-                var secrets = loadFallback()
-                secrets.e2eeMasterSecretB64 = nil
-                persistFallbackOrCleanup(secrets)
+                mutateFallbackLocked {
+                    if $0.e2eeMasterSecretB64 != nil { $0.e2eeMasterSecretB64 = nil }
+                }
                 return
             }
-            var secrets = loadFallback()
-            secrets.e2eeMasterSecretB64 = secret.base64EncodedString()
-            _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
+            let encoded = secret.base64EncodedString()
+            mutateFallbackLocked { $0.e2eeMasterSecretB64 = encoded }
         } else {
             deleteKeychain(account: "e2ee_master_secret")
-            var secrets = loadFallback()
-            secrets.e2eeMasterSecretB64 = nil
-            persistFallbackOrCleanup(secrets)
+            mutateFallbackLocked {
+                if $0.e2eeMasterSecretB64 != nil { $0.e2eeMasterSecretB64 = nil }
+            }
         }
     }
 
@@ -209,16 +206,13 @@ public enum CloudCredentialStore {
     public static func saveHardwareSigningKey(_ rawKeyData: Data) {
         guard !rawKeyData.isEmpty else { return }
         if writeKeychain(account: "apple_hw_p256_key", data: rawKeyData) {
-            var secrets = loadFallback()
-            if secrets.hardwareKeyB64 != nil {
-                secrets.hardwareKeyB64 = nil
-                persistFallbackOrCleanup(secrets)
+            mutateFallbackLocked {
+                if $0.hardwareKeyB64 != nil { $0.hardwareKeyB64 = nil }
             }
             return
         }
-        var secrets = loadFallback()
-        secrets.hardwareKeyB64 = rawKeyData.base64EncodedString()
-        _ = AppGroup.writeJSON(secrets, to: fallbackFileName, protected: true)
+        let encoded = rawKeyData.base64EncodedString()
+        mutateFallbackLocked { $0.hardwareKeyB64 = encoded }
     }
 
     public static func loadHardwareSigningKey() -> Data? {
@@ -321,12 +315,12 @@ public enum CloudCredentialStore {
         deleteKeychain(account: "customer_api_key")
         deleteKeychain(account: "pending_passkey_auth")
         if !keepSyncMasterSecret { deleteKeychain(account: "e2ee_master_secret") }
-        var secrets = loadFallback()
-        secrets.session = nil
-        secrets.apiKey = nil
-        secrets.pendingPasskeyAuth = nil
-        if !keepSyncMasterSecret { secrets.e2eeMasterSecretB64 = nil }
-        persistFallbackOrCleanup(secrets)
+        mutateFallbackLocked { secrets in
+            secrets.session = nil
+            secrets.apiKey = nil
+            secrets.pendingPasskeyAuth = nil
+            if !keepSyncMasterSecret { secrets.e2eeMasterSecretB64 = nil }
+        }
     }
 
     private static func loadFallback() -> FallbackSecrets {

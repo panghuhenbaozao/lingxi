@@ -174,6 +174,14 @@ enum AIAutopilotController {
         return true
     }
 
+    private static func allowsAutopilotLearning(settings: LingxiSettings) -> Bool {
+        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled else { return false }
+        return PrivacyGate.enforce(
+            .learnWord,
+            in: PrivacyContext(isFullAccess: true, isIncognito: settings.incognitoModeEnabled)
+        )
+    }
+
     /// 本地习惯分析，无网络或 API Key 也可运行。
     static func evaluateAndApplyLocal(
         settings: inout LingxiSettings,
@@ -184,7 +192,7 @@ enum AIAutopilotController {
         applyChanges: Bool = true
     ) -> AutopilotRunOutcome {
         let mode = settings.aiAutopilotMode
-        guard mode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+        guard allowsAutopilotLearning(settings: settings) else {
             return AutopilotRunOutcome(usedLLM: false, appliedCount: 0, suggestedChanges: [], newMemoriesCount: 0, summary: "AI 托管当前为手动模式。")
         }
 
@@ -377,8 +385,7 @@ enum AIAutopilotController {
             applyChanges: applyChanges
         )
 
-        guard aiConfig.isConfigured, settings.aiAutopilotMode != .off,
-              settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+        guard aiConfig.isConfigured, allowsAutopilotLearning(settings: settings) else {
             return localOutcome
         }
 
@@ -465,7 +472,7 @@ enum AIAutopilotController {
         habitProfile: UserTypingHabitProfile = TypingHabitTracker.shared.currentProfile(),
         touchProfile: TouchCalibrationProfile = TouchOffsetCalibrator.shared.currentProfile()
     ) -> AutopilotRunOutcome {
-        guard settings.aiAutopilotMode != .off, settings.userLearningEnabled, !settings.incognitoModeEnabled else {
+        guard allowsAutopilotLearning(settings: settings) else {
             return .init(usedLLM: false, appliedCount: 0, suggestedChanges: [], newMemoriesCount: 0,
                          summary: "已暂停学习和调优，未采纳模型结果。")
         }

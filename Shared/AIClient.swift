@@ -318,7 +318,15 @@ final class AIClient {
                     let totalMs = max(10, Int(now.timeIntervalSince(startTime) * 1000))
                     let ttftMs = max(10, Int((firstTokenAt ?? now).timeIntervalSince(startTime) * 1000))
                     let settings = LingxiSettings.load()
-                    if !settings.incognitoModeEnabled {
+                    if PrivacyGate.allows(
+                        .recordAIUsage,
+                        in: PrivacyContext(
+                            isFullAccess: true,
+                            isIncognito: settings.incognitoModeEnabled,
+                            isTypingStatsEnabled: settings.typingStatsEnabled,
+                            isAIConfigured: true
+                        )
+                    ) {
                         _ = TypingHabitTracker.shared.recordAIUsage(
                             AIAPIUsagePayload(
                                 feature: featureTag,
@@ -717,7 +725,15 @@ final class AIClient {
                     let totalMs = max(10, Int(now.timeIntervalSince(startTime) * 1000))
                     let ttftMs = max(10, Int((firstTokenAt ?? now).timeIntervalSince(startTime) * 1000))
                     let settings = LingxiSettings.load()
-                    if !settings.incognitoModeEnabled {
+                    if PrivacyGate.allows(
+                        .recordAIUsage,
+                        in: PrivacyContext(
+                            isFullAccess: true,
+                            isIncognito: settings.incognitoModeEnabled,
+                            isTypingStatsEnabled: settings.typingStatsEnabled,
+                            isAIConfigured: true
+                        )
+                    ) {
                         _ = TypingHabitTracker.shared.recordAIUsage(
                             AIAPIUsagePayload(
                                 feature: featureTag,
@@ -1007,7 +1023,15 @@ final class AIClient {
             if src.isEmpty { src = dst }
             let elapsedMs = max(10, Int(Date().timeIntervalSince(audioStart) * 1000))
             let settings = LingxiSettings.load()
-            if !settings.incognitoModeEnabled {
+            if PrivacyGate.allows(
+                .recordAIUsage,
+                in: PrivacyContext(
+                    isFullAccess: true,
+                    isIncognito: settings.incognitoModeEnabled,
+                    isTypingStatsEnabled: settings.typingStatsEnabled,
+                    isAIConfigured: true
+                )
+            ) {
                 _ = TypingHabitTracker.shared.recordAIUsage(
                     AIAPIUsagePayload(
                         feature: "voice_audio_translate",
@@ -1093,7 +1117,15 @@ final class AIClient {
 
             let elapsedMs = max(10, Int(Date().timeIntervalSince(audioStart) * 1000))
             let settings = LingxiSettings.load()
-            if !settings.incognitoModeEnabled {
+            if PrivacyGate.allows(
+                .recordAIUsage,
+                in: PrivacyContext(
+                    isFullAccess: true,
+                    isIncognito: settings.incognitoModeEnabled,
+                    isTypingStatsEnabled: settings.typingStatsEnabled,
+                    isAIConfigured: true
+                )
+            ) {
                 _ = TypingHabitTracker.shared.recordAIUsage(
                     AIAPIUsagePayload(
                         feature: "voice_stt",
